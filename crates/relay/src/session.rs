@@ -9,7 +9,7 @@ use std::{
 
 use tma_protocol::{
     Mode,
-    wire::{Outcome, RelayMessage, TermSize},
+    wire::{MAX_CONVERSATION_BYTES, Outcome, RelayMessage, TermSize, View},
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -35,7 +35,10 @@ pub(crate) struct Session {
     pub(crate) mode: Mode,
     pub(crate) expires_at: Instant,
     pub(crate) guest_token: TokenHash,
+    pub(crate) view: View,
     pub(crate) screen: vt100::Parser,
+    /// The conversation text of a [`View::Conversation`] session.
+    pub(crate) conversation: String,
     to_host: mpsc::Sender<RelayMessage>,
     pending: HashMap<u64, oneshot::Sender<Outcome>>,
     next_request: u64,
@@ -51,6 +54,7 @@ impl Session {
         mode: Mode,
         ttl: Duration,
         size: TermSize,
+        view: View,
         guest_token: TokenHash,
         to_host: mpsc::Sender<RelayMessage>,
     ) -> Self {
@@ -59,6 +63,8 @@ impl Session {
             mode,
             expires_at: Instant::now() + ttl.min(MAX_TTL),
             guest_token,
+            view,
+            conversation: String::new(),
             screen: {
                 let (rows, cols) = dims(size);
                 vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
@@ -96,6 +102,15 @@ impl Session {
     /// Fire-and-forget message to the host.
     pub(crate) fn notify(&self, message: RelayMessage) -> Result<(), Busy> {
         self.to_host.try_send(message).map_err(|_| Busy)
+    }
+
+    /// Keep the end of a host's conversation text, within the limit.
+    pub(crate) fn set_conversation(&mut self, text: String) {
+        let start = text.len().saturating_sub(MAX_CONVERSATION_BYTES);
+        let start = (start..=text.len())
+            .find(|i| text.is_char_boundary(*i))
+            .unwrap_or(text.len());
+        self.conversation = text[start..].to_owned();
     }
 
     pub(crate) fn is_expired(&self) -> bool {

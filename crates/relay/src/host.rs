@@ -53,6 +53,7 @@ async fn run(state: AppState, mut socket: WebSocket) {
         ttl_secs,
         size,
         label,
+        view,
     }) = serde_json::from_str(&first)
     else {
         return refuse(socket, "expected an open message").await;
@@ -62,7 +63,15 @@ async fn run(state: AppState, mut socket: WebSocket) {
     };
     let ttl = Duration::from_secs(ttl_secs);
     let (to_host, mut from_guests) = mpsc::channel(TO_HOST_QUEUE);
-    let session = Session::new(label, mode, ttl, size, TokenHash::of(&guest_token), to_host);
+    let session = Session::new(
+        label,
+        mode,
+        ttl,
+        size,
+        view,
+        TokenHash::of(&guest_token),
+        to_host,
+    );
     let expires_at = session.expires_at;
     let Ok(session) = state
         .sessions
@@ -97,6 +106,9 @@ async fn run(state: AppState, mut socket: WebSocket) {
                         lock(&session).screen.screen_mut().set_size(rows, cols);
                     },
                     Ok(HostMessage::SetMode { mode }) => lock(&session).mode = mode,
+                    Ok(HostMessage::Conversation { text }) => {
+                        lock(&session).set_conversation(text);
+                    },
                     Ok(HostMessage::Done {
                         request_id,
                         outcome,

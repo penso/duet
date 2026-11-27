@@ -19,6 +19,7 @@ hex                = { workspace = true }
 portable-pty       = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
+sheprd-chat-protocol = { workspace = true }
 tma-protocol       = { workspace = true }
 tma-relay          = { workspace = true }
 tokio              = { workspace = true }

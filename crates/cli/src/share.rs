@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::{Context, bail};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use tma_protocol::{Mode, wire::TermSize};
+use tma_protocol::{
+    Mode,
+    wire::{TermSize, View},
+};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -43,7 +46,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let interactive = std::io::stdin().is_terminal();
     let size = terminal_size();
 
-    let link = host::open(&args.relay, args.mode, args.ttl, size, &label).await?;
+    let link = host::open(&args.relay, args.mode, args.ttl, size, &label, View::Screen).await?;
     let join_link = link.join_link.clone();
     eprint!(
         "{}",

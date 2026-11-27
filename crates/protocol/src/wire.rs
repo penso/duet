@@ -13,6 +13,21 @@ pub const HOST_PATH: &str = "/host";
 /// Largest frame either side accepts.
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 
+/// Largest conversation text a host sends; the relay keeps its end.
+pub const MAX_CONVERSATION_BYTES: usize = 64 * 1024;
+
+/// What a session shows its guests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    /// A terminal screen, from a PTY or a multiplexer pane.
+    #[default]
+    Screen,
+    /// The agent's conversation as text: messages and tool calls. Guests
+    /// can only send prompts, never keys.
+    Conversation,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermSize {
     pub cols: u16,
@@ -29,9 +44,15 @@ pub enum HostMessage {
         size: TermSize,
         /// What is being shared, such as `claude`, shown to guests.
         label: String,
+        #[serde(default)]
+        view: View,
     },
     Resize {
         size: TermSize,
+    },
+    /// The whole conversation so far, for [`View::Conversation`] sessions.
+    Conversation {
+        text: String,
     },
     /// The supervisor changed the guests' mode.
     SetMode {
@@ -60,6 +81,8 @@ pub enum Outcome {
     Failed,
     /// Too long for the supervisor to review in full, so refused unseen.
     TooLong,
+    /// This session cannot take that kind of input (keys in a conversation).
+    Unsupported,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +135,7 @@ mod tests {
             ttl_secs: 60,
             size: TermSize { cols: 80, rows: 24 },
             label: "claude".into(),
+            view: View::Conversation,
         };
         let json = serde_json::to_string(&open)?;
         assert!(json.contains("\"type\":\"open\""));

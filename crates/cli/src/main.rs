@@ -1,12 +1,15 @@
 mod approve;
 mod host;
+mod inbox;
 mod install;
 mod invite;
 mod mcp_server;
 mod overlay;
 mod pane;
 mod share;
+mod sheprd;
 mod sink;
+mod source;
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 

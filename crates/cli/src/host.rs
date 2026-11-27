@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Action, Decision, Input, Mode,
-    wire::{HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage, TermSize},
+    wire::{HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage, TermSize, View},
 };
 use tokio::{
     net::TcpStream,
@@ -49,6 +49,8 @@ pub(crate) struct Question {
 /// Things the local side and spawned tasks tell the link.
 pub(crate) enum Event {
     Output(Vec<u8>),
+    /// The whole conversation, for conversation shares.
+    Conversation(String),
     Resize(TermSize),
     CycleMode,
     SetMode(Mode),
@@ -82,19 +84,16 @@ pub(crate) async fn open(
     ttl: Duration,
     size: TermSize,
     label: &str,
+    view: View,
 ) -> anyhow::Result<Link> {
     let relay = relay.trim_end_matches('/');
-    let ws_url = websocket_url(relay)?;
-    let config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async_with_config(&ws_url, Some(config), false)
-            .await
-            .with_context(|| format!("could not reach the relay at {relay}"))?;
+    let mut socket = connect(relay).await?;
     let open = HostMessage::Open {
         mode,
         ttl_secs: ttl.as_secs(),
         size,
         label: label.to_owned(),
+        view,
     };
     send(&mut socket, &open).await?;
     let join_path = match socket.next().await {
@@ -110,6 +109,45 @@ pub(crate) async fn open(
         join_link: format!("{relay}{join_path}"),
         mode,
     })
+}
+
+/// Reach the relay. With nothing listening on a loopback relay address,
+/// start a relay there first: sharing on this machine needs no setup.
+async fn connect(relay: &str) -> anyhow::Result<Socket> {
+    let ws_url = websocket_url(relay)?;
+    let config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
+    let attempt = || tokio_tungstenite::connect_async_with_config(&ws_url, Some(config), false);
+    match attempt().await {
+        Ok((socket, _)) => return Ok(socket),
+        Err(error) if loopback_listen_address(relay).is_none() => {
+            return Err(error).with_context(|| format!("could not reach the relay at {relay}"));
+        },
+        Err(_) => {},
+    }
+    let listen = loopback_listen_address(relay).context("not a loopback relay")?;
+    std::process::Command::new(std::env::current_exe()?)
+        .args(["relay", "--listen", &listen])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("could not start a local relay")?;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok((socket, _)) = attempt().await {
+            return Ok(socket);
+        }
+    }
+    bail!("started a local relay on {listen}, but it did not answer")
+}
+
+/// `host:port` for an `http://` relay on this machine.
+fn loopback_listen_address(relay: &str) -> Option<String> {
+    let rest = relay.strip_prefix("http://")?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    port.parse::<u16>().ok()?;
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]").then(|| authority.to_owned())
 }
 
 async fn send(socket: &mut Socket, message: &HostMessage) -> anyhow::Result<()> {
@@ -173,6 +211,9 @@ impl Link {
     ) -> anyhow::Result<bool> {
         match event {
             Event::Output(bytes) => self.socket.send(Message::Binary(bytes.into())).await?,
+            Event::Conversation(text) => {
+                send(&mut self.socket, &HostMessage::Conversation { text }).await?;
+            },
             Event::Resize(size) => send(&mut self.socket, &HostMessage::Resize { size }).await?,
             Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
             Event::SetMode(mode) => {
@@ -221,6 +262,9 @@ impl Link {
                 let action = Action::SendInput {
                     input: input.clone(),
                 };
+                if !sink.accepts(&input) {
+                    return self.done(request_id, Outcome::Unsupported).await;
+                }
                 match self.mode.decide(&action) {
                     Decision::Deny => self.done(request_id, Outcome::NotAllowed).await?,
                     Decision::Allow => {
@@ -412,6 +456,20 @@ mod tests {
         );
         assert!(websocket_url("tma.example").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn only_loopback_relays_start_on_demand() {
+        assert_eq!(
+            loopback_listen_address("http://127.0.0.1:7878").as_deref(),
+            Some("127.0.0.1:7878")
+        );
+        assert_eq!(
+            loopback_listen_address("http://localhost:9000/").as_deref(),
+            Some("localhost:9000")
+        );
+        assert_eq!(loopback_listen_address("https://127.0.0.1:7878"), None);
+        assert_eq!(loopback_listen_address("http://relay.example:7878"), None);
     }
 
     #[test]

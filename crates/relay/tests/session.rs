@@ -59,6 +59,7 @@ async fn open_session(addr: &str, mode: Mode) -> Result<(Host, String), Error> {
         ttl_secs: 60,
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
+        view: Default::default(),
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))
         .await?;
@@ -140,6 +141,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
         ttl_secs: 60,
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
+        view: Default::default(),
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))
         .await?;
@@ -174,7 +176,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
     .await?;
     assert_eq!(init["result"]["serverInfo"]["name"], "tma");
     let tools = rpc(&client, &mcp_url, "tools/list", json!({})).await?;
-    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(7));
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(8));
 
     let refused = call(&client, &mcp_url, "send_prompt", json!({ "text": "hi" })).await?;
     assert_eq!(refused["isError"], true, "{refused}");
