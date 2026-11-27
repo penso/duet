@@ -1,0 +1,27 @@
+[package]
+name                   = "tma-relay"
+description            = "Relay that serves shared tma sessions to guests over MCP"
+edition.workspace      = true
+license.workspace      = true
+rust-version.workspace = true
+version.workspace      = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum         = { workspace = true }
+getrandom    = { workspace = true }
+hex          = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+sha2         = { workspace = true }
+tma-protocol = { workspace = true }
+tokio        = { workspace = true }
+tracing      = { workspace = true }
+vt100        = { workspace = true }
+
+[dev-dependencies]
+futures-util      = { workspace = true }
+reqwest           = { workspace = true }
+tokio-tungstenite = { workspace = true }

@@ -35,9 +35,11 @@ sequenceDiagram
     participant R as Relay
     participant G as Guest agent
     H->>R: open session (WSS)
-    R-->>H: session id, read + write invites
-    Note over H: prints invites and MCP snippets
-    G->>R: MCP connect with invite token
+    R-->>H: join link (embeds the guest token)
+    Note over H: prints a block to paste in Slack or into an agent
+    G->>R: GET join link
+    R-->>G: markdown: how to add the MCP in each harness
+    G->>R: MCP connect at join link + /mcp
     R-->>G: session_info: role, expiry, rules
     G->>R: read_screen / wait_for_change
     R-->>G: rendered screen text
@@ -49,13 +51,57 @@ sequenceDiagram
 
 1. `tma share [--mode auto] [--ttl-minutes 30] -- claude` runs the agent in a local
    PTY, like tmate. The host keeps using it normally.
-2. It prints an invite for the chosen mode, plus ready-to-paste
-   MCP setup, for example
-   `claude mcp add --transport http tma https://relay/s/<id>/mcp --header "Authorization: Bearer <token>"`.
-3. The relay serves that MCP endpoint only while the session lives: it is
+2. It prints a **join link** `https://relay/j/<session>/<token>` inside a
+   ready-to-paste sentence: "Join my live `claude` session with tma: fetch
+   <link> and follow its instructions". Send it over Slack; the friend pastes
+   it into their agent.
+3. `GET` on the link returns markdown instructions for agents and humans:
+   the mode, the expiry, the safety rules, and the exact `mcp add` command
+   for Claude Code, Codex, Gemini CLI, opencode, and others. The MCP endpoint
+   is the link plus `/mcp`, so no auth header is needed: the URL is the
+   credential. Reading the page does not consume anything, so Slack link
+   previews are harmless (but Slack's servers do see the link).
+4. The relay serves that MCP endpoint only while the session lives: it is
    created on the fly and torn down on expiry or revoke.
-4. Input that the guest's mode does not allow outright shows up as an approval
+5. Input that the guest's mode does not allow outright shows up as an approval
    prompt in the host's terminal, the same shape as agent tool approvals.
+
+## Harness support
+
+Guests: any harness that speaks remote MCP (Streamable HTTP). Verified on
+2026-11-26 with Claude Code, Codex, and opencode reading a live session.
+
+Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
+**already running**, decided by the agent itself, is the next step:
+
+### Sharing from an existing session
+
+1. `tma install` registers `tma mcp` (stdio) in each installed harness:
+   Claude Code, Codex, opencode, Gemini CLI. Every session then has
+   `share_create(mode, ttl)`, `share_status`, `share_revoke`.
+2. The agent calls `share_create` when asked ("share this with Alex") or
+   when it decides to. The harness's own tool approval is the human check;
+   `tma install` must not auto-allow it.
+3. `tma mcp` runs as the agent's child, so it finds the session to share:
+   - **screen**: the terminal multiplexer pane it runs in (`TMUX_PANE`,
+     Herdr/Sheprd pane, Zellij), read and typed into through that
+     multiplexer's API. A plain terminal cannot be captured from outside.
+   - **transcript**: the harness's session log (Claude Code and Codex JSONL,
+     opencode storage), found from the parent process and working directory,
+     shared as structured messages and tool calls. Works in any terminal,
+     read-only.
+4. It returns the join link and paste block to the agent, which gives them to
+   the user.
+5. Approvals for guest input open in a side pane (`tma approve`, split
+   automatically in tmux or Herdr), because `tma` does not own the agent's
+   terminal there.
+
+| Source             | Read | Write | Needs              |
+|--------------------|------|-------|--------------------|
+| `tma share` PTY    | yes  | yes   | started under tma  |
+| Multiplexer pane   | yes  | yes   | tmux, Herdr, ...   |
+| Harness transcript | yes  | no    | nothing            |
+| ACP proxy          | yes  | yes   | ACP-capable client |
 
 ## Permission modes
 
@@ -134,9 +180,11 @@ injection could make the agent leak its own terminal.
 
 ## Security
 
-- Tokens: 256-bit random, stored hashed on the relay, scoped to one session and
-  role, 30 minute default TTL, revocable. Invite codes are one-shot and exchange
-  for a guest-bound token, so a reused leaked link is detected.
+- Join links embed a 128-bit token, stored hashed on the relay and scoped to
+  one session; 30 minute default TTL, 24 h max. Unknown sessions, wrong
+  tokens, and expired links all answer 404, and auth runs before parsing.
+  Later: per-guest identity on first connect, so the host sees who joined
+  and a leaked link can be revoked without ending the session.
 - Default mode is `read-only`. `bypass` should always be time-boxed. Critical
   input is approved by a human unless the guest is in `bypass`.
 - Output is untrusted in both directions: host output can prompt-inject the
@@ -160,12 +208,13 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 ## Milestones
 
 1. **M0** scaffold, permission modes (done).
-2. **M1** local relay, `tma share`, read-only `read_screen` over MCP.
+2. **M1** relay, `tma share`, join links, `read_screen` over MCP (done).
 3. **M2** input tools, approval overlay, live mode switching.
-4. **M3** invites, TTL, revoke, audit log.
-5. **M4** host MCP (`tma mcp`).
+4. **M3** `tma mcp` + `tma install`: share from an existing session
+   (multiplexer pane, then transcripts).
+5. **M4** revoke, audit log, `wait_for_change`, scrollback.
 6. **M5** ACP mode.
-7. **M6** web viewer for humans; approve from the phone.
+7. **M6** `tma join` and a web viewer for humans; approve from the phone.
 
 ## Decisions
 

@@ -1,0 +1,123 @@
+//! A host opens a session over WebSocket; a guest reads it over MCP.
+
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tma_protocol::{
+    Mode,
+    wire::{HostMessage, MCP_SUFFIX, RelayMessage, TermSize},
+};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+
+type Error = Box<dyn std::error::Error>;
+
+async fn start_relay() -> Result<String, Error> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(tma_relay::serve(listener, tma_relay::Config::default()));
+    Ok(format!("127.0.0.1:{}", addr.port()))
+}
+
+async fn rpc(
+    client: &reqwest::Client,
+    url: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, Error> {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let response = client
+        .post(url)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(response.json().await?)
+}
+
+async fn screen_text(client: &reqwest::Client, url: &str) -> Result<String, Error> {
+    let reply = rpc(client, url, "tools/call", json!({ "name": "read_screen" })).await?;
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("no text")?;
+    Ok(text.to_owned())
+}
+
+#[tokio::test]
+async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
+    let open = HostMessage::Open {
+        mode: Mode::ReadOnly,
+        ttl_secs: 60,
+        size: TermSize { cols: 40, rows: 5 },
+        label: "claude".into(),
+    };
+    host.send(Message::Text(serde_json::to_string(&open)?.into()))
+        .await?;
+    let Some(Ok(Message::Text(reply))) = host.next().await else {
+        return Err("no reply".into());
+    };
+    let RelayMessage::Opened { join_path, .. } = serde_json::from_str(&reply)? else {
+        return Err(format!("unexpected {reply}").into());
+    };
+    host.send(Message::Binary(
+        b"hello \x1b[1mworld\x1b[0m\r\n".to_vec().into(),
+    ))
+    .await?;
+
+    let client = reqwest::Client::new();
+    let page = client
+        .get(format!("http://{addr}{join_path}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let mcp_url = format!("http://{addr}{join_path}{MCP_SUFFIX}");
+    assert!(page.contains(&format!("claude mcp add --transport http tma {mcp_url}")));
+
+    let init = rpc(
+        &client,
+        &mcp_url,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18" }),
+    )
+    .await?;
+    assert_eq!(init["result"]["serverInfo"]["name"], "tma");
+    let tools = rpc(&client, &mcp_url, "tools/list", json!({})).await?;
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(2));
+
+    let mut text = String::new();
+    for _ in 0..50 {
+        text = screen_text(&client, &mcp_url).await?;
+        if text.contains("hello world") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(text.starts_with("size 40x5, cursor row 1 col 0"), "{text}");
+    assert!(text.contains("hello world"), "{text}");
+
+    let wrong = format!("http://{addr}{}x{MCP_SUFFIX}", join_path);
+    let status = client.post(&wrong).json(&json!({})).send().await?.status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+
+    host.close(None).await?;
+    let mut gone = false;
+    for _ in 0..50 {
+        let status = client
+            .get(format!("http://{addr}{join_path}"))
+            .send()
+            .await?
+            .status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(gone, "session outlived its host");
+    Ok(())
+}
