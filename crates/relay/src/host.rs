@@ -10,7 +10,11 @@ use axum::{
     response::Response,
 };
 use tma_protocol::wire::{HostMessage, MAX_FRAME_BYTES, RelayMessage, join_path};
+use tokio::sync::mpsc;
 use tracing::debug;
+
+/// Messages from guests waiting to go out to the host.
+const TO_HOST_QUEUE: usize = 32;
 
 use crate::{
     AppState,
@@ -57,7 +61,8 @@ async fn run(state: AppState, mut socket: WebSocket) {
         return refuse(socket, "relay could not generate a token").await;
     };
     let ttl = Duration::from_secs(ttl_secs);
-    let session = Session::new(label, mode, ttl, size, TokenHash::of(&guest_token));
+    let (to_host, mut from_guests) = mpsc::channel(TO_HOST_QUEUE);
+    let session = Session::new(label, mode, ttl, size, TokenHash::of(&guest_token), to_host);
     let expires_at = session.expires_at;
     let Ok(session) = state
         .sessions
@@ -76,6 +81,12 @@ async fn run(state: AppState, mut socket: WebSocket) {
         loop {
             let message = tokio::select! {
                 () = &mut expiry => break,
+                Some(outgoing) = from_guests.recv() => {
+                    if send(&mut socket, &outgoing).await {
+                        continue;
+                    }
+                    break;
+                },
                 message = socket.recv() => message,
             };
             match message {
@@ -85,6 +96,11 @@ async fn run(state: AppState, mut socket: WebSocket) {
                         let (rows, cols) = dims(size);
                         lock(&session).screen.screen_mut().set_size(rows, cols);
                     },
+                    Ok(HostMessage::SetMode { mode }) => lock(&session).mode = mode,
+                    Ok(HostMessage::Done {
+                        request_id,
+                        outcome,
+                    }) => lock(&session).resolve(request_id, outcome),
                     Ok(HostMessage::Open { .. }) | Err(_) => break,
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},

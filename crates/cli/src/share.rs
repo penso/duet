@@ -8,16 +8,16 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use futures_util::{SinkExt, StreamExt};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use tma_protocol::{
-    Mode,
-    wire::{HOST_PATH, HostMessage, MAX_FRAME_BYTES, RelayMessage, TermSize},
-};
+use tma_protocol::{Mode, wire::TermSize};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-use crate::invite;
+use crate::{
+    host::{self, Event, Supervisor},
+    invite,
+    overlay::{KeyAction, Overlay},
+    sink::Sink,
+};
 
 pub(crate) struct ShareArgs {
     pub(crate) relay: String,
@@ -26,11 +26,11 @@ pub(crate) struct ShareArgs {
     pub(crate) agent: Vec<OsString>,
 }
 
-/// Output chunks waiting for the relay. Bounded, so a stuck relay slows
-/// the stream instead of growing memory.
-const OUTPUT_QUEUE: usize = 1_024;
+/// Chunks waiting between threads and the relay. Bounded, so a stuck relay
+/// slows the stream instead of growing memory.
+const QUEUE: usize = 1_024;
 
-const RESIZE_POLL: Duration = Duration::from_millis(250);
+const TICK: Duration = Duration::from_millis(250);
 
 pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let Some(program) = args.agent.first() else {
@@ -43,34 +43,16 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let interactive = std::io::stdin().is_terminal();
     let size = terminal_size();
 
-    let relay = args.relay.trim_end_matches('/');
-    let ws_url = websocket_url(relay)?;
-    let config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async_with_config(&ws_url, Some(config), false)
-            .await
-            .with_context(|| format!("could not reach the relay at {relay}"))?;
-    let open = HostMessage::Open {
-        mode: args.mode,
-        ttl_secs: args.ttl.as_secs(),
-        size,
-        label: label.clone(),
-    };
-    socket
-        .send(Message::Text(serde_json::to_string(&open)?.into()))
-        .await?;
-    let join_path = match socket.next().await {
-        Some(Ok(Message::Text(text))) => match serde_json::from_str(&text)? {
-            RelayMessage::Opened { join_path, .. } => join_path,
-            RelayMessage::Error { message } => bail!("relay refused the session: {message}"),
-        },
-        other => bail!("relay closed before opening the session: {other:?}"),
-    };
-
-    let link = format!("{relay}{join_path}");
-    eprint!("{}", invite::banner(&label, args.mode, args.ttl, &link));
+    let link = host::open(&args.relay, args.mode, args.ttl, size, &label).await?;
+    let join_link = link.join_link.clone();
+    eprint!(
+        "{}",
+        invite::banner(&label, args.mode, args.ttl, &join_link)
+    );
     if interactive {
-        eprint!("Press Enter to start {label} (Ctrl-C to cancel) ");
+        eprint!(
+            "Ctrl-] m changes the guests' mode while sharing.\r\nPress Enter to start {label} (Ctrl-C to cancel) "
+        );
         tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new())).await??;
     }
 
@@ -89,31 +71,12 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
 
     let _raw = interactive.then(RawMode::enable).transpose()?;
 
-    // PTY output: to our terminal first, then to the relay.
-    let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(OUTPUT_QUEUE);
+    // Everything typed into the agent, by the host or approved guests.
+    let (to_pty, pty_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
-        let mut stdout = std::io::stdout();
-        let mut buf = [0_u8; 16 * 1024];
-        while let Ok(n @ 1..) = reader.read(&mut buf) {
-            let chunk = &buf[..n];
-            if stdout
-                .write_all(chunk)
-                .and_then(|()| stdout.flush())
-                .is_err()
-            {
-                break;
-            }
-            // The relay may be gone; keep the local session working.
-            let _ = output_tx.blocking_send(chunk.to_vec());
-        }
-    });
-    // Our keyboard: to the agent. Ends with the process.
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin();
-        let mut buf = [0_u8; 4 * 1024];
-        while let Ok(n @ 1..) = stdin.read(&mut buf) {
+        for bytes in pty_rx {
             if writer
-                .write_all(&buf[..n])
+                .write_all(&bytes)
                 .and_then(|()| writer.flush())
                 .is_err()
             {
@@ -121,48 +84,95 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
             }
         }
     });
+    let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(QUEUE);
+    std::thread::spawn(move || {
+        let mut buf = [0_u8; 16 * 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            if output_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let (keys_tx, mut keys_rx) = mpsc::channel::<Vec<u8>>(QUEUE);
+    if interactive {
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0_u8; 4 * 1024];
+            while let Ok(n @ 1..) = stdin.read(&mut buf) {
+                if keys_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
+    let (events_tx, events_rx) = mpsc::channel(QUEUE);
+    let (questions_tx, mut questions_rx) = mpsc::channel(16);
+    let (notes_tx, mut notes_rx) = mpsc::channel(16);
+    let supervisor = Supervisor {
+        // Without a keyboard nobody can answer: questions fail fast.
+        questions: if interactive {
+            questions_tx
+        } else {
+            mpsc::channel(1).0
+        },
+        notes: notes_tx,
+    };
+    let mut link_task = tokio::spawn(link.run(
+        events_rx,
+        events_tx.clone(),
+        Sink::Pty(to_pty.clone()),
+        supervisor,
+    ));
+
+    let mut overlay = Overlay::new(size.rows, size.cols);
+    let mut stdout = std::io::stdout();
     let mut exit = tokio::task::spawn_blocking(move || child.wait());
-    let mut resize = tokio::time::interval(RESIZE_POLL);
+    let mut tick = tokio::time::interval(TICK);
     let mut current = size;
-    let mut relay_up = true;
+    let mut sharing = true;
     let status = loop {
         tokio::select! {
             status = &mut exit => break status??,
-            Some(chunk) = output_rx.recv(), if relay_up => {
-                relay_up = socket.send(Message::Binary(chunk.into())).await.is_ok();
+            Some(chunk) = output_rx.recv() => {
+                overlay.output(&mut stdout, &chunk)?;
+                if sharing {
+                    let _ = events_tx.try_send(Event::Output(chunk));
+                }
             },
-            _ = resize.tick() => {
+            Some(bytes) = keys_rx.recv() => match overlay.key(&mut stdout, &bytes)? {
+                KeyAction::Forward(bytes) => to_pty.send(bytes)?,
+                KeyAction::CycleMode => { let _ = events_tx.try_send(Event::CycleMode); },
+                KeyAction::ShowLink => overlay.note(&mut stdout, join_link.clone())?,
+                KeyAction::Nothing => {},
+            },
+            Some(question) = questions_rx.recv() => overlay.ask(&mut stdout, question)?,
+            Some(note) = notes_rx.recv() => overlay.note(&mut stdout, note)?,
+            result = &mut link_task, if sharing => {
+                sharing = false;
+                let message = match result {
+                    Ok(Ok(())) => "the share ended; the agent keeps running locally".to_owned(),
+                    Ok(Err(error)) => format!("the share failed: {error}"),
+                    Err(error) => format!("the share failed: {error}"),
+                };
+                overlay.note(&mut stdout, message)?;
+            },
+            _ = tick.tick() => {
+                overlay.tick(&mut stdout)?;
                 let now = terminal_size();
                 if now != current {
                     current = now;
                     master.resize(pty_size(now))?;
-                    if relay_up {
-                        let resize = serde_json::to_string(&HostMessage::Resize { size: now })?;
-                        relay_up = socket.send(Message::Text(resize.into())).await.is_ok();
-                    }
+                    overlay.resize(now.rows, now.cols);
+                    let _ = events_tx.try_send(Event::Resize(now));
                 }
-            },
-            incoming = socket.next(), if relay_up => {
-                relay_up = matches!(incoming, Some(Ok(_)));
             },
         }
     };
+    let _ = events_tx.send(Event::Stop).await;
     drop(_raw);
-    let _ = socket.close(None).await;
     eprintln!("\r\ntma: {label} exited; the share is closed.");
     Ok(i32::try_from(status.exit_code()).unwrap_or(1))
-}
-
-fn websocket_url(relay: &str) -> anyhow::Result<String> {
-    let rest = if let Some(rest) = relay.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = relay.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        bail!("relay must be an http:// or https:// URL, got `{relay}`");
-    };
-    Ok(format!("{rest}{HOST_PATH}"))
 }
 
 fn terminal_size() -> TermSize {
@@ -180,10 +190,10 @@ fn pty_size(size: TermSize) -> PtySize {
 }
 
 /// Raw mode for the host's terminal, restored on drop even on error.
-struct RawMode;
+pub(crate) struct RawMode;
 
 impl RawMode {
-    fn enable() -> std::io::Result<Self> {
+    pub(crate) fn enable() -> std::io::Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
         Ok(Self)
     }
@@ -192,24 +202,5 @@ impl RawMode {
 impl Drop for RawMode {
     fn drop(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relay_urls_map_to_websockets() -> anyhow::Result<()> {
-        assert_eq!(
-            websocket_url("http://127.0.0.1:7878")?,
-            "ws://127.0.0.1:7878/host"
-        );
-        assert_eq!(
-            websocket_url("https://tma.example")?,
-            "wss://tma.example/host"
-        );
-        assert!(websocket_url("tma.example").is_err());
-        Ok(())
     }
 }

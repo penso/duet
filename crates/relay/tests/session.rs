@@ -5,8 +5,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tma_protocol::{
-    Mode,
-    wire::{HostMessage, MCP_SUFFIX, RelayMessage, TermSize},
+    Input, Key, Mode,
+    wire::{HostMessage, MCP_SUFFIX, Outcome, RelayMessage, TermSize},
 };
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -34,6 +34,93 @@ async fn rpc(
         .await?
         .error_for_status()?;
     Ok(response.json().await?)
+}
+
+async fn call(
+    client: &reqwest::Client,
+    url: &str,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, Error> {
+    let reply = rpc(
+        client,
+        url,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    )
+    .await?;
+    Ok(reply["result"].clone())
+}
+
+async fn open_session(addr: &str, mode: Mode) -> Result<(Host, String), Error> {
+    let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
+    let open = HostMessage::Open {
+        mode,
+        ttl_secs: 60,
+        size: TermSize { cols: 40, rows: 5 },
+        label: "claude".into(),
+    };
+    host.send(Message::Text(serde_json::to_string(&open)?.into()))
+        .await?;
+    let Some(Ok(Message::Text(reply))) = host.next().await else {
+        return Err("no reply".into());
+    };
+    let RelayMessage::Opened { join_path, .. } = serde_json::from_str(&reply)? else {
+        return Err(format!("unexpected {reply}").into());
+    };
+    Ok((host, format!("http://{addr}{join_path}{MCP_SUFFIX}")))
+}
+
+type Host =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+#[tokio::test]
+async fn guest_input_waits_for_the_host() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (mut host, mcp_url) = open_session(&addr, Mode::Auto).await?;
+    let client = reqwest::Client::new();
+    let guest = tokio::spawn({
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        async move {
+            call(
+                &client,
+                &mcp_url,
+                "send_keys",
+                json!({ "keys": ["1", "enter"] }),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+    });
+    let Some(Ok(Message::Text(text))) = host.next().await else {
+        return Err("host got nothing".into());
+    };
+    let RelayMessage::Input { request_id, input } = serde_json::from_str(&text)? else {
+        return Err(format!("unexpected {text}").into());
+    };
+    assert_eq!(
+        input,
+        Input::Keys {
+            keys: vec![Key::Char('1'), Key::Enter]
+        }
+    );
+    let done = HostMessage::Done {
+        request_id,
+        outcome: Outcome::Denied,
+    };
+    host.send(Message::Text(serde_json::to_string(&done)?.into()))
+        .await?;
+    let result = guest.await??;
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(result.to_string().contains("denied"), "{result}");
+
+    let bad = call(&client, &mcp_url, "send_keys", json!({ "keys": ["hello"] })).await;
+    assert!(
+        bad.is_ok(),
+        "an unknown key is a JSON-RPC error, not a transport one"
+    );
+    Ok(())
 }
 
 async fn screen_text(client: &reqwest::Client, url: &str) -> Result<String, Error> {
@@ -87,7 +174,11 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
     .await?;
     assert_eq!(init["result"]["serverInfo"]["name"], "tma");
     let tools = rpc(&client, &mcp_url, "tools/list", json!({})).await?;
-    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(2));
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(7));
+
+    let refused = call(&client, &mcp_url, "send_prompt", json!({ "text": "hi" })).await?;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("read-only"), "{refused}");
 
     let mut text = String::new();
     for _ in 0..50 {

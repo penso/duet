@@ -7,7 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tma_protocol::{Mode, wire::TermSize};
+use tma_protocol::{
+    Mode,
+    wire::{Outcome, RelayMessage, TermSize},
+};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::token::TokenHash;
 
@@ -22,13 +26,24 @@ const MAX_ROWS: u16 = 200;
 /// Longest a session may live, whatever the host asks for.
 pub(crate) const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Guest requests waiting on the host at once, per session.
+const MAX_PENDING: usize = 8;
+
 pub(crate) struct Session {
     pub(crate) label: String,
+    /// The host's current mode, used to refuse early. The host re-checks.
     pub(crate) mode: Mode,
     pub(crate) expires_at: Instant,
     pub(crate) guest_token: TokenHash,
     pub(crate) screen: vt100::Parser,
+    to_host: mpsc::Sender<RelayMessage>,
+    pending: HashMap<u64, oneshot::Sender<Outcome>>,
+    next_request: u64,
 }
+
+/// Too many requests are already waiting on the host, or it is gone.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Busy;
 
 impl Session {
     pub(crate) fn new(
@@ -37,6 +52,7 @@ impl Session {
         ttl: Duration,
         size: TermSize,
         guest_token: TokenHash,
+        to_host: mpsc::Sender<RelayMessage>,
     ) -> Self {
         Self {
             label: clean_label(&label),
@@ -47,7 +63,39 @@ impl Session {
                 let (rows, cols) = dims(size);
                 vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
             },
+            to_host,
+            pending: HashMap::new(),
+            next_request: 0,
         }
+    }
+
+    /// Send a request to the host; the receiver resolves with its answer.
+    pub(crate) fn request(
+        &mut self,
+        message: impl FnOnce(u64) -> RelayMessage,
+    ) -> Result<oneshot::Receiver<Outcome>, Busy> {
+        self.pending.retain(|_, waiter| !waiter.is_closed());
+        if self.pending.len() >= MAX_PENDING {
+            return Err(Busy);
+        }
+        self.next_request += 1;
+        let id = self.next_request;
+        self.to_host.try_send(message(id)).map_err(|_| Busy)?;
+        let (tx, rx) = oneshot::channel();
+        self.pending.insert(id, tx);
+        Ok(rx)
+    }
+
+    /// The host answered request `id`. Unknown ids are ignored.
+    pub(crate) fn resolve(&mut self, id: u64, outcome: Outcome) {
+        if let Some(waiter) = self.pending.remove(&id) {
+            let _ = waiter.send(outcome);
+        }
+    }
+
+    /// Fire-and-forget message to the host.
+    pub(crate) fn notify(&self, message: RelayMessage) -> Result<(), Busy> {
+        self.to_host.try_send(message).map_err(|_| Busy)
     }
 
     pub(crate) fn is_expired(&self) -> bool {

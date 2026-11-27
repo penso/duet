@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Mode;
+use crate::{Input, Mode};
 
 /// Path of the host WebSocket on a relay.
 pub const HOST_PATH: &str = "/host";
@@ -33,6 +33,31 @@ pub enum HostMessage {
     Resize {
         size: TermSize,
     },
+    /// The supervisor changed the guests' mode.
+    SetMode {
+        mode: Mode,
+    },
+    /// Answer to [`RelayMessage::Input`] or [`RelayMessage::ModeRequest`].
+    Done {
+        request_id: u64,
+        outcome: Outcome,
+    },
+}
+
+/// What happened to a guest request. The host decides; the relay relays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Typed into the session, or the mode was granted.
+    Done,
+    /// The host's mode forbids it.
+    NotAllowed,
+    /// The supervisor said no.
+    Denied,
+    /// No supervisor is watching to approve it.
+    NoSupervisor,
+    /// The host could not deliver it to the terminal.
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +71,21 @@ pub enum RelayMessage {
     },
     Error {
         message: String,
+    },
+    /// A guest wants to type. The host checks its own mode before acting:
+    /// it never trusts the relay's opinion about what is allowed.
+    Input {
+        request_id: u64,
+        input: Input,
+    },
+    /// A guest asks for a higher mode.
+    ModeRequest {
+        request_id: u64,
+        mode: Mode,
+    },
+    /// A side message from a guest to the supervisor.
+    GuestNote {
+        text: String,
     },
 }
 

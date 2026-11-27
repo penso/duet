@@ -1450,12 +1450,14 @@ dependencies = [
  "crossterm",
  "futures-util",
  "portable-pty",
+ "serde",
  "serde_json",
  "tma-protocol",
  "tma-relay",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing-subscriber",
+ "vt100",
 ]
 
 [[package]]

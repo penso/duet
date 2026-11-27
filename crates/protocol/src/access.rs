@@ -2,6 +2,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::Key;
+
 /// A guest's permission mode, like an agent harness's permission modes.
 /// The supervisor picks it per invite and can change it at any time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -20,6 +22,36 @@ pub enum Mode {
 #[derive(Debug, thiserror::Error)]
 #[error("unknown mode `{0}`, expected read-only, ask, auto, or bypass")]
 pub struct UnknownMode(String);
+
+impl Mode {
+    /// The name used on the command line and in JSON.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Bypass => "bypass",
+        }
+    }
+
+    /// The next mode, for cycling with one key like Shift-Tab.
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::ReadOnly => Self::Ask,
+            Self::Ask => Self::Auto,
+            Self::Auto => Self::Bypass,
+            Self::Bypass => Self::ReadOnly,
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
 
 impl FromStr for Mode {
     type Err = UnknownMode;
@@ -43,8 +75,8 @@ pub enum Input {
     Prompt { text: String },
     /// Stop the agent's current turn (Escape / Ctrl-C).
     Interrupt,
-    /// Raw key bytes: menus, permission dialogs, anything.
-    Keys { bytes: Vec<u8> },
+    /// Key presses: menus, permission dialogs, anything.
+    Keys { keys: Vec<Key> },
 }
 
 impl Input {
@@ -139,7 +171,7 @@ mod tests {
         assert_eq!(Mode::ReadOnly.decide(&prompt("hi")), Decision::Deny);
         let keys = Action::SendInput {
             input: Input::Keys {
-                bytes: b"y".to_vec(),
+                keys: vec![Key::Char('y')],
             },
         };
         assert_eq!(Mode::ReadOnly.decide(&keys), Decision::Deny);
@@ -171,7 +203,7 @@ mod tests {
             },
             Action::SendInput {
                 input: Input::Keys {
-                    bytes: b"1".to_vec(),
+                    keys: vec![Key::Char('1')],
                 },
             },
         ] {
@@ -187,7 +219,7 @@ mod tests {
     fn bypass_allows_everything() {
         let keys = Action::SendInput {
             input: Input::Keys {
-                bytes: b"1".to_vec(),
+                keys: vec![Key::Char('1')],
             },
         };
         assert_eq!(Mode::Bypass.decide(&keys), Decision::Allow);
@@ -214,6 +246,9 @@ mod tests {
         assert_eq!("read-only".parse::<Mode>()?, Mode::ReadOnly);
         assert!("write".parse::<Mode>().is_err());
         assert_eq!(serde_json::to_string(&Mode::ReadOnly)?, "\"read-only\"");
+        for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
+            assert_eq!(mode.name().parse::<Mode>()?, mode);
+        }
         Ok(())
     }
 }

@@ -1,12 +1,21 @@
+mod approve;
+mod host;
+mod install;
 mod invite;
+mod mcp_server;
+mod overlay;
+mod pane;
 mod share;
+mod sink;
 
-use std::{ffi::OsString, time::Duration};
+use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use tma_protocol::Mode;
 use tokio::net::TcpListener;
+
+const DEFAULT_RELAY: &str = "http://127.0.0.1:7878";
 
 /// Share a live agent session with humans and other agents.
 #[derive(Parser)]
@@ -28,7 +37,7 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
         /// Relay URL.
-        #[arg(long, env = "TMA_RELAY", default_value = "http://127.0.0.1:7878")]
+        #[arg(long, env = "TMA_RELAY", default_value = DEFAULT_RELAY)]
         relay: String,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
         #[arg(last = true, required = true)]
@@ -36,8 +45,28 @@ enum Command {
     },
     /// Watch or join a shared session from a terminal.
     Join { link: String },
-    /// Serve the stdio MCP a host agent uses to create and revoke shares.
-    Mcp,
+    /// Serve the stdio MCP an agent uses to share its own session.
+    Mcp {
+        #[arg(long, env = "TMA_RELAY", default_value = DEFAULT_RELAY)]
+        relay: String,
+    },
+    /// Register `tma mcp` in Claude Code, Codex, Gemini CLI, and opencode.
+    Install {
+        /// Only these harnesses (default: every one installed).
+        #[arg(long = "harness", value_enum)]
+        harnesses: Vec<install::Harness>,
+        /// Relay the registered servers use (stored as TMA_RELAY).
+        #[arg(long)]
+        relay: Option<String>,
+        /// Print what would change without changing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Answer guest requests for a share started by `tma mcp`.
+    Approve {
+        #[arg(long)]
+        socket: PathBuf,
+    },
     /// Run a relay.
     Relay {
         #[arg(long, default_value = "127.0.0.1:7878")]
@@ -68,7 +97,13 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(code)
         },
         Command::Join { .. } => bail!("join is not implemented yet"),
-        Command::Mcp => bail!("mcp is not implemented yet"),
+        Command::Mcp { relay } => mcp_server::run(relay).await,
+        Command::Install {
+            harnesses,
+            relay,
+            dry_run,
+        } => install::run(&harnesses, relay.as_deref(), dry_run),
+        Command::Approve { socket } => approve::client(&socket).await,
         Command::Relay { listen, public_url } => {
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())

@@ -10,6 +10,7 @@ mod invite;
 mod mcp;
 mod session;
 mod token;
+mod tools;
 
 use std::sync::Arc;
 

@@ -132,16 +132,23 @@ Later: per-session rules like harness allow and deny lists (for example
 
 ## Approval prompt
 
-Shown in the host terminal as an overlay at the bottom row, with the agent
-kept running behind it:
+`tma share` draws it on the bottom row of the host terminal, with the agent
+kept running behind it; the keyboard belongs to tma until it is answered:
 
 ```
-codex-bot wants to send keys "1⏎" (critical: answers a dialog)
-[y] once  [a] auto for 10 min  [n] deny  [r] revoke guest
+tma ▸ guest wants to press keys '1' enter │ y once · b bypass 10 min · n deny · r end share
 ```
 
-Several pending requests queue; the guest's MCP call blocks until answered or
-times out (denied).
+Shares started by `tma mcp` show the same prompt in a `tma approve` pane
+opened below the agent. With no approver connected, guest input that needs
+approval is refused, never let through.
+
+Requests queue; the guest's MCP call blocks until answered or two minutes
+pass. Ctrl-] m (or `m` in the approve pane) cycles the guests' mode; `b`
+grants bypass for ten minutes, then the previous mode returns.
+
+The host re-checks every guest request against its own mode: the relay's
+check only refuses early, so a malicious relay cannot type into the host.
 
 ## Guest MCP tools
 
@@ -150,12 +157,11 @@ times out (denied).
 | `session_info`    | any   | Role, expiry, what is allowed            |
 | `read_screen`     | any   | Rendered text grid + cursor (vt100)      |
 | `read_scrollback` | any   | Last N lines                             |
-| `wait_for_change` | any   | Long poll since a sequence number        |
 | `send_message`    | any   | Side chat to the supervisor, not typed   |
 | `request_mode`    | any   | Ask the supervisor for a higher mode     |
 | `send_prompt`     | mode  | Text + Enter into the agent's prompt     |
-| `send_keys`       | mode  | Raw keys; always critical                |
-| `interrupt`       | mode  | Escape / Ctrl-C; always critical         |
+| `send_keys`       | mode  | Named keys or characters; critical       |
+| `interrupt`       | mode  | Escape; always critical                  |
 
 `tma_protocol::Mode::decide` holds this policy.
 
@@ -209,9 +215,9 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 
 1. **M0** scaffold, permission modes (done).
 2. **M1** relay, `tma share`, join links, `read_screen` over MCP (done).
-3. **M2** input tools, approval overlay, live mode switching.
-4. **M3** `tma mcp` + `tma install`: share from an existing session
-   (multiplexer pane, then transcripts).
+3. **M2** input tools, approval overlay, live mode switching (done).
+4. **M3** `tma mcp` + `tma install`: share from an existing session in a
+   tmux or Herdr pane (done); harness transcripts for plain terminals next.
 5. **M4** revoke, audit log, `wait_for_change`, scrollback.
 6. **M5** ACP mode.
 7. **M6** `tma join` and a web viewer for humans; approve from the phone.
