@@ -114,7 +114,8 @@ impl Pane {
     pub(crate) async fn send_text(&self, text: &str) -> anyhow::Result<()> {
         match self {
             Self::Tmux { id } => run("tmux", &["send-keys", "-t", id, "-l", "--", text]).await,
-            Self::Herdr { id } => run("herdr", &["pane", "send-text", id, text]).await,
+            // `--` so a prompt starting with `-` is text, not an option.
+            Self::Herdr { id } => run("herdr", &["pane", "send-text", id, "--", text]).await,
         }
         .map(drop)
     }

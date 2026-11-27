@@ -104,7 +104,8 @@ impl Input {
 
 /// Zero-width and format characters a terminal does not draw, which could
 /// hide a leading `/` or `!` from a naive prefix check.
-fn is_invisible(c: char) -> bool {
+#[must_use]
+pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'

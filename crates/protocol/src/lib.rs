@@ -6,5 +6,5 @@ mod access;
 mod keys;
 pub mod wire;
 
-pub use access::{Action, Decision, Input, Mode, UnknownMode};
+pub use access::{Action, Decision, Input, Mode, UnknownMode, is_invisible};
 pub use keys::{Key, UnknownKey};

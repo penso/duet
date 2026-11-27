@@ -136,7 +136,7 @@ Later: per-session rules like harness allow and deny lists (for example
 kept running behind it; the keyboard belongs to tma until it is answered:
 
 ```
-tma ▸ guest wants to press keys '1' enter │ y once · b bypass 10 min · n deny · r end share
+tma ▸ guest wants to press keys '1' enter │ y once · n deny · r end share
 ```
 
 Shares started by `tma mcp` show the same prompt in a `tma approve` pane
@@ -144,8 +144,15 @@ opened below the agent. With no approver connected, guest input that needs
 approval is refused, never let through.
 
 Requests queue; the guest's MCP call blocks until answered or two minutes
-pass. Ctrl-] m (or `m` in the approve pane) cycles the guests' mode; `b`
-grants bypass for ten minutes, then the previous mode returns.
+pass. Ctrl-] m (or `m` in the approve pane) cycles the guests' mode;
+bypass lasts ten minutes, then the previous mode returns. No single
+answer key grants bypass.
+
+The supervisor always sees exactly what they approve: questions wrap over
+several rows, input too long to review (over ~250 characters) is refused
+rather than shortened, and control, format, and text-direction characters
+are shown escaped. Keys pressed within 0.6 s of a question appearing are
+ignored, so typing meant for the agent cannot approve by accident.
 
 The host re-checks every guest request against its own mode: the relay's
 check only refuses early, so a malicious relay cannot type into the host.

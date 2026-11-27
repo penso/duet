@@ -231,6 +231,9 @@ async fn wait(
             "No supervisor is watching to approve it; ask the host to open `tma approve`.".into(),
         ),
         Ok(Ok(Outcome::Failed)) => error("The host could not deliver it.".into()),
+        Ok(Ok(Outcome::TooLong)) => error(
+            "Too long for the supervisor to review; send it in shorter pieces (about 250 characters).".into(),
+        ),
         Ok(Err(_)) => error("The session ended.".into()),
         Err(_) => error("No answer from the supervisor in time.".into()),
     }

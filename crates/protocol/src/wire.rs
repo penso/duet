@@ -58,6 +58,8 @@ pub enum Outcome {
     NoSupervisor,
     /// The host could not deliver it to the terminal.
     Failed,
+    /// Too long for the supervisor to review in full, so refused unseen.
+    TooLong,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

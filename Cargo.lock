@@ -1449,6 +1449,8 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "getrandom 0.4.3",
+ "hex",
  "portable-pty",
  "serde",
  "serde_json",

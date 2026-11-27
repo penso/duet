@@ -2,13 +2,14 @@
 //! agent's terminal: a local socket, and the `tma approve` pane reading it.
 
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     io::{IsTerminal, Read, Write},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -36,16 +37,38 @@ enum FromApprover {
     CycleMode,
 }
 
-/// A directory only this user can enter, holding the approval socket, so
-/// other local users cannot answer for the supervisor.
+/// Keys this soon after a question appears are ignored, so a keystroke
+/// meant for something else cannot answer it.
+const ARM_AFTER: Duration = Duration::from_millis(600);
+
+/// A fresh directory only this user can enter, holding the approval
+/// socket, so other local users cannot answer for the supervisor.
+///
+/// The name is random and creation fails if it exists, so another user
+/// cannot plant the directory (or a symlink) in a shared `/tmp` first.
 pub(crate) fn private_socket_path() -> anyhow::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("tma-{}", std::process::id()));
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
+    let dir = base.join(format!("tma-{}", hex::encode(random)));
     std::fs::DirBuilder::new()
         .mode(0o700)
-        .recursive(true)
         .create(&dir)
         .with_context(|| format!("could not create {}", dir.display()))?;
+    owner_of_private_dir(&dir)?;
     Ok(dir.join("approve.sock"))
+}
+
+/// The owner of `dir`, after checking it is a real directory that only its
+/// owner can enter. We just created it, so its owner is us.
+fn owner_of_private_dir(dir: &Path) -> anyhow::Result<u32> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+        bail!("{} is not a private directory", dir.display());
+    }
+    Ok(meta.uid())
 }
 
 /// Serve approvals on `path` until the questions channel closes. Questions
@@ -57,13 +80,17 @@ pub(crate) async fn serve(
     mut notes: mpsc::Receiver<String>,
     events: mpsc::Sender<Event>,
 ) -> anyhow::Result<()> {
+    let dir = path.parent().context("socket path has no directory")?;
+    let our_uid = owner_of_private_dir(dir)?;
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let mut client: Option<(
         tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
         OwnedWriteHalf,
     )> = None;
-    let mut waiting: HashMap<u64, oneshot::Sender<Answer>> = HashMap::new();
+    // Open questions, in order, with the exact text the supervisor sees.
+    let mut waiting: BTreeMap<u64, (String, oneshot::Sender<Answer>)> = BTreeMap::new();
     let mut next_id = 0_u64;
     loop {
         let line = async {
@@ -75,12 +102,16 @@ pub(crate) async fn serve(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                // Only this user may supervise, whatever the file modes say.
+                if stream.peer_cred().map(|cred| cred.uid()).ok() != Some(our_uid) {
+                    continue;
+                }
                 let (read, mut write) = stream.into_split();
                 send(&mut write, &ToApprover::Hello { link: link.clone() }).await;
                 // Re-show what is still open to the new approver.
-                for id in waiting.keys() {
-                    let text = format!("pending request #{id}");
-                    send(&mut write, &ToApprover::Question { id: *id, text }).await;
+                for (id, (text, _)) in &waiting {
+                    let question = ToApprover::Question { id: *id, text: text.clone() };
+                    send(&mut write, &question).await;
                 }
                 client = Some((BufReader::new(read).lines(), write));
             },
@@ -91,8 +122,8 @@ pub(crate) async fn serve(
                     continue;
                 };
                 next_id += 1;
-                if send(write, &ToApprover::Question { id: next_id, text }).await {
-                    waiting.insert(next_id, reply);
+                if send(write, &ToApprover::Question { id: next_id, text: text.clone() }).await {
+                    waiting.insert(next_id, (text, reply));
                 } else {
                     let _ = reply.send(Answer::Unavailable);
                 }
@@ -105,7 +136,7 @@ pub(crate) async fn serve(
             line = line => match line {
                 Ok(Some(line)) => match serde_json::from_str(&line) {
                     Ok(FromApprover::Answer { id, answer }) => {
-                        if let Some(reply) = waiting.remove(&id) {
+                        if let Some((_, reply)) = waiting.remove(&id) {
                             let _ = reply.send(answer);
                         }
                     },
@@ -114,7 +145,7 @@ pub(crate) async fn serve(
                 },
                 Ok(None) | Err(_) => {
                     client = None;
-                    for (_, reply) in waiting.drain() {
+                    for (_, (_, reply)) in std::mem::take(&mut waiting) {
                         let _ = reply.send(Answer::Unavailable);
                     }
                 },
@@ -122,6 +153,7 @@ pub(crate) async fn serve(
         }
     }
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(dir);
     Ok(())
 }
 
@@ -162,6 +194,8 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
         "tma approvals. m cycle guest mode · q quit (guests then cannot type)",
     )?;
     let mut open: Vec<u64> = Vec::new();
+    // When the oldest open question was shown; see `ARM_AFTER`.
+    let mut shown_at = Instant::now();
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -172,9 +206,12 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
                 match serde_json::from_str::<ToApprover>(&line) {
                     Ok(ToApprover::Hello { link }) => say(&mut out, &format!("sharing: {}", printable(&link, 300)))?,
                     Ok(ToApprover::Question { id, text }) => {
+                        if open.is_empty() {
+                            shown_at = Instant::now();
+                        }
                         open.push(id);
                         say(&mut out, &format!(
-                            "\x1b[7m▸ {}\x1b[0m  y once · b bypass 10 min · n deny · r end share",
+                            "\x1b[7m▸ {}\x1b[0m  y once · n deny · r end share",
                             printable(&text, 300)
                         ))?;
                     },
@@ -185,7 +222,6 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
             Some(key) = keys.recv() => {
                 let answer = match key {
                     b'y' | b'Y' => Answer::Once,
-                    b'b' | b'B' => Answer::Bypass,
                     b'n' | b'N' | 0x1b => Answer::Deny,
                     b'r' | b'R' => Answer::Revoke,
                     b'm' | b'M' => {
@@ -195,10 +231,11 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
                     b'q' | b'Q' | 0x03 | PREFIX => break,
                     _ => continue,
                 };
-                if open.is_empty() {
+                if open.is_empty() || shown_at.elapsed() < ARM_AFTER {
                     continue;
                 }
                 let id = open.remove(0);
+                shown_at = Instant::now();
                 reply(&mut write, &FromApprover::Answer { id, answer }).await?;
                 say(&mut out, &format!("  → {answer:?}"))?;
             },
@@ -222,6 +259,24 @@ fn say(out: &mut impl Write, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_dirs_are_fresh_and_private() -> anyhow::Result<()> {
+        let a = private_socket_path()?;
+        let b = private_socket_path()?;
+        assert_ne!(a, b);
+        let dir = a.parent().context("no dir")?;
+        let mode = std::fs::metadata(dir)?.mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // Reusing an existing directory is refused.
+        assert!(std::fs::DirBuilder::new().mode(0o700).create(dir).is_err());
+        for path in [a, b] {
+            if let Some(dir) = path.parent() {
+                std::fs::remove_dir(dir)?;
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn questions_without_an_approver_are_unavailable() -> anyhow::Result<()> {
@@ -254,7 +309,7 @@ mod tests {
             if let Ok(stream) = UnixStream::connect(&path).await {
                 break stream;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let (read, mut write) = stream.split();
         let mut lines = BufReader::new(read).lines();

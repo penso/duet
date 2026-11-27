@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
-    Action, Decision, Input, Mode,
+    Action, Decision, Input, Mode, is_invisible,
     wire::{HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage, TermSize},
 };
 use tokio::{
@@ -25,7 +25,7 @@ use crate::sink::Sink;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// How long the `b` answer puts guests in bypass mode.
+/// How long guests stay in bypass mode once the supervisor picks it.
 pub(crate) const BYPASS_LEASE: Duration = Duration::from_secs(10 * 60);
 
 /// What the supervisor answered.
@@ -33,8 +33,6 @@ pub(crate) const BYPASS_LEASE: Duration = Duration::from_secs(10 * 60);
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Answer {
     Once,
-    /// Allow, and let guests bypass approval for [`BYPASS_LEASE`].
-    Bypass,
     Deny,
     /// Deny and end the share.
     Revoke,
@@ -229,18 +227,18 @@ impl Link {
                         spawn_delivery(request_id, input, sink.clone(), events_tx.clone());
                     },
                     Decision::AskSupervisor => {
-                        let text = format!("guest wants to {}", describe(&input));
-                        let answer = ask(supervisor, text);
+                        // The supervisor must see exactly what they approve:
+                        // never a shortened version.
+                        let Some(description) = describe(&input) else {
+                            return self.done(request_id, Outcome::TooLong).await;
+                        };
+                        let answer = ask(supervisor, format!("guest wants to {description}"));
                         let sink = sink.clone();
                         let events_tx = events_tx.clone();
                         tokio::spawn(async move {
-                            let answer = answer.await;
-                            match answer {
-                                Answer::Once | Answer::Bypass => {
-                                    if answer == Answer::Bypass {
-                                        let _ = events_tx.send(Event::SetMode(Mode::Bypass)).await;
-                                    }
-                                    deliver(request_id, &input, &sink, &events_tx).await;
+                            match answer.await {
+                                Answer::Once => {
+                                    deliver(request_id, &input, &sink, &events_tx).await
                                 },
                                 other => finish(request_id, other, &events_tx).await,
                             }
@@ -256,7 +254,7 @@ impl Link {
                 let events_tx = events_tx.clone();
                 tokio::spawn(async move {
                     match answer.await {
-                        Answer::Once | Answer::Bypass => {
+                        Answer::Once => {
                             let _ = events_tx.send(Event::SetMode(mode)).await;
                             let _ = events_tx
                                 .send(Event::Done {
@@ -339,29 +337,42 @@ async fn deliver(request_id: u64, input: &Input, sink: &Sink, events_tx: &mpsc::
         .await;
 }
 
-/// A one-line, terminal-safe description of guest input.
-pub(crate) fn describe(input: &Input) -> String {
-    match input {
-        Input::Prompt { text } => format!("send prompt \"{}\"", printable(text, 120)),
+/// Longest description the supervisor is asked to review, in characters.
+/// It wraps over a few rows of the approval bar.
+pub(crate) const REVIEW_LIMIT: usize = 300;
+
+/// A terminal-safe description of guest input, complete or not at all:
+/// input too long to show in full is never described in part.
+pub(crate) fn describe(input: &Input) -> Option<String> {
+    let text = match input {
+        Input::Prompt { text } => format!("send prompt \"{}\"", escaped(text)),
         Input::Interrupt => "interrupt the agent (Escape)".into(),
         Input::Keys { keys } => {
             let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
-            format!("press keys {}", printable(&keys.join(" "), 120))
+            format!("press keys {}", escaped(&keys.join(" ")))
         },
-    }
+    };
+    (text.chars().count() <= REVIEW_LIMIT).then_some(text)
 }
 
 /// Guest-controlled text made safe to print in the host's terminal:
-/// control characters are escaped, and length is capped.
+/// control, format, and text-direction characters are escaped, so what
+/// the supervisor reads is what the guest sent. `max_chars` caps notes.
 pub(crate) fn printable(text: &str, max_chars: usize) -> String {
+    let mut out: String = escaped(text).chars().take(max_chars).collect();
+    if out.len() < escaped(text).len() {
+        out.push('…');
+    }
+    out
+}
+
+fn escaped(text: &str) -> String {
     let mut out = String::new();
-    for (count, c) in text.chars().enumerate() {
-        if count == max_chars {
-            out.push('…');
-            break;
-        }
+    for c in text.chars() {
         if c.is_control() {
             out.extend(c.escape_default());
+        } else if is_invisible(c) {
+            out.extend(c.escape_unicode());
         } else {
             out.push(c);
         }
@@ -402,9 +413,23 @@ mod tests {
 
     #[test]
     fn guest_text_cannot_drive_the_host_terminal() {
-        let shown = printable("hi\x1b[2J\r\u{9b}31m", 100);
+        let shown = printable("hi\x1b[2J\r\u{9b}31m\u{202e}cba", 100);
         assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.contains("\\u{202e}"), "{shown:?}");
         assert_eq!(printable("abcdef", 3), "abc…");
+        assert_eq!(printable("abc", 3), "abc");
+    }
+
+    #[test]
+    fn long_input_is_refused_not_shortened() {
+        let short = Input::Prompt {
+            text: "a".repeat(200),
+        };
+        assert!(describe(&short).is_some_and(|text| text.contains(&"a".repeat(200))));
+        let long = Input::Prompt {
+            text: format!("{}; rm -rf ~", "a".repeat(400)),
+        };
+        assert_eq!(describe(&long), None);
     }
 
     #[test]
@@ -412,6 +437,6 @@ mod tests {
         let input = Input::Keys {
             keys: vec![Key::Char('1'), Key::Enter],
         };
-        assert_eq!(describe(&input), "press keys '1' enter");
+        assert_eq!(describe(&input).as_deref(), Some("press keys '1' enter"));
     }
 }
