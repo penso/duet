@@ -136,7 +136,7 @@ Later: per-session rules like harness allow and deny lists (for example
 kept running behind it; the keyboard belongs to tma until it is answered:
 
 ```
-tma ▸ guest wants to press keys '1' enter │ y once · n deny · r end share
+tma > guest wants to press keys '1' enter | y once | n deny | r end share
 ```
 
 Shares started by `tma mcp` show the same prompt in a `tma approve` pane
@@ -150,8 +150,9 @@ answer key grants bypass.
 
 The supervisor always sees exactly what they approve: questions wrap over
 several rows, input too long to review (over ~250 characters) is refused
-rather than shortened, and control, format, and text-direction characters
-are shown escaped. Keys pressed within 0.6 s of a question appearing are
+rather than shortened, and only printable ASCII is shown as is: every other
+character (control, invisible, wide, combining, text-direction) is shown
+escaped, so one character is one column and nothing can hide or reorder. Keys pressed within 0.6 s of a question appearing are
 ignored, so typing meant for the agent cannot approve by accident.
 
 The host re-checks every guest request against its own mode: the relay's

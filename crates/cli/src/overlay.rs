@@ -32,7 +32,7 @@ pub(crate) enum KeyAction {
 /// under it.
 const ARM_AFTER: Duration = Duration::from_millis(600);
 
-const OPTIONS: &str = "y once · n deny · r end share";
+const OPTIONS: &str = "y once | n deny | r end share";
 
 pub(crate) struct Overlay {
     questions: VecDeque<Question>,
@@ -135,7 +135,7 @@ impl Overlay {
                 self.prefix = true;
                 self.note(
                     out,
-                    "tma: m cycle guest mode · l show link · Ctrl-] send Ctrl-]".into(),
+                    "tma: m cycle guest mode | l show link | Ctrl-] send Ctrl-]".into(),
                 )?;
                 Ok(KeyAction::Nothing)
             },
@@ -157,9 +157,9 @@ impl Overlay {
                 1 => String::new(),
                 n => format!(" (+{} more)", n - 1),
             };
-            return Some(format!("tma ▸ {}{more} │ {OPTIONS}", question.text));
+            return Some(format!("tma > {}{more} | {OPTIONS}", question.text));
         }
-        self.note.as_ref().map(|(text, _)| format!("tma ▸ {text}"))
+        self.note.as_ref().map(|(text, _)| format!("tma > {text}"))
     }
 
     fn size(&self) -> (u16, u16) {
@@ -182,7 +182,7 @@ impl Overlay {
             return lines.into_iter().take(room).collect();
         }
         wrap(
-            &format!("tma ▸ a guest request does not fit; enlarge the window │ {OPTIONS}"),
+            &format!("tma > a guest request does not fit; enlarge the window | {OPTIONS}"),
             usize::from(cols),
         )
         .into_iter()
@@ -196,7 +196,8 @@ impl Overlay {
         let (rows, cols) = self.size();
         let lines = self.lines(rows, cols);
         let height = u16::try_from(lines.len()).unwrap_or(rows);
-        out.write_all(b"\x1b7")?;
+        // No autowrap while drawing, so a line can never spill onto the next.
+        out.write_all(b"\x1b7\x1b[?7l")?;
         let screen_rows: Vec<String> = self.screen.screen().rows_formatted(0, cols).collect();
         for row in rows.saturating_sub(self.drawn)..rows.saturating_sub(height) {
             let original = screen_rows.get(usize::from(row)).map_or("", String::as_str);
@@ -210,7 +211,7 @@ impl Overlay {
                 top + i + 1
             )?;
         }
-        out.write_all(b"\x1b8")?;
+        out.write_all(b"\x1b[?7h\x1b8")?;
         self.drawn = height;
         out.flush()
     }
@@ -221,7 +222,9 @@ impl Overlay {
     }
 }
 
-/// Split `text` into lines of at most `width` characters.
+/// Split `text` into lines of at most `width` characters. Bar text is
+/// printable ASCII (guest text goes through `host::escaped`), so one
+/// character is one column.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     chars

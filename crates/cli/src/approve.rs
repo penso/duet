@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use crate::{
-    host::{Answer, Event, Question, printable},
+    host::{Answer, Event, Question, escaped, printable},
     overlay::PREFIX,
 };
 
@@ -211,8 +211,10 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
                         }
                         open.push(id);
                         say(&mut out, &format!(
-                            "\x1b[7m▸ {}\x1b[0m  y once · n deny · r end share",
-                            printable(&text, 300)
+                            "\x1b[7m> {}\x1b[0m  y once | n deny | r end share",
+                            // Whole: the host already refused anything too
+                            // long to review, and this is printable ASCII.
+                            escaped(&text)
                         ))?;
                     },
                     Ok(ToApprover::Note { text }) => say(&mut out, &format!("· {}", printable(&text, 300)))?,

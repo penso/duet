@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
-    Action, Decision, Input, Mode, is_invisible,
+    Action, Decision, Input, Mode,
     wire::{HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage, TermSize},
 };
 use tokio::{
@@ -232,7 +232,7 @@ impl Link {
                         let Some(description) = describe(&input) else {
                             return self.done(request_id, Outcome::TooLong).await;
                         };
-                        let answer = ask(supervisor, format!("guest wants to {description}"));
+                        let answer = ask(supervisor, description);
                         let sink = sink.clone();
                         let events_tx = events_tx.clone();
                         tokio::spawn(async move {
@@ -352,12 +352,13 @@ pub(crate) fn describe(input: &Input) -> Option<String> {
             format!("press keys {}", escaped(&keys.join(" ")))
         },
     };
-    (text.chars().count() <= REVIEW_LIMIT).then_some(text)
+    let question = format!("guest wants to {text}");
+    (question.len() <= REVIEW_LIMIT).then_some(question)
 }
 
-/// Guest-controlled text made safe to print in the host's terminal:
-/// control, format, and text-direction characters are escaped, so what
-/// the supervisor reads is what the guest sent. `max_chars` caps notes.
+/// Guest-controlled text made safe to print in the host's terminal, cut
+/// to `max_chars` with a mark. For notes only: questions use [`escaped`]
+/// whole, after [`describe`] checked their length.
 pub(crate) fn printable(text: &str, max_chars: usize) -> String {
     let mut out: String = escaped(text).chars().take(max_chars).collect();
     if out.len() < escaped(text).len() {
@@ -366,15 +367,17 @@ pub(crate) fn printable(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn escaped(text: &str) -> String {
+/// Only printable ASCII is shown as is; every other character is escaped
+/// (`\n`, `\u{202e}`). So what the supervisor reads is exactly what the
+/// guest sent, one column per character: no invisible, combining, wide,
+/// or text-direction character can hide or reorder anything.
+pub(crate) fn escaped(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else if is_invisible(c) {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
+        match c {
+            ' '..='~' => out.push(c),
+            '\n' | '\r' | '\t' => out.extend(c.escape_default()),
+            _ => out.extend(c.escape_unicode()),
         }
     }
     out
@@ -416,6 +419,9 @@ mod tests {
         let shown = printable("hi\x1b[2J\r\u{9b}31m\u{202e}cba", 100);
         assert!(!shown.chars().any(char::is_control), "{shown:?}");
         assert!(shown.contains("\\u{202e}"), "{shown:?}");
+        // Wide, combining, and tag characters are escaped too.
+        let shown = printable("ｗ\u{301}\u{e0041}é", 100);
+        assert!(shown.is_ascii(), "{shown:?}");
         assert_eq!(printable("abcdef", 3), "abc…");
         assert_eq!(printable("abc", 3), "abc");
     }
@@ -437,6 +443,9 @@ mod tests {
         let input = Input::Keys {
             keys: vec![Key::Char('1'), Key::Enter],
         };
-        assert_eq!(describe(&input).as_deref(), Some("press keys '1' enter"));
+        assert_eq!(
+            describe(&input).as_deref(),
+            Some("guest wants to press keys '1' enter")
+        );
     }
 }
