@@ -1,0 +1,201 @@
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+/// A guest's permission mode, like an agent harness's permission modes.
+/// The supervisor picks it per invite and can change it at any time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// Watches only; every input is refused.
+    ReadOnly,
+    /// Every input waits for the supervisor.
+    Ask,
+    /// Ordinary prompts go through; critical input waits for the supervisor.
+    Auto,
+    /// Everything goes through. Meant for short, time-boxed leases.
+    Bypass,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown mode `{0}`, expected read-only, ask, auto, or bypass")]
+pub struct UnknownMode(String);
+
+impl FromStr for Mode {
+    type Err = UnknownMode;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "read-only" => Ok(Self::ReadOnly),
+            "ask" => Ok(Self::Ask),
+            "auto" => Ok(Self::Auto),
+            "bypass" => Ok(Self::Bypass),
+            other => Err(UnknownMode(other.to_owned())),
+        }
+    }
+}
+
+/// Input a guest wants to put into the host terminal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Input {
+    /// Text submitted to the agent's prompt, followed by Enter.
+    Prompt { text: String },
+    /// Stop the agent's current turn (Escape / Ctrl-C).
+    Interrupt,
+    /// Raw key bytes: menus, permission dialogs, anything.
+    Keys { bytes: Vec<u8> },
+}
+
+impl Input {
+    /// Critical input can change what the host agent is allowed to do or
+    /// reach outside its conversation, so `Auto` still asks for it.
+    ///
+    /// Raw keys are critical because they can answer the host agent's own
+    /// tool approval dialogs. Prompts starting with `/` are harness commands
+    /// (mode, permissions, config) and `!` runs a shell in Claude Code.
+    #[must_use]
+    pub fn is_critical(&self) -> bool {
+        match self {
+            Self::Prompt { text } => {
+                let text = text.trim_start();
+                text.starts_with('/') || text.starts_with('!') || text.contains('\u{1b}')
+            },
+            Self::Interrupt | Self::Keys { .. } => true,
+        }
+    }
+}
+
+/// Something a guest asks the relay to do on a shared session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    ReadScreen,
+    ReadScrollback,
+    /// Side message to the supervisor; never typed into the agent.
+    Message,
+    /// Ask the supervisor for a higher mode.
+    RequestMode {
+        mode: Mode,
+    },
+    SendInput {
+        input: Input,
+    },
+}
+
+/// How the relay answers an [`Action`] before any human is involved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    /// Show it in the supervisor's terminal and wait for their answer.
+    AskSupervisor,
+    Deny,
+}
+
+impl Mode {
+    /// The single place where guest access policy is decided.
+    #[must_use]
+    pub fn decide(self, action: &Action) -> Decision {
+        match action {
+            Action::ReadScreen | Action::ReadScrollback | Action::Message => Decision::Allow,
+            Action::RequestMode { mode } if *mode <= self => Decision::Allow,
+            Action::RequestMode { .. } => Decision::AskSupervisor,
+            Action::SendInput { input } => match self {
+                Self::ReadOnly => Decision::Deny,
+                Self::Ask => Decision::AskSupervisor,
+                Self::Auto if input.is_critical() => Decision::AskSupervisor,
+                Self::Auto | Self::Bypass => Decision::Allow,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(text: &str) -> Action {
+        Action::SendInput {
+            input: Input::Prompt { text: text.into() },
+        }
+    }
+
+    #[test]
+    fn read_only_never_types() {
+        assert_eq!(Mode::ReadOnly.decide(&prompt("hi")), Decision::Deny);
+        let keys = Action::SendInput {
+            input: Input::Keys {
+                bytes: b"y".to_vec(),
+            },
+        };
+        assert_eq!(Mode::ReadOnly.decide(&keys), Decision::Deny);
+    }
+
+    #[test]
+    fn ask_asks_for_everything() {
+        assert_eq!(Mode::Ask.decide(&prompt("hi")), Decision::AskSupervisor);
+    }
+
+    #[test]
+    fn auto_lets_plain_prompts_through() {
+        assert_eq!(Mode::Auto.decide(&prompt("run the tests")), Decision::Allow);
+    }
+
+    #[test]
+    fn auto_asks_for_critical_input() {
+        for action in [
+            prompt("/permissions"),
+            prompt("  !rm -rf target"),
+            prompt("hi\u{1b}[A"),
+            Action::SendInput {
+                input: Input::Interrupt,
+            },
+            Action::SendInput {
+                input: Input::Keys {
+                    bytes: b"1".to_vec(),
+                },
+            },
+        ] {
+            assert_eq!(
+                Mode::Auto.decide(&action),
+                Decision::AskSupervisor,
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bypass_allows_everything() {
+        let keys = Action::SendInput {
+            input: Input::Keys {
+                bytes: b"1".to_vec(),
+            },
+        };
+        assert_eq!(Mode::Bypass.decide(&keys), Decision::Allow);
+    }
+
+    #[test]
+    fn everyone_can_read_and_message() {
+        for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
+            for action in [Action::ReadScreen, Action::ReadScrollback, Action::Message] {
+                assert_eq!(mode.decide(&action), Decision::Allow);
+            }
+        }
+    }
+
+    #[test]
+    fn upgrades_need_the_supervisor() {
+        let up = Action::RequestMode { mode: Mode::Auto };
+        assert_eq!(Mode::ReadOnly.decide(&up), Decision::AskSupervisor);
+        assert_eq!(Mode::Bypass.decide(&up), Decision::Allow);
+    }
+
+    #[test]
+    fn mode_round_trips_through_cli_and_json() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!("read-only".parse::<Mode>()?, Mode::ReadOnly);
+        assert!("write".parse::<Mode>().is_err());
+        assert_eq!(serde_json::to_string(&Mode::ReadOnly)?, "\"read-only\"");
+        Ok(())
+    }
+}

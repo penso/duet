@@ -1,0 +1,17 @@
+[package]
+name                 = "tma-protocol"
+description          = "Wire types shared by the tma host, relay, and guests"
+edition.workspace    = true
+license.workspace    = true
+rust-version.workspace = true
+version.workspace    = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

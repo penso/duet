@@ -1,0 +1,5 @@
+# https://rust-lang.github.io/rustfmt/ (stable options only)
+match_block_trailing_comma = true
+style_edition              = "2024"
+use_field_init_shorthand   = true
+use_try_shorthand          = true

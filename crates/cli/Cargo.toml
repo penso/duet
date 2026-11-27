@@ -1,0 +1,15 @@
+[package]
+name                 = "tma"
+description          = "Share a live agent session with humans and other agents"
+edition.workspace    = true
+license.workspace    = true
+rust-version.workspace = true
+version.workspace    = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+tma-protocol = { workspace = true }
