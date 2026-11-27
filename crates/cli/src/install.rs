@@ -237,10 +237,10 @@ mod tests {
         let (claude, text) = slash_command(Harness::Claude)?;
         assert!(claude.ends_with("commands/tma.md"));
         assert!(text.starts_with("---\ndescription: "));
-        assert!(text.contains("The user ran `/tma $ARGUMENTS`."));
+        assert!(text.contains("`/tma $ARGUMENTS`, with"));
         let (gemini, text) = slash_command(Harness::Gemini)?;
         assert!(gemini.ends_with(".gemini/commands/tma.toml"));
-        assert!(text.contains("The user ran `/tma {{args}}`."));
+        assert!(text.contains("`/tma {{args}}`, with"));
         assert!(text.contains("prompt = \"\"\"\n"));
         let (opencode, _) = slash_command(Harness::Opencode)?;
         assert!(

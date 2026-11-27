@@ -84,7 +84,7 @@ impl Source {
         }
         Ok(Self {
             kind: Kind::Inbox,
-            label: "agent".into(),
+            label: parent_name().unwrap_or_else(|| "agent".into()),
             view: View::Conversation,
             size: CONVERSATION_SIZE,
             sink: Sink::Inbox(Inbox::default()),
@@ -111,6 +111,21 @@ impl Source {
             Feed::Posts => {},
         }
     }
+}
+
+/// The name of the program that started `tma mcp`: the agent's harness.
+fn parent_name() -> Option<String> {
+    let parent = std::os::unix::process::parent_id().to_string();
+    let output = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &parent])
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let name = std::path::Path::new(&path)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    (!name.is_empty()).then_some(name)
 }
 
 async fn follow_conversation(

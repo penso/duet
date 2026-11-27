@@ -141,9 +141,15 @@ async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value 
                          approval is refused; in auto mode plain prompts still go through."
                     };
                     let text = format!(
-                        "{}\nShared: {}.\n{approvals}\nGive the user this block to send.",
+                        "{}\nShared: {}.\n{approvals}\nGive the user this block to send.{}",
                         invite::banner(&share.label, share.mode, share.ttl, &share.link),
                         share.kind.describe(),
+                        if share.inbox.is_some() {
+                            "\nGuests only see what you post: now call share_post with a two-line \
+                             summary of this session so far."
+                        } else {
+                            ""
+                        },
                     );
                     *active = Some(share);
                     ok(text)
