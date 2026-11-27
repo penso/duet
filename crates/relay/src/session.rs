@@ -12,7 +12,12 @@ use tma_protocol::{Mode, wire::TermSize};
 use crate::token::TokenHash;
 
 /// Lines of history kept per session for scrollback.
-const SCROLLBACK_LINES: usize = 2_000;
+const SCROLLBACK_LINES: usize = 1_000;
+
+/// Largest screen the relay emulates. Hosts are untrusted, and vt100
+/// allocates every cell, scrollback included, up front.
+const MAX_COLS: u16 = 400;
+const MAX_ROWS: u16 = 200;
 
 /// Longest a session may live, whatever the host asks for.
 pub(crate) const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -50,10 +55,10 @@ impl Session {
     }
 }
 
-/// A host-reported size as vt100 wants it; zero becomes one.
+/// A host-reported size as vt100 wants it, clamped to `1..=MAX`.
 pub(crate) fn dims(size: TermSize) -> (NonZeroU16, NonZeroU16) {
-    let nonzero = |n| NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN);
-    (nonzero(size.rows), nonzero(size.cols))
+    let clamp = |n: u16, max: u16| NonZeroU16::new(n.min(max)).unwrap_or(NonZeroU16::MIN);
+    (clamp(size.rows, MAX_ROWS), clamp(size.cols, MAX_COLS))
 }
 
 /// Labels are host-chosen text shown to guest agents: keep them short,
@@ -123,6 +128,18 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_are_clamped() {
+        let huge = TermSize {
+            cols: u16::MAX,
+            rows: u16::MAX,
+        };
+        let (rows, cols) = dims(huge);
+        assert_eq!((rows.get(), cols.get()), (MAX_ROWS, MAX_COLS));
+        let (rows, cols) = dims(TermSize { cols: 0, rows: 0 });
+        assert_eq!((rows.get(), cols.get()), (1, 1));
+    }
 
     #[test]
     fn labels_are_cleaned() {
