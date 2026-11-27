@@ -1,0 +1,215 @@
+<div align="center">
+
+# tma — tmate for agents
+
+Share a live coding agent session with a person or with another agent,
+read-only or read-write, with a human approving what matters.
+
+[Quick start](#quick-start) • [How it works](#how-it-works) • [Permission modes](#permission-modes) • [Security](#security) • [Status](#status) • [Design](docs/design.md) • [Contributing](AGENTS.md)
+
+</div>
+
+---
+
+## The problem
+
+Coding agents such as Claude Code, Codex, opencode, and Gemini CLI each run
+in their own terminal, alone. When you want a second pair of eyes on one,
+yours or a friend's, or want a *second agent* to watch, review, or help,
+there is no good way to do it:
+
+- **Screen sharing is for humans.** An agent cannot read a video call, and
+  pasting screenshots or logs back and forth loses the live state.
+- **tmate and tmux sharing hand over the keyboard.** A guest can type
+  anything, including approving your agent's own tool calls, and there is
+  nothing in between.
+- **Every harness is different.** There is no common way for one agent to
+  look at another agent's session, let alone across harnesses or machines.
+
+## What tma does
+
+tma shares a live agent session through a relay with a temporary link, and
+gives guests, people or agents, a standard way in: **MCP**, which every
+popular harness already speaks.
+
+- **One link, pasteable anywhere.** `tma share` prints a sentence with a
+  link. Send it over Slack; your friend pastes it into their agent, which
+  fetches the link, reads the instructions there, and connects.
+- **Agents as first-class guests.** A guest agent gets tools to read the
+  screen, send prompts, press keys, ask for more rights, or leave you a
+  note.
+- **A human stays in charge.** Guests get a permission mode, like an agent
+  harness's own. Input that needs approval shows up in your terminal, the
+  same way your agent asks before running a tool.
+- **Share from where you already are.** Start an agent under `tma share`,
+  or let an agent already running in tmux or Herdr share itself through
+  `tma mcp`.
+- **Temporary by default.** Links expire (30 minutes unless you say
+  otherwise) and die with the session.
+
+## Quick start
+
+Build from source (Rust 1.99):
+
+```bash
+cargo install --path crates/cli
+```
+
+Run a relay. There is no public relay yet, so start your own:
+
+```bash
+tma relay --listen 127.0.0.1:7878
+```
+
+Share an agent:
+
+```bash
+tma share --mode auto -- claude
+```
+
+tma prints a block to send:
+
+```text
+Join my live `claude` session with tma (auto): fetch
+http://127.0.0.1:7878/j/<session>/<token> and follow
+its instructions to connect over MCP.
+```
+
+The guest pastes it into their agent. The link's page gives each harness
+its one-line setup, for example:
+
+```bash
+claude mcp add --transport http tma http://…/j/<session>/<token>/mcp
+codex mcp add tma --url http://…/j/<session>/<token>/mcp
+```
+
+While sharing, **Ctrl-] m** cycles the guests' mode and **Ctrl-] l** shows
+the link again.
+
+### Let an agent share its own session
+
+Register `tma mcp` in every harness installed (Claude Code, Codex, Gemini
+CLI, opencode):
+
+```bash
+tma install            # --dry-run to see what it changes
+```
+
+Then, in an agent running in a tmux or Herdr pane, ask: *"share this
+session with Alex, read-only"*. The agent calls `share_create`, your
+harness asks you first as for any tool, and the agent hands you the block
+to send. A `tma approve` pane opens below the agent for approvals.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant H as Host (tma share / tma mcp)
+    participant R as Relay
+    participant G as Guest agent
+    H->>R: open session
+    R-->>H: join link (embeds a one-time secret)
+    Note over H: you send the link over Slack
+    G->>R: GET link
+    R-->>G: instructions for its harness
+    G->>R: MCP: read_screen
+    R-->>G: the screen, as text
+    G->>R: MCP: send_prompt("run the tests")
+    R->>H: guest input
+    Note over H: checked against your mode, approved by you if needed
+    H-->>R: typed / denied
+    R-->>G: result
+```
+
+Guest tools:
+
+| Tool | Does |
+|---|---|
+| `session_info` | What is shared, your mode, when access ends |
+| `read_screen` | The host's screen as text, with cursor and size |
+| `send_prompt` | Type a one-line prompt and press Enter |
+| `send_keys` | Press keys, for menus and dialogs |
+| `interrupt` | Stop the host agent's turn |
+| `request_mode` | Ask the host for more rights |
+| `send_message` | A note to the human, never typed |
+
+## Permission modes
+
+| Mode | Prompts | Critical input |
+|---|---|---|
+| `read-only` (default) | refused | refused |
+| `ask` | you approve | you approve |
+| `auto` | allowed | you approve |
+| `bypass` (10 minutes) | allowed | allowed |
+
+Critical input is anything that can change what your agent may do or reach
+outside the conversation: key presses (they can answer your agent's own
+tool approval dialogs), interrupts, prompts starting with `/` or `!`, and
+anything with a line break or control character.
+
+The approval bar sits on your terminal's bottom rows while your agent keeps
+running:
+
+```text
+tma > guest wants to send prompt "/compact" | y once | n deny | r end share
+```
+
+## Security
+
+tma exposes a live terminal, so it is built to fail closed:
+
+- **Your machine decides.** Every guest request is checked against your
+  own mode on your machine. The relay's check only refuses early; a
+  malicious relay still cannot type into your session.
+- **You see exactly what you approve.** Questions are shown whole, never
+  shortened, with anything but printable ASCII escaped, and input too long
+  to review is refused. Keys pressed in the first 0.6 s after a question
+  appears are ignored, so typing meant for your agent cannot approve it.
+- **No supervisor, no typing.** If nobody can answer (no terminal, approve
+  pane closed), input that needs approval is refused.
+- **Links are secrets with a short life.** 128-bit tokens, stored hashed,
+  30 minute default, 24 hour cap. Wrong, expired, and unknown links all
+  look the same.
+- **Guest content is untrusted.** Screen text can try to prompt-inject the
+  guest agent, and guest text the host; tma tells both sides so.
+
+The current relay sees the shared screen in plain text, as tmate's does.
+End-to-end encryption through [Sheprd's relay](https://github.com/sheprd-labs/sheprd)
+is planned: see [docs/design.md](docs/design.md).
+
+## Status
+
+Early and moving fast. Working today, tested live with Claude Code, Codex,
+and opencode as guests:
+
+- [x] `tma relay`, `tma share`, join links, guest MCP tools
+- [x] Permission modes, approval bar, live mode switching
+- [x] `tma mcp` + `tma install`: an agent shares its own tmux or Herdr pane
+- [ ] End-to-end encrypted transport over Sheprd's relay
+- [ ] A public relay
+- [ ] Sharing a session in a plain terminal (from the harness's transcript)
+- [ ] Structured sharing over ACP instead of screen text
+- [ ] `tma join` and a web viewer for humans; revoking a single guest
+
+## Architecture
+
+| Crate | Role |
+|---|---|
+| [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
+| [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints |
+| [`tma`](crates/cli) | The command: `share`, `mcp`, `approve`, `install`, `relay` |
+
+[docs/design.md](docs/design.md) holds the design, decisions, and open
+questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## License
+
+MIT, as declared in [`Cargo.toml`](Cargo.toml).
