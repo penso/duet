@@ -95,10 +95,17 @@ CLI, opencode):
 tma install            # --dry-run to see what it changes
 ```
 
-Then, in an agent running in a tmux or Herdr pane, ask: *"share this
-session with Alex, read-only"*. The agent calls `share_create`, your
-harness asks you first as for any tool, and the agent hands you the block
-to send. A `tma approve` pane opens below the agent for approvals.
+Then, in any agent, type `/tma share` (`/tma share auto 60` for a mode and
+minutes; in Codex, `/prompts:tma share`), or just say *"share this with
+Alex"*: the agent calls tma's `share` tool, your harness asks you first as
+for any tool, and the agent hands you the block to send. `/tma status`,
+`/tma stop`, and `/tma inbox` do what they say.
+
+tma finds what to share by itself: a Sheprd chat's live conversation, a
+tmux or Herdr pane's screen (with a `tma approve` pane opened below the
+agent), or, anywhere else, what the agent posts, with guests' messages
+waiting in its inbox. Without a relay running, it starts one on this
+machine.
 
 ## How it works
 
@@ -184,7 +191,8 @@ and opencode as guests:
 
 - [x] `tma relay`, `tma share`, join links, guest MCP tools
 - [x] Permission modes, approval bar, live mode switching
-- [x] `tma mcp` + `tma install`: an agent shares its own tmux or Herdr pane
+- [x] `tma mcp` + `tma install`: any agent shares itself, `/tma share`
+- [x] Sheprd chats, tmux and Herdr panes, or any terminal (inbox fallback)
 - [ ] End-to-end encrypted transport over Sheprd's relay
 - [ ] A public relay
 - [ ] Sharing a session in a plain terminal (from the harness's transcript)

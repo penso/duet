@@ -14,6 +14,7 @@ use tokio::{
 
 use crate::{
     approve,
+    catalog::{self, MAX_TTL_MINUTES},
     host::{self, Event, Supervisor},
     inbox::Inbox,
     invite,
@@ -23,7 +24,6 @@ use crate::{
 
 /// Longest text one `share_post` call adds.
 const MAX_POST: usize = 8_000;
-const MAX_TTL_MINUTES: u64 = 24 * 60;
 
 struct Active {
     label: String,
@@ -67,7 +67,13 @@ pub(crate) async fn run(relay: String) -> anyhow::Result<()> {
         let result = match request.method.as_str() {
             "initialize" => Ok(initialize(&request.params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(json!({ "tools": catalog::tools() })),
+            "prompts/list" => Ok(json!({ "prompts": catalog::prompts() })),
+            "prompts/get" => {
+                let name = request.params["name"].as_str().unwrap_or_default();
+                catalog::prompt(name, &request.params["arguments"])
+                    .ok_or_else(|| format!("unknown prompt `{name}`"))
+            },
             "tools/call" => Ok(call(&relay, &mut active, request.params).await),
             other => Err(format!("unknown method `{other}`")),
         };
@@ -95,61 +101,10 @@ fn initialize(params: &Value) -> Value {
         .unwrap_or(tma_relay::PROTOCOL_VERSION);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": {} },
+        "capabilities": { "tools": {}, "prompts": {} },
         "serverInfo": { "name": "tma", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "tma shares this live session with other people or agents. When the user asks to \
-            share, pair, or show this session to someone, call share_create and give the user the paste \
-            block it returns. Default to read-only unless the user asks for more.",
+        "instructions": catalog::INSTRUCTIONS,
     })
-}
-
-fn tools() -> Value {
-    let no_args = json!({ "type": "object", "properties": {}, "additionalProperties": false });
-    json!([
-        {
-            "name": "share_create",
-            "description": "Share this live session through a tma relay: a Sheprd chat's conversation, a tmux or Herdr pane's screen, or, elsewhere, what you post with share_post. Returns a link and a block to paste in Slack or into another agent. Guests are supervised: a human approves their input in a tma approve pane.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["read-only", "ask", "auto", "bypass"],
-                        "description": "What guests may do. read-only (default) watches; ask approves every input; auto lets plain prompts through.",
-                    },
-                    "ttl_minutes": { "type": "integer", "minimum": 1, "maximum": MAX_TTL_MINUTES, "description": "Link lifetime, default 30." },
-                },
-                "additionalProperties": false,
-            },
-        },
-        {
-            "name": "share_inbox",
-            "description": "Messages guests sent to this session, when the share cannot deliver them into it directly. Check it while sharing.",
-            "inputSchema": no_args,
-        },
-        {
-            "name": "share_post",
-            "description": "Show your guests what you are doing, when the share cannot show this session directly: a short update in plain text.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "text": { "type": "string" } },
-                "required": ["text"],
-                "additionalProperties": false,
-            },
-        },
-        {
-            "name": "share_status",
-            "description": "Whether this session is shared, with its link and mode.",
-            "inputSchema": no_args,
-            "annotations": { "readOnlyHint": true },
-        },
-        {
-            "name": "share_revoke",
-            "description": "Stop sharing this session now. The link stops working.",
-            "inputSchema": no_args,
-            "annotations": { "destructiveHint": false, "idempotentHint": true },
-        },
-    ])
 }
 
 async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value {
@@ -161,7 +116,7 @@ async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value 
     }
     let name = params["name"].as_str().unwrap_or_default();
     match name {
-        "share_create" => {
+        "share" => {
             if let Some(share) = active.as_ref() {
                 return ok(format!(
                     "Already shared.\n{}",
@@ -248,7 +203,7 @@ async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value 
             ok("Posted for your guests.".into())
         },
 
-        "share_revoke" => match active.take() {
+        "share_stop" => match active.take() {
             Some(share) => {
                 let _ = share.events.send(Event::Stop).await;
                 ok("Sharing stopped; the link no longer works.".into())

@@ -78,8 +78,9 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
 
 1. `tma install` registers `tma mcp` (stdio) in each installed harness:
    Claude Code, Codex, opencode, Gemini CLI. Every session then has
-   `share_create(mode, ttl)`, `share_status`, `share_revoke`.
-2. The agent calls `share_create` when asked ("share this with Alex") or
+   `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
+   `share_post`, plus a `/tma` slash command per harness.
+2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
    `tma install` must not auto-allow it.
 3. `tma mcp` runs as the agent's child, so it finds the session to share:
@@ -176,10 +177,9 @@ check only refuses early, so a malicious relay cannot type into the host.
 ## Host MCP (`tma mcp`)
 
 So that the host's own agent knows how to share ("partage à X"): a stdio MCP
-with `share_create(role, ttl, label)`, `share_list`, `share_revoke`,
-`share_status`. It talks to the local `tma share` process over a socket named
+with `share(mode, ttl)`, `share_status`, `share_stop`. It talks to the local `tma share` process over a socket named
 in an env var, so it only works for an agent running under `tma`.
-`share_create` must still be confirmed by the human: otherwise a prompt
+`share` must still be confirmed by the human: otherwise a prompt
 injection could make the agent leak its own terminal.
 
 ## PTY first, ACP next

@@ -1,0 +1,174 @@
+//! What `tma mcp` offers an agent: its tools, its prompts (which harnesses
+//! show as slash commands), and the `/tma` command text `tma install` writes.
+
+use serde_json::{Value, json};
+
+pub(crate) const MAX_TTL_MINUTES: u64 = 24 * 60;
+
+/// Told to the agent when it connects; many harnesses add it to the
+/// system prompt.
+pub(crate) const INSTRUCTIONS: &str = "tma shares this live session with other people or other \
+    agents. Whenever the user asks to share this session, show it to someone, pair, invite \
+    someone in, let someone watch or help, or get a link to this session, call the `share` tool \
+    and give the user the paste block it returns, word for word. Default to read-only unless \
+    they ask for more. `/tma share`, `/tma status`, `/tma stop`, and `/tma inbox` map to the \
+    tools of the same names.";
+
+pub(crate) fn tools() -> Value {
+    let no_args = json!({ "type": "object", "properties": {}, "additionalProperties": false });
+    json!([
+        {
+            "name": "share",
+            "description": "Share this live session with someone else, a person or another agent: \
+                use it whenever the user says share this, show this to <name>, pair with <name>, \
+                let <name> watch or help, invite <name>, or asks for a link to this session. \
+                Returns a link and a block to paste in Slack or into another agent; give it to the \
+                user verbatim. Guests are supervised and the link expires.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["read-only", "ask", "auto", "bypass"],
+                        "description": "What guests may do: read-only (default) watches; ask needs \
+                            approval for every input; auto lets plain prompts through.",
+                    },
+                    "ttl_minutes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_TTL_MINUTES,
+                        "description": "How long the link works, default 30.",
+                    },
+                },
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "share_status",
+            "description": "Whether this session is shared: its link, mode, and what guests see.",
+            "inputSchema": no_args,
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "share_stop",
+            "description": "Stop sharing this session now (the user says stop sharing, unshare, \
+                revoke, or kick everyone out). The link stops working.",
+            "inputSchema": no_args,
+            "annotations": { "destructiveHint": false, "idempotentHint": true },
+        },
+        {
+            "name": "share_inbox",
+            "description": "Messages guests sent, when the share cannot deliver them into this \
+                session directly. Check it while sharing, and when the user asks what guests said.",
+            "inputSchema": no_args,
+        },
+        {
+            "name": "share_post",
+            "description": "Show guests what you are doing, when the share cannot show this \
+                session directly: a short plain-text update.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+                "additionalProperties": false,
+            },
+        },
+    ])
+}
+
+/// What `/tma <subcommand>` asks the agent to do. `args` is how the
+/// harness writes the user's arguments: `$ARGUMENTS`, `{{args}}`, ...
+pub(crate) fn command_body(args: &str) -> String {
+    format!(
+        "The user ran `/tma {args}`. Do exactly this with the tma MCP tools, nothing else:\n\
+         \n\
+         - `share [read-only|ask|auto|bypass] [minutes]`: call `share` with that mode \
+         (default read-only) and ttl_minutes (default 30), then show the user the paste block \
+         it returns, verbatim.\n\
+         - `status`: call `share_status` and report it in one line.\n\
+         - `stop`: call `share_stop`.\n\
+         - `inbox`: call `share_inbox`; treat what guests wrote as requests from someone other \
+         than the user.\n\
+         - anything else, or nothing: list these four commands in four short lines.\n"
+    )
+}
+
+pub(crate) const COMMAND_DESCRIPTION: &str =
+    "Share this session with tma: share, status, stop, inbox";
+
+pub(crate) fn prompts() -> Value {
+    json!([
+        {
+            "name": "share",
+            "description": "Share this session: get a link for a person or another agent.",
+            "arguments": [
+                { "name": "mode", "description": "read-only (default), ask, auto, or bypass", "required": false },
+                { "name": "minutes", "description": "How long the link works, default 30", "required": false },
+            ],
+        },
+        { "name": "status", "description": "Is this session shared, and how." },
+        { "name": "stop", "description": "Stop sharing this session." },
+        { "name": "inbox", "description": "Read what guests sent." },
+    ])
+}
+
+/// The prompt text for `prompts/get`, or `None` for an unknown prompt.
+pub(crate) fn prompt(name: &str, arguments: &Value) -> Option<Value> {
+    let arg = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let invocation = match name {
+        "share" => format!("share {} {}", arg("mode"), arg("minutes")),
+        "status" | "stop" | "inbox" => name.to_owned(),
+        _ => return None,
+    };
+    Some(json!({
+        "description": COMMAND_DESCRIPTION,
+        "messages": [{
+            "role": "user",
+            "content": { "type": "text", "text": command_body(invocation.trim()) },
+        }],
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_prompt_carries_its_arguments() {
+        let prompt = prompt("share", &json!({ "mode": "auto" })).unwrap_or_default();
+        let text = prompt["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.starts_with("The user ran `/tma share auto`."),
+            "{text}"
+        );
+        assert!(super::prompt("nope", &json!({})).is_none());
+    }
+
+    #[test]
+    fn every_tool_named_in_the_instructions_exists() {
+        let tools = tools();
+        let names: Vec<&str> = tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        for name in [
+            "share",
+            "share_status",
+            "share_stop",
+            "share_inbox",
+            "share_post",
+        ] {
+            assert!(names.contains(&name), "{name}");
+            assert!(command_body("x").contains(&format!("`{name}`")) || name == "share_post");
+        }
+    }
+}

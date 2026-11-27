@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
+use crate::catalog;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Harness {
     Claude,
@@ -75,7 +77,8 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
         let result = match harness.command(&exe, relay) {
             Some(args) => run_command(&args, dry_run),
             None => opencode(&exe, relay, dry_run),
-        };
+        }
+        .and_then(|()| write_slash_command(harness, dry_run));
         match result {
             Ok(()) => {
                 done += 1;
@@ -85,8 +88,68 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
         }
     }
     if done > 0 && !dry_run {
-        println!("\nRestart running agents, then ask one: \"share this session\".");
+        println!(
+            "\nRestart running agents, then type `/tma share` (in Codex, `/prompts:tma share`) \
+             or just ask: \"share this session\"."
+        );
     }
+    Ok(())
+}
+
+/// Where a harness keeps the user's slash commands, and the file for `/tma`.
+fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String)> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let markdown = |hint: bool| {
+        let hint = if hint {
+            "argument-hint: share [read-only|ask|auto|bypass] [minutes] | status | stop | inbox\n"
+        } else {
+            ""
+        };
+        format!(
+            "---\ndescription: {}\n{hint}---\n\n{}",
+            catalog::COMMAND_DESCRIPTION,
+            catalog::command_body("$ARGUMENTS")
+        )
+    };
+    Ok(match harness {
+        Harness::Claude => (
+            env_dir("CLAUDE_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".claude"))
+                .join("commands/tma.md"),
+            markdown(true),
+        ),
+        Harness::Codex => (
+            env_dir("CODEX_HOME")
+                .unwrap_or_else(|| home.join(".codex"))
+                .join("prompts/tma.md"),
+            markdown(true),
+        ),
+        Harness::Opencode => (
+            opencode_config()?.with_file_name("command").join("tma.md"),
+            markdown(false),
+        ),
+        Harness::Gemini => (
+            home.join(".gemini/commands/tma.toml"),
+            format!(
+                "description = \"{}\"\nprompt = \"\"\"\n{}\"\"\"\n",
+                catalog::COMMAND_DESCRIPTION,
+                catalog::command_body("{{args}}")
+            ),
+        ),
+    })
+}
+
+fn write_slash_command(harness: Harness, dry_run: bool) -> anyhow::Result<()> {
+    let (path, content) = slash_command(harness)?;
+    println!("  write {}", path.display());
+    if dry_run {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, content)?;
     Ok(())
 }
 
@@ -168,6 +231,25 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_commands_use_each_harness_placeholder() -> anyhow::Result<()> {
+        let (claude, text) = slash_command(Harness::Claude)?;
+        assert!(claude.ends_with("commands/tma.md"));
+        assert!(text.starts_with("---\ndescription: "));
+        assert!(text.contains("The user ran `/tma $ARGUMENTS`."));
+        let (gemini, text) = slash_command(Harness::Gemini)?;
+        assert!(gemini.ends_with(".gemini/commands/tma.toml"));
+        assert!(text.contains("The user ran `/tma {{args}}`."));
+        assert!(text.contains("prompt = \"\"\"\n"));
+        let (opencode, _) = slash_command(Harness::Opencode)?;
+        assert!(
+            opencode.ends_with("opencode/command/tma.md"),
+            "{}",
+            opencode.display()
+        );
+        Ok(())
+    }
 
     #[test]
     fn commands_register_a_stdio_server() {

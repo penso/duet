@@ -1,4 +1,5 @@
 mod approve;
+mod catalog;
 mod host;
 mod inbox;
 mod install;
