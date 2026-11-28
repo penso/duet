@@ -105,7 +105,23 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
                 catalog::prompt(name, &request.params["arguments"])
                     .ok_or_else(|| format!("unknown prompt `{name}`"))
             },
-            "tools/call" => Ok(call(&relay, &peer, &feed, &mut active, request.params).await),
+            "tools/call" => {
+                let name = request.params["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut result = call(&relay, &peer, &feed, &mut active, request.params).await;
+                let waiting = active
+                    .as_ref()
+                    .and_then(|share| share.inbox.as_ref())
+                    .map_or(0, Inbox::len);
+                if let (Some(note), Some(content)) =
+                    (inbox_note(&name, waiting), result["content"].as_array_mut())
+                {
+                    content.push(json!({ "type": "text", "text": note }));
+                }
+                Ok(result)
+            },
             other => Err(format!("unknown method `{other}`")),
         };
         peer.reply(id, result).await;
@@ -139,11 +155,20 @@ fn client_label(client: &Client) -> String {
     }
 }
 
+/// MCP revisions `tma mcp` answers with, newest first. Claude Code does not
+/// register a channel server that connects on 2026-07-28 or later, so a
+/// newer or unknown request gets the newest of these.
+const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn protocol_version(requested: Option<&str>) -> &'static str {
+    PROTOCOL_VERSIONS
+        .into_iter()
+        .find(|known| requested == Some(*known))
+        .unwrap_or(PROTOCOL_VERSIONS[0])
+}
+
 fn initialize(params: &Value) -> Value {
-    let version = params
-        .get("protocolVersion")
-        .and_then(Value::as_str)
-        .unwrap_or(tma_relay::PROTOCOL_VERSION);
+    let version = protocol_version(params.get("protocolVersion").and_then(Value::as_str));
     json!({
         "protocolVersion": version,
         // Claude Code delivers channel events only when the session loads
@@ -376,7 +401,8 @@ async fn create(
             surfaces.push(Arc::new(FormSurface::new(session.clone()).await));
         }
         if client.elicitation_form {
-            surfaces.push(Arc::new(Elicitation::new(peer.clone())));
+            let inbox = source.inbox().is_some();
+            surfaces.push(Arc::new(Elicitation::new(peer.clone(), inbox)));
         }
     }
     let elicits = surfaces.iter().any(|surface| surface.reach().asks);
@@ -435,6 +461,20 @@ async fn create(
     })
 }
 
+/// The agent cannot be told the moment an approved message lands in the
+/// inbox, so every other tma tool reply says so while one waits.
+fn inbox_note(tool: &str, waiting: usize) -> Option<String> {
+    if waiting == 0 || matches!(tool, "share_inbox" | "share_wait") {
+        return None;
+    }
+    Some(format!(
+        "tma: {waiting} guest message{} the user approved wait{} in share_inbox; read it \
+         with share_inbox and tell the user what it asks.",
+        if waiting == 1 { "" } else { "s" },
+        if waiting == 1 { "s" } else { "" },
+    ))
+}
+
 const NO_INBOX: &str = "No inbox: this share delivers approved guest messages into the session \
                         itself.";
 
@@ -482,5 +522,32 @@ mod tests {
         assert_eq!(args.via, None);
         assert!(serde_json::from_value::<CreateArgs>(json!({ "via": "carrier pigeon" })).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn other_tool_replies_tell_the_agent_about_waiting_messages() {
+        assert_eq!(inbox_note("share_status", 0), None);
+        assert_eq!(inbox_note("share_inbox", 2), None);
+        assert_eq!(inbox_note("share_wait", 1), None);
+        let one = inbox_note("share_status", 1).unwrap_or_default();
+        assert!(one.starts_with("tma: 1 guest message the user approved waits in share_inbox"));
+        let two = inbox_note("share_guests", 2).unwrap_or_default();
+        assert!(two.starts_with("tma: 2 guest messages the user approved wait in share_inbox"));
+    }
+
+    #[test]
+    fn a_channel_server_never_agrees_to_the_stateless_revision() {
+        let version = |requested: &str| {
+            initialize(&json!({ "protocolVersion": requested }))["protocolVersion"].clone()
+        };
+        assert_eq!(version("2025-11-25"), "2025-11-25");
+        assert_eq!(version("2025-06-18"), "2025-06-18");
+        assert_eq!(version("2026-07-28"), "2025-11-25");
+        assert_eq!(version("1999-01-01"), "2025-11-25");
+        assert_eq!(initialize(&json!({}))["protocolVersion"], "2025-11-25");
+        assert_eq!(
+            initialize(&json!({}))["capabilities"]["experimental"][channel::CAPABILITY],
+            json!({})
+        );
     }
 }

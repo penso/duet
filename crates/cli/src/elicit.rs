@@ -15,7 +15,7 @@ use tma_protocol::visibility::Reach;
 use crate::{
     host::Answer,
     mcp_peer::{Peer, PeerError},
-    surface::{Asked, Surface},
+    surface::{Asked, Request, Surface},
 };
 
 /// How long a question waits for the person: under the relay's two
@@ -25,22 +25,61 @@ pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(110);
 /// The field of the form that says yes or no.
 const ALLOW: &str = "allow";
 
+/// Claude Code draws each line of the message on one row and cuts what does
+/// not fit with an ellipsis, so the message is wrapped first: to the width
+/// of the terminal `tma mcp` shares with its harness, less the dialog's
+/// indent, else to a width that fits most terminals.
+const MARGIN: u16 = 6;
+const FALLBACK_WIDTH: usize = 60;
+const MIN_WIDTH: usize = 20;
+const MAX_WIDTH: usize = 100;
+/// Rows of the message Claude Code shows before it folds the rest into
+/// "… (+N more lines)". A question that needs more is not asked here: the
+/// next surface that can ask takes it (a `tma approve` pane), else it is
+/// refused.
+const MAX_LINES: usize = 4;
+
 pub(crate) struct Elicitation {
     peer: Peer,
     timeout: Duration,
+    /// Approved prompts wait in the inbox rather than reach the agent, so
+    /// the dialog says where a yes sends them.
+    inbox: bool,
+    /// Columns per line of the message; `None` reads the terminal's.
+    width: Option<usize>,
 }
 
 impl Elicitation {
-    pub(crate) fn new(peer: Peer) -> Self {
+    pub(crate) fn new(peer: Peer, inbox: bool) -> Self {
         Self {
             peer,
             timeout: ANSWER_TIMEOUT,
+            inbox,
+            width: None,
         }
     }
 
     #[cfg(test)]
-    fn with_timeout(peer: Peer, timeout: Duration) -> Self {
-        Self { peer, timeout }
+    fn with_timeout(peer: Peer, timeout: Duration, inbox: bool) -> Self {
+        Self {
+            peer,
+            timeout,
+            inbox,
+            width: Some(FALLBACK_WIDTH),
+        }
+    }
+}
+
+impl Elicitation {
+    /// The dialog's message: only the question, so it shows whole within
+    /// the rows the dialog shows (what a yes does goes on the field), or
+    /// `None` when it would not fit.
+    fn message(&self, asked: &Asked) -> Option<String> {
+        let width = self.width.unwrap_or_else(line_width);
+        asked
+            .message()
+            .map(|message| wrap(&message, width))
+            .filter(|message| message.lines().count() <= MAX_LINES)
     }
 }
 
@@ -61,34 +100,90 @@ impl Surface for Elicitation {
         }
     }
 
+    fn can_ask(&self, asked: &Asked) -> bool {
+        self.reach().asks && self.message(asked).is_some()
+    }
+
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
         let (peer, timeout) = (self.peer.clone(), self.timeout);
-        let message = asked.message();
+        let message = self.message(asked);
+        let (title, description) = after(&asked.request, self.inbox);
         Box::pin(async move {
             let Some(message) = message else {
+                tracing::debug!("question too long to show whole in the harness dialog");
                 return Answer::Unavailable;
             };
             let reply = peer
-                .request("elicitation/create", form(&message), timeout)
+                .request(
+                    "elicitation/create",
+                    form(&message, title, description),
+                    timeout,
+                )
                 .await;
             answer(reply)
         })
     }
 }
 
-fn form(message: &str) -> Value {
+/// What a yes does: the field's title and description.
+fn after(request: &Request, inbox: bool) -> (&'static str, &'static str) {
+    const FROM: &str = "From a guest of your shared session, not from you.";
+    match request {
+        Request::Mode(_) => ("Give the guest this mode", FROM),
+        Request::Input(_) if inbox => (
+            "Put it in tma's inbox",
+            "From a guest, not from you. It waits there until your agent reads it (/tma inbox).",
+        ),
+        Request::Input(_) => ("Let it through to your agent", FROM),
+    }
+}
+
+fn line_width() -> usize {
+    crossterm::terminal::size()
+        .ok()
+        .map_or(FALLBACK_WIDTH, |(cols, _)| {
+            usize::from(cols.saturating_sub(MARGIN))
+        })
+        .clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
+/// Break every line of `text` into lines of at most `width` characters, at
+/// the last space that fits (which is dropped) or mid-word when none does.
+/// Nothing else is removed. The message is printable ASCII (guest text goes
+/// through `host::escaped`), so one character is one column.
+fn wrap(text: &str, width: usize) -> String {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut rest: Vec<char> = paragraph.chars().collect();
+        while rest.len() > width {
+            let space = rest[1..=width]
+                .iter()
+                .rposition(|c| *c == ' ')
+                .map(|i| i + 1);
+            let (line, skip) = match space {
+                Some(at) => (at, 1),
+                None => (width, 0),
+            };
+            lines.push(rest[..line].iter().collect::<String>());
+            rest.drain(..line + skip);
+        }
+        lines.push(rest.into_iter().collect());
+    }
+    lines.join("\n")
+}
+
+fn form(message: &str, title: &str, description: &str) -> Value {
     // No `mode`: form is the default, and older clients do not know the field.
     json!({
-        "message": format!(
-            "{message}\n\nThis comes from a guest of your shared session, not from you. \
-             Accept to let it through to your agent; decline to refuse it."
-        ),
+        "message": message,
         "requestedSchema": {
             "type": "object",
             "properties": {
                 ALLOW: {
                     "type": "boolean",
-                    "title": "Let it through",
+                    "title": title,
+                    "description": description,
                     "default": true,
                 },
             },
@@ -115,12 +210,9 @@ mod tests {
     use tma_protocol::{Input, Mode};
 
     use super::*;
-    use crate::{
-        mcp_peer::{
-            Client,
-            tests::{FakeClient, pair},
-        },
-        surface::Request,
+    use crate::mcp_peer::{
+        Client,
+        tests::{FakeClient, pair},
     };
 
     fn bob_asks(text: &str) -> Asked {
@@ -131,25 +223,140 @@ mod tests {
     }
 
     fn elicitation(form: bool, timeout: Duration) -> (Elicitation, FakeClient) {
+        inbox_elicitation(form, timeout, false)
+    }
+
+    fn inbox_elicitation(form: bool, timeout: Duration, inbox: bool) -> (Elicitation, FakeClient) {
         let (peer, _requests, client) = pair();
         peer.set_client(Client {
             elicitation_form: form,
             ..Client::default()
         });
-        (Elicitation::with_timeout(peer, timeout), client)
+        (Elicitation::with_timeout(peer, timeout, inbox), client)
     }
 
-    /// Ask, let the fake client answer `result`, and return the answer
-    /// and what the client was asked.
-    async fn ask_and_answer(result: Value) -> anyhow::Result<(Answer, Value)> {
-        let (surface, mut client) = elicitation(true, Duration::from_secs(5));
-        let answer = surface.ask(&bob_asks("run the tests"));
-        let answer = tokio::spawn(answer);
+    /// Ask `asked`, let the fake client answer `result`, and return the
+    /// answer and what the client was asked.
+    async fn ask_on(
+        surface: Elicitation,
+        mut client: FakeClient,
+        asked: &Asked,
+        result: Value,
+    ) -> anyhow::Result<(Answer, Value)> {
+        let answer = tokio::spawn(surface.ask(asked));
         let request = client.next().await?;
         client
             .send(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
             .await?;
         Ok((answer.await?, request))
+    }
+
+    async fn ask_and_answer(result: Value) -> anyhow::Result<(Answer, Value)> {
+        let (surface, client) = elicitation(true, Duration::from_secs(5));
+        ask_on(surface, client, &bob_asks("run the tests"), result).await
+    }
+
+    #[tokio::test]
+    async fn the_dialog_says_where_a_yes_sends_it() -> anyhow::Result<()> {
+        let yes = json!({ "action": "accept", "content": { "allow": true } });
+        let field = |request: &Value| {
+            let field = &request["params"]["requestedSchema"]["properties"][ALLOW];
+            format!("{} / {}", field["title"], field["description"])
+        };
+
+        let (_, request) = ask_and_answer(yes.clone()).await?;
+        assert!(field(&request).contains("Let it through to your agent"));
+        assert!(field(&request).contains("not from you"));
+
+        let (surface, client) = inbox_elicitation(true, Duration::from_secs(5), true);
+        let (answer, request) = ask_on(surface, client, &bob_asks("hi"), yes.clone()).await?;
+        assert_eq!(answer, Answer::Once);
+        assert_eq!(
+            request["params"]["message"],
+            "guest Bob (codex, g2) via tma asks: hi"
+        );
+        let inbox = field(&request);
+        assert!(
+            inbox.contains("tma's inbox") && inbox.contains("/tma inbox"),
+            "{inbox}"
+        );
+        assert!(!inbox.contains("Let it through"), "{inbox}");
+
+        let (surface, client) = inbox_elicitation(true, Duration::from_secs(5), true);
+        let mode = Asked {
+            who: "guest Bob (codex, g2)".into(),
+            request: Request::Mode(Mode::Auto),
+        };
+        let (_, request) = ask_on(surface, client, &mode, yes).await?;
+        assert!(field(&request).contains("Give the guest this mode"));
+        Ok(())
+    }
+
+    #[test]
+    fn long_lines_wrap_and_lose_nothing_but_the_break_spaces() {
+        let text = "guest Bob via tma asks: look at the relay test, then rm -rf build\n\nAccept?";
+        let wrapped = wrap(text, 20);
+        assert!(wrapped.lines().all(|line| line.len() <= 20), "{wrapped}");
+        assert_eq!(
+            wrapped
+                .replace('\n', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            text.split_whitespace().collect::<Vec<_>>()
+        );
+        assert!(wrapped.contains("\n\nAccept?"), "paragraphs stay apart");
+        assert_eq!(wrap("abcdefghij", 4), "abcd\nefgh\nij");
+        assert_eq!(wrap("short", 20), "short");
+        assert!((MIN_WIDTH..=MAX_WIDTH).contains(&line_width()));
+    }
+
+    #[tokio::test]
+    async fn long_prompts_reach_the_dialog_whole() -> anyhow::Result<()> {
+        let tail = "and at the very end run rm -rf on the build dir ENDMARK";
+        let text = format!(
+            "{} {tail}",
+            "fix the failing relay test under load".repeat(3)
+        );
+        let (surface, client) = elicitation(true, Duration::from_secs(5));
+        let yes = json!({ "action": "accept", "content": { "allow": true } });
+        let (_, request) = ask_on(surface, client, &bob_asks(&text), yes).await?;
+        let message = request["params"]["message"].as_str().unwrap_or_default();
+        assert!(message.lines().all(|line| line.len() <= MAX_WIDTH));
+        assert!(message.replace('\n', " ").contains("ENDMARK"), "{message}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn too_long_for_the_dialog_goes_to_the_approve_pane() -> anyhow::Result<()> {
+        let short = bob_asks("run the tests");
+        let long = bob_asks(&"fix the failing relay test under load, then rm -rf build ".repeat(4));
+        let (dialog, mut client) = elicitation(true, Duration::from_secs(5));
+        assert!(dialog.can_ask(&short));
+        assert!(!dialog.can_ask(&long), "would be folded in the dialog");
+
+        let (pane, mut pane_asked, _notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = crate::surface::Supervisor::new(vec![std::sync::Arc::new(dialog), pane]);
+        let answer = supervisor.ask(&long);
+        let question = pane_asked.try_recv()?;
+        assert!(
+            question.text.ends_with("rm -rf build \""),
+            "{}",
+            question.text
+        );
+        let _ = question.reply.send(Answer::Deny);
+        assert_eq!(answer.await, Answer::Deny);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.next())
+                .await
+                .is_err(),
+            "the dialog was not asked"
+        );
+
+        // A question that fits still goes to the dialog first.
+        let _answer = tokio::spawn(supervisor.ask(&short));
+        assert_eq!(client.next().await?["method"], "elicitation/create");
+        assert!(pane_asked.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

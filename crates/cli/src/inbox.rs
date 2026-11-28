@@ -56,6 +56,11 @@ impl Inbox {
         }
     }
 
+    /// How many messages wait.
+    pub(crate) fn len(&self) -> usize {
+        self.lock().len()
+    }
+
     /// Every waiting message, oldest first, emptying the inbox.
     pub(crate) fn take(&self) -> Vec<String> {
         self.lock().drain(..).collect()
@@ -72,8 +77,10 @@ mod tests {
         for i in 0..CAPACITY + 2 {
             inbox.push(i.to_string());
         }
+        assert_eq!(inbox.len(), CAPACITY);
         let messages = inbox.take();
         assert_eq!(messages.len(), CAPACITY);
+        assert_eq!(inbox.len(), 0);
         assert_eq!(messages.first().map(String::as_str), Some("2"));
         assert!(inbox.take().is_empty());
     }

@@ -111,6 +111,12 @@ pub(crate) trait Surface: Send + Sync {
     fn show_input(&self, _text: &str) -> BoxFuture<'static, bool> {
         Box::pin(async { false })
     }
+    /// Whether it can ask this question whole now. A surface with room for
+    /// only so much (a harness dialog that folds long messages) says no,
+    /// and the next surface that can ask is asked instead.
+    fn can_ask(&self, _asked: &Asked) -> bool {
+        self.reach().asks
+    }
     /// Ask the person.
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer>;
 }
@@ -155,11 +161,11 @@ impl Supervisor {
         shown
     }
 
-    /// Ask on the first surface that can ask; `Unavailable` if none can.
-    /// The question is sent before this returns, so questions keep their
-    /// order.
+    /// Ask on the first surface that can ask this question whole;
+    /// `Unavailable` if none can. The question is sent before this returns,
+    /// so questions keep their order.
     pub(crate) fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
-        match self.surfaces.iter().find(|s| s.reach().asks) {
+        match self.surfaces.iter().find(|s| s.can_ask(asked)) {
             Some(surface) => surface.ask(asked),
             None => Box::pin(async { Answer::Unavailable }),
         }

@@ -65,6 +65,10 @@ pub enum HostMessage {
     Done {
         request_id: u64,
         outcome: Outcome,
+        /// Where approved input went; absent from hosts that predate it,
+        /// and left out when it is the session.
+        #[serde(default, skip_serializing_if = "Delivery::is_session")]
+        delivery: Delivery,
     },
     /// Ask for the guest list; the relay answers [`RelayMessage::Guests`].
     ListGuests,
@@ -77,6 +81,25 @@ pub enum HostMessage {
     Lock {
         locked: bool,
     },
+}
+
+/// Where input the host approved went, for [`HostMessage::Done`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// Into the shared session.
+    #[default]
+    Session,
+    /// Into the host's inbox, where it waits until the host's agent reads
+    /// it.
+    Inbox,
+}
+
+impl Delivery {
+    #[must_use]
+    pub fn is_session(&self) -> bool {
+        *self == Self::Session
+    }
 }
 
 /// What happened to a guest request. The host decides; the relay relays.
@@ -241,6 +264,32 @@ pub const MCP_SUFFIX: &str = "/mcp";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn done_says_inbox_only_when_it_is_and_old_hosts_mean_session() -> Result<(), serde_json::Error>
+    {
+        let session = HostMessage::Done {
+            request_id: 3,
+            outcome: Outcome::Done,
+            delivery: Delivery::Session,
+        };
+        let json = serde_json::to_string(&session)?;
+        assert!(
+            !json.contains("delivery"),
+            "older relays see what they know: {json}"
+        );
+        let old = r#"{"type":"done","request_id":3,"outcome":"done"}"#;
+        assert_eq!(serde_json::from_str::<HostMessage>(old)?, session);
+        let inbox = HostMessage::Done {
+            request_id: 3,
+            outcome: Outcome::Done,
+            delivery: Delivery::Inbox,
+        };
+        let json = serde_json::to_string(&inbox)?;
+        assert!(json.contains(r#""delivery":"inbox""#), "{json}");
+        assert_eq!(serde_json::from_str::<HostMessage>(&json)?, inbox);
+        Ok(())
+    }
 
     #[test]
     fn host_open_is_tagged_json() -> Result<(), serde_json::Error> {

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tma_protocol::{Input, Key};
+use tma_protocol::{Input, Key, wire::Delivery};
 
 use crate::{
     channel::Channel, client_source::ClientPrompts, inbox::Inbox, opencode::Opencode, pane::Pane,
@@ -55,6 +55,19 @@ impl Sink {
             | Self::Inbox(_) => {
                 matches!(input, Input::Prompt { .. })
             },
+        }
+    }
+
+    /// Where delivered input went, for the guest's answer.
+    pub(crate) fn delivery(&self) -> Delivery {
+        match self {
+            Self::Inbox(_) => Delivery::Inbox,
+            Self::Pty(_)
+            | Self::Pane(_)
+            | Self::Sheprd(_)
+            | Self::Channel(_)
+            | Self::Opencode(_)
+            | Self::Client(_) => Delivery::Session,
         }
     }
 

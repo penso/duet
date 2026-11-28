@@ -6,7 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tma_protocol::{
     Input, Key, Mode,
-    wire::{HostMessage, MCP_SUFFIX, Outcome, RelayMessage, TermSize},
+    wire::{Delivery, HostMessage, MCP_SUFFIX, Outcome, RelayMessage, TermSize},
 };
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -173,6 +173,7 @@ async fn guest_input_waits_for_the_host() -> Result<(), Error> {
     let done = HostMessage::Done {
         request_id,
         outcome: Outcome::Denied,
+        delivery: Delivery::Session,
     };
     send(&mut host, &done).await?;
     let result = pending.await??;
@@ -184,6 +185,40 @@ async fn guest_input_waits_for_the_host() -> Result<(), Error> {
         bad.is_ok(),
         "an unknown key is a JSON-RPC error, not a transport one"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_prompt_kept_in_the_host_inbox_is_not_called_delivered() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (mut host, mcp_url) = open_session(&addr, Mode::Auto).await?;
+    let guest = Guest::join(&mcp_url, "codex").await?;
+    for (delivery, wanted) in [
+        (Delivery::Inbox, "waits in the host's inbox"),
+        (Delivery::Session, "Delivered to the session."),
+    ] {
+        let pending = tokio::spawn({
+            let guest = guest.clone();
+            async move {
+                guest
+                    .call("send_prompt", json!({ "text": "run the tests" }))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        });
+        let RelayMessage::Input { request_id, .. } = next_request(&mut host).await? else {
+            return Err("expected guest input".into());
+        };
+        let done = HostMessage::Done {
+            request_id,
+            outcome: Outcome::Done,
+            delivery,
+        };
+        send(&mut host, &done).await?;
+        let result = pending.await??;
+        assert_eq!(result["isError"], false, "{result}");
+        assert!(result.to_string().contains(wanted), "{result}");
+    }
     Ok(())
 }
 
