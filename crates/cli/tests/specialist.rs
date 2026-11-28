@@ -149,6 +149,9 @@ impl Host {
             .env("XDG_CONFIG_HOME", home.0.join("config"))
             .env("XDG_STATE_HOME", home.0.join("state"))
             .env("FAKE_TMA", TMA)
+            // The width tma's dialogs wrap to, as on CI with no terminal:
+            // without it, the test's own terminal would decide.
+            .env("COLUMNS", "66")
             .env("FAKE_MARKER", home.marker())
             .env("FAKE_LINK_FILE", home.link_file())
             .stdin(Stdio::piped())
@@ -481,7 +484,10 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
             let (found, _) = rest.split_once(to).ok_or("not found")?;
             Ok(found.to_owned())
         };
-        let brief_link = between(&invitation, "fetch ", ", read_conversation")?;
+        let (_, brief_link) = invitation
+            .split_once("read_conversation at ")
+            .ok_or("no briefing link")?;
+        let brief_link = brief_link.trim().to_owned();
         let (_, briefing) = read_as_guest(&client, &brief_link).await?;
         let briefing = briefing.to_string();
         let session_link = between(&briefing, "tma share at ", " (fetch")?;
@@ -604,6 +610,18 @@ async fn other_tools_answer_during_an_ask_and_a_cancel_ends_it() -> Result {
     }))
     .await?;
     dies(&link).await?;
+    let mut audit = String::new();
+    for _ in 0..50 {
+        audit = home.audit();
+        if audit.contains("\"outcome\":\"cancelled\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        audit.contains("\"approval\":\"approved\",\"outcome\":\"cancelled\""),
+        "{audit}"
+    );
     host.rpc("ping", json!({})).await?;
     assert!(
         host.replies.iter().all(|reply| reply["id"] != "ask-1"),

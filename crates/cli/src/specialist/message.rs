@@ -60,14 +60,13 @@ pub(crate) fn briefing(
     text
 }
 
-/// The prompt a shared-session specialist gets: short enough for its own
-/// supervisor to review whole, it points to the share holding the
-/// [`briefing`].
-pub(crate) fn invitation(name: &str, briefing_link: &str) -> String {
-    format!(
-        "tma: a question for you as specialist \"{name}\": fetch {briefing_link}, \
-         read_conversation there, answer with send_message there."
-    )
+/// The prompt a shared-session specialist gets, pointing to the share
+/// holding the [`briefing`]. Its supervisor must see it whole, and the
+/// narrowest dialog that asks shows four rows of 60 columns (Claude Code
+/// with no terminal size known): so it is as short as it can be, and the
+/// link, one long word, comes last, where it wraps into two rows.
+pub(crate) fn invitation(briefing_link: &str) -> String {
+    format!("tma: answer with send_message after read_conversation at {briefing_link}")
 }
 
 /// What the person reads before anything leaves, safe to print: the whole
@@ -88,13 +87,6 @@ pub(crate) fn approval(
         escaped(session),
         duration(specialist.timeout),
     );
-    if matches!(specialist.reach, super::directory::Reach::Link(_)) {
-        text.push_str(
-            ". It is invited by a prompt in its shared session, so anyone who can read that \
-             session could read this question, the files, and your session as well, and the \
-             first to arrive is the one let in",
-        );
-    }
     if files.is_empty() {
         text.push_str(", and no files.");
     } else {
@@ -108,6 +100,13 @@ pub(crate) fn approval(
             if files.len() == 1 { "" } else { "s" },
             names.join(", ")
         ));
+    }
+    if matches!(specialist.reach, super::directory::Reach::Link(_)) {
+        text.push_str(
+            " It is invited by a prompt in its shared session, so anyone who can read that \
+             session could read this question, the files, and your session as well, and the \
+             first to arrive is the one let in.",
+        );
     }
     text
 }
@@ -221,15 +220,25 @@ mod tests {
 
     #[test]
     fn the_invitation_fits_what_a_supervisor_reviews_whole() {
+        // As long as a relay's links get (two 32-hex tokens), and as the
+        // specialist's host names tma's guest.
         let link = format!(
             "https://tma.example.com/j/{}/{}",
-            "s".repeat(22),
+            "s".repeat(32),
             "t".repeat(32)
         );
-        let invitation = invitation(&"n".repeat(32), &link);
-        let who = "guest tma-specialist (tma-specialist, g16)";
-        let input = tma_protocol::Input::Prompt { text: invitation };
-        assert!(crate::host::describe(who, &input).is_some());
+        let text = invitation(&link);
+        let who = "guest tma (g16)";
+        let input = tma_protocol::Input::Prompt { text: text.clone() };
+        assert!(
+            crate::host::describe(who, &input).is_some(),
+            "the approval bar"
+        );
+        let message = format!("{who} via tma asks: {text}");
+        assert!(
+            crate::elicit::fits_narrowest_dialog(&message),
+            "four rows of 60 columns: {message}"
+        );
     }
 
     #[test]

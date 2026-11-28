@@ -237,13 +237,25 @@ fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, 
     }
 }
 
+/// The terminal's width less the margin: `COLUMNS` when set (so a run
+/// without a terminal can say its width), else the terminal `tma mcp`
+/// shares with its harness, else [`FALLBACK_WIDTH`].
 fn line_width() -> usize {
-    crossterm::terminal::size()
+    std::env::var("COLUMNS")
         .ok()
-        .map_or(FALLBACK_WIDTH, |(cols, _)| {
+        .and_then(|cols| cols.trim().parse::<u16>().ok())
+        .or_else(|| crossterm::terminal::size().ok().map(|(cols, _)| cols))
+        .map_or(FALLBACK_WIDTH, |cols| {
             usize::from(cols.saturating_sub(MARGIN))
         })
         .clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
+/// Whether a dialog message shows whole in the narrowest dialog that asks:
+/// [`MAX_LINES`] rows of [`FALLBACK_WIDTH`] columns.
+#[cfg(test)]
+pub(crate) fn fits_narrowest_dialog(message: &str) -> bool {
+    wrap(message, FALLBACK_WIDTH).lines().count() <= MAX_LINES
 }
 
 /// Break every line of `text` into lines of at most `width` characters, at

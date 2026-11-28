@@ -305,7 +305,7 @@ and that it comes from a guest. Claude Code draws each message line on one
 row, cutting the rest with an ellipsis, and shows only the first four rows
 ("… (+N more lines)"). So the message holds the question alone, wrapped to
 the width of the terminal `tma mcp` shares with its harness (`/dev/tty`,
-less a margin, 20 to 100 columns, 60 when unknown), and a question that
+less a margin, 20 to 100 columns, 60 when unknown; `COLUMNS` overrides it), and a question that
 still needs more than four rows is not asked there (`can_ask` is false):
 the next surface that can ask takes it, the `tma approve` pane in tmux or
 Herdr, and with none it is refused. The person never approves a part. At 100 columns that is about 400 characters,
@@ -613,7 +613,8 @@ sequenceDiagram
      else it reaches.
    - **link**: tma joins the specialist's session as a guest and sends one
      prompt, short enough for that session's supervisor to review whole
-     (`host::REVIEW_LIMIT`): it names a second read-only share whose
+     (`host::REVIEW_LIMIT`, and four rows of 60 columns in the narrowest
+     harness dialog: the link comes last, tma joins as `tma`): it names a second read-only share whose
      conversation is the briefing (at most 64 KiB, the relay's
      conversation limit). The specialist's own human approves that prompt
      as any guest prompt. Other guests of that session can see the

@@ -34,7 +34,8 @@ pub(crate) struct Record {
     pub(crate) question_chars: usize,
     pub(crate) files: Vec<FileRecord>,
     pub(crate) approval: Approval,
-    /// How it ended: `answered`, `timed_out`, `failed`, `not_sent`.
+    /// How it ended: `answered`, `timed_out`, `failed`, `not_sent`,
+    /// `cancelled`.
     pub(crate) outcome: &'static str,
     pub(crate) answer_chars: usize,
     /// Guests that joined the specialist's read-only share.
@@ -60,6 +61,50 @@ impl Record {
             outcome: "not_sent",
             answer_chars: 0,
             joined: 0,
+        }
+    }
+}
+
+/// A record kept exactly once: by [`Audited::keep`], or, when the ask is
+/// dropped first (cancelled), as `cancelled` when it goes.
+pub(crate) struct Audited {
+    record: Record,
+    kept: bool,
+}
+
+impl Audited {
+    pub(crate) fn new(record: Record) -> Self {
+        Self {
+            record,
+            kept: false,
+        }
+    }
+
+    pub(crate) fn keep(&mut self) {
+        if !std::mem::replace(&mut self.kept, true) {
+            keep(&self.record);
+        }
+    }
+}
+
+impl std::ops::Deref for Audited {
+    type Target = Record;
+    fn deref(&self) -> &Record {
+        &self.record
+    }
+}
+
+impl std::ops::DerefMut for Audited {
+    fn deref_mut(&mut self) -> &mut Record {
+        &mut self.record
+    }
+}
+
+impl Drop for Audited {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.record.outcome = "cancelled";
+            self.keep();
         }
     }
 }

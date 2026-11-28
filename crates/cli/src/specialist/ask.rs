@@ -21,7 +21,7 @@ use tma_protocol::{
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    audit::{self, Approval, FileRecord, Record},
+    audit::{Approval, Audited, FileRecord, Record},
     directory::{self, Reach, Specialist},
     files,
     message::{self, Answers},
@@ -92,33 +92,36 @@ pub(crate) async fn ask(
         });
     };
     let question = args.question.trim();
-    let mut record = Record::new(&specialist.name, question.chars().count());
-    let refused = |record: &Record, why: String| {
-        audit::keep(record);
+    let mut record = Audited::new(Record::new(&specialist.name, question.chars().count()));
+    let refused = |record: &mut Audited, why: String| {
+        record.keep();
         Err(why)
     };
     if question.is_empty() {
-        return refused(&record, "Say what to ask: the question is empty.".into());
+        return refused(
+            &mut record,
+            "Say what to ask: the question is empty.".into(),
+        );
     }
     if question.chars().count() > MAX_QUESTION {
         return refused(
-            &record,
+            &mut record,
             format!("The question is over {MAX_QUESTION} characters: shorten it."),
         );
     }
     if let Some(what) = find_secret(question) {
         return refused(
-            &record,
+            &mut record,
             format!("The question seems to hold {what}: nothing was sent. Leave it out."),
         );
     }
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
-        Err(error) => return refused(&record, format!("Nothing was sent: {error}.")),
+        Err(error) => return refused(&mut record, format!("Nothing was sent: {error}.")),
     };
     let attached = match files::gather(&cwd, &args.include_code).await {
         Ok(attached) => attached,
-        Err(why) => return refused(&record, format!("Nothing was sent: {why}.")),
+        Err(why) => return refused(&mut record, format!("Nothing was sent: {why}.")),
     };
     record.files = attached
         .iter()
@@ -136,7 +139,7 @@ pub(crate) async fn ask(
         let length = message::briefing(&specialist, question, &attached, &room, answers).len();
         if length > MAX_CONVERSATION_BYTES {
             return refused(
-                &record,
+                &mut record,
                 format!(
                     "Too long for `{}`, a shared session, which reads at most {} KiB: send \
                      fewer files.",
@@ -153,7 +156,7 @@ pub(crate) async fn ask(
     if !elicitation.reach().asks || answers_itself {
         record.approval = Approval::Nobody;
         return refused(
-            &record,
+            &mut record,
             "Nothing here can ask the user to approve this (the harness does not show MCP \
              questions, or answers them itself), so nothing was sent."
                 .into(),
@@ -163,7 +166,7 @@ pub(crate) async fn ask(
         Ok(source) => source,
         Err(error) => {
             return refused(
-                &record,
+                &mut record,
                 format!("Nothing was sent: cannot share this session: {error:#}."),
             );
         },
@@ -180,7 +183,7 @@ pub(crate) async fn ask(
     let pages = elicitation.pages(&text);
     if pages.len() > MAX_PAGES {
         return refused(
-            &record,
+            &mut record,
             "Too long to show the user whole: shorten the question or send fewer files.".into(),
         );
     }
@@ -189,11 +192,14 @@ pub(crate) async fn ask(
         Answer::Once => record.approval = Approval::Approved,
         Answer::Deny | Answer::Revoke => {
             record.approval = Approval::Declined;
-            return refused(&record, "The user said no: nothing was sent.".into());
+            return refused(&mut record, "The user said no: nothing was sent.".into());
         },
         Answer::Unavailable => {
             record.approval = Approval::Nobody;
-            return refused(&record, "The user did not answer: nothing was sent.".into());
+            return refused(
+                &mut record,
+                "The user did not answer: nothing was sent.".into(),
+            );
         },
     }
 
@@ -202,7 +208,7 @@ pub(crate) async fn ask(
         Ok(done) => done,
         Err(why) => {
             record.outcome = "failed";
-            return refused(&record, why);
+            return refused(&mut record, why);
         },
     };
     record.joined = joined;
@@ -228,7 +234,7 @@ pub(crate) async fn ask(
             ))
         },
     };
-    audit::keep(&record);
+    record.keep();
     reply
 }
 
@@ -296,7 +302,7 @@ async fn consult(
             {
                 Ok(brief) => {
                     let _ = brief.events.send(Event::Conversation(briefing)).await;
-                    let invitation = message::invitation(&specialist.name, &brief.link);
+                    let invitation = message::invitation(&brief.link);
                     shares.push(brief);
                     reach::link(link, &invitation, notes, specialist.timeout).await
                 },
@@ -323,7 +329,8 @@ struct Opening<'a> {
 struct Share {
     link: String,
     events: mpsc::Sender<Event>,
-    task: JoinHandle<anyhow::Result<()>>,
+    /// `None` once stopped.
+    task: Option<JoinHandle<anyhow::Result<()>>>,
     watcher: JoinHandle<()>,
 }
 
@@ -356,27 +363,50 @@ impl Opening<'_> {
         Ok(Share {
             link: join_link,
             events: events_tx,
-            task,
+            task: Some(task),
             watcher,
         })
     }
 }
 
+/// How long a share has to close after `Event::Stop` before it is cut off.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
 impl Share {
     async fn stop(mut self) {
-        let _ = self.events.send(Event::Stop).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), &mut self.task).await;
+        if let Some(task) = self.task.take() {
+            let _ = self.events.send(Event::Stop).await;
+            end(task, STOP_GRACE).await;
+        }
     }
 }
 
-/// A share dropped unstopped (the ask was cancelled, or `stop` gave up
-/// waiting) still ends: told to stop, or cut off when it cannot hear.
+/// Wait for a share told to stop; past `grace`, cut it off, so a hung one
+/// never stays reachable until its TTL. Whether it had to be cut off.
+async fn end(mut task: JoinHandle<anyhow::Result<()>>, grace: Duration) -> bool {
+    let hung = tokio::time::timeout(grace, &mut task).await.is_err();
+    if hung {
+        task.abort();
+    }
+    hung
+}
+
+/// A share dropped unstopped (the ask was cancelled) still ends: told to
+/// stop, then cut off if it has not after the grace.
 impl Drop for Share {
     fn drop(&mut self) {
-        if !self.task.is_finished() && self.events.try_send(Event::Stop).is_err() {
-            self.task.abort();
-        }
         self.watcher.abort();
+        let Some(task) = self.task.take() else { return };
+        if task.is_finished() {
+            return;
+        }
+        let told = self.events.try_send(Event::Stop).is_ok();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if told => {
+                runtime.spawn(end(task, STOP_GRACE));
+            },
+            _ => task.abort(),
+        }
     }
 }
 
@@ -455,6 +485,17 @@ mod tests {
             request: Request::Mode(Mode::Bypass),
         };
         assert_eq!(supervisor.ask(&asked).await, Answer::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_share_that_does_not_stop_is_cut_off() {
+        let hung = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
+        let handle = hung.abort_handle();
+        assert!(end(hung, Duration::from_millis(50)).await);
+        tokio::task::yield_now().await;
+        assert!(handle.is_finished(), "aborted");
+        let done = tokio::spawn(async { Ok(()) });
+        assert!(!end(done, Duration::from_secs(5)).await);
     }
 
     #[test]

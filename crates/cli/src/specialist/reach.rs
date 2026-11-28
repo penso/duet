@@ -219,7 +219,8 @@ async fn prompt(channel: &mut Channel, text: &str) -> Result<(), String> {
                 json!({
                     "protocolVersion": tma_relay::PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": { "name": "tma-specialist", "version": env!("CARGO_PKG_VERSION") },
+                    // Short: the specialist's supervisor reads it with every question.
+                    "clientInfo": { "name": "tma", "version": env!("CARGO_PKG_VERSION") },
                 }),
             )
             .await?;
