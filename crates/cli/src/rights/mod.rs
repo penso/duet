@@ -114,6 +114,23 @@ impl Rights {
         lease.id
     }
 
+    /// The share's mode was lowered to `mode`: guests whose own mode is
+    /// above it go back to it too, so lowering the share's mode is a way
+    /// to take rights back from everyone. Returns those guests' ids.
+    pub(crate) fn cap(&self, mode: Mode) -> Vec<String> {
+        let mut state = self.lock();
+        let above: Vec<String> = state
+            .own
+            .iter()
+            .filter(|(_, lease)| lease.mode > mode)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &above {
+            state.own.remove(id);
+        }
+        above
+    }
+
     /// Put a guest back on the share's mode. Returns whether it had one.
     pub(crate) fn clear(&self, id: &str) -> bool {
         self.lock().own.remove(id).is_some()
@@ -281,6 +298,17 @@ mod tests {
         assert_eq!(rights.mode_of(Some(&alex), later), Mode::Ask);
         assert!(!rights.clear("g1"));
         assert_eq!(rights.describe_guest("g1", later), "mode ask (the share's)");
+    }
+
+    #[test]
+    fn lowering_the_share_takes_back_higher_guest_modes() {
+        let rights = Rights::new(Mode::Auto);
+        let now = Instant::now();
+        rights.grant("g1", Mode::Bypass, None, now);
+        rights.grant("g2", Mode::ReadOnly, None, now);
+        assert_eq!(rights.cap(Mode::Ask), ["g1"]);
+        assert_eq!(rights.mode_of(Some(&guest("g2")), now), Mode::ReadOnly);
+        assert!(rights.cap(Mode::Ask).is_empty());
     }
 
     #[test]

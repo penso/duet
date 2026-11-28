@@ -323,9 +323,18 @@ impl Link {
     }
 
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
+        let lowered = mode < self.rights.share_mode();
         self.rights.set_share_mode(mode);
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         supervisor.note(format!("guests are now in mode {mode}"));
+        // Lowering the share's mode lowers every guest above it too.
+        if lowered {
+            for guest in self.rights.cap(mode) {
+                self.conn
+                    .send(&HostMessage::GuestMode { guest, mode: None })
+                    .await?;
+            }
+        }
         Ok(())
     }
 

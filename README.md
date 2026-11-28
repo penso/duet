@@ -237,11 +237,13 @@ Each guest can have rights of its own, and you can bound what guests send:
 
 - `/tma guest-mode Alex auto 10` gives one guest a mode for ten minutes,
   then it goes back to the share's mode (`default` puts it back now; with
-  no guest, it sets the share's mode, which new guests get). Granting a
+  no guest, it sets the share's mode, which new guests get; lowering it
+  lowers every guest above it too). Granting a
   guest's `request_mode` gives the mode to that guest only.
 - `/tma limits prompts 20 chars 4000 per-minute 6` sets the budgets every
   guest gets, each counted apart: prompts, prompt characters in all, and
-  requests a minute.
+  requests a minute. A guest that reconnects starts a fresh budget, so
+  lock the share once your guests are in.
 - `/tma rules deny "git push|rm -rf" questions-only` refuses guest input
   that matches a deny pattern (case-insensitive regular expressions), that
   is not a question, or, with `allow` patterns, that matches none of them.

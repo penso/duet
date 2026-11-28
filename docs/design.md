@@ -543,7 +543,9 @@ and say "not allowed".
   changed. Bypass is always time-boxed: ten minutes unless `minutes` says,
   sixty at most. `default` puts the guest back on the share's mode now.
 - Without a guest, sets the share's mode (bypass for ten minutes, as the
-  key does).
+  key does). Lowering the share's mode, by this tool or the key, also
+  ends every guest's own mode above the new one: it takes rights back
+  from everyone at once.
 
 The host checks a guest's lease time on every request, so a lease past its
 time is over even before its timer fires; the timer then tells the relay
@@ -564,6 +566,9 @@ a limit left out is none. A prompt counts when the host takes it up,
 before anyone approves it, so a budget also bounds how often the person
 is asked; refused input counts nothing. Characters are counted over all a
 guest's prompts. Requests from relays without guest ids share one count.
+Budgets are per connection: a guest that reconnects joins as a new guest,
+with a new id and a fresh budget (the host is told it joined). To keep
+someone to a budget, lock the share once they are in (`share_lock`).
 
 ### Rules
 
@@ -575,16 +580,22 @@ rules of 256 bytes. Each is a string (named `deny-1`, `allow-1`, ...) or
 `{ name, pattern }`.
 
 - Deny rules come first: the first match refuses, naming its rule.
-- `questions_only` then refuses anything that is not a single-line prompt
-  starting with a word that asks (`what`, `how`, `is`, `does`, `should`,
-  ...); `can`, `could`, `would`, `will`, and `please` are left out, since
-  "could you delete it?" is an edit request. Keys and interrupts are
-  refused. A heuristic: the person still sees what passes.
+- `questions_only` then refuses anything that is not one sentence on one
+  line that starts with a question word (`what`, `how`, `why`, ...), or
+  with an auxiliary (`is`, `does`, `should`, ...) and ends with `?`; `do`,
+  `have`, `can`, `could`, `would`, `will`, and `please` are left out, since
+  "do the refactor" and "could you delete it?" are edit requests, and a
+  second sentence (`.`, `;`, `!`, `&`, `|`, a line or paragraph separator)
+  is refused. Keys and interrupts are refused. A heuristic, advisory only:
+  the person still sees what passes.
 - An allow list, when set, refuses input that matches none of it.
 
 Rules see what an input types: a prompt's text, or the characters keys
 type (Enter as a line break), without the invisible characters a terminal
 does not draw, so a zero-width space cannot split a word a rule looks for.
+Keys that edit or recall text (Backspace, arrows) leave on the line
+something other than what they type, so while deny or allow rules are set
+they are refused as `no-editing-keys`.
 They see each input alone: rules are a tripwire, not a sandbox, and the
 visibility rule still holds for everything they let through.
 

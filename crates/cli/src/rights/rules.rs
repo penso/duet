@@ -23,13 +23,20 @@ const NEST_LIMIT: u32 = 32;
 pub(crate) const QUESTIONS_ONLY: &str = "questions-only";
 /// The name a refusal gives when nothing on the allow list matched.
 pub(crate) const ALLOW_LIST: &str = "allow-list";
+/// The name a refusal gives to keys that edit or recall text, which a
+/// pattern cannot follow, while deny or allow rules are set.
+pub(crate) const EDITING_KEYS: &str = "no-editing-keys";
 
-/// First words that ask rather than tell. `can`, `could`, `would`, `will`,
-/// and `please` are left out: "could you delete it?" is an edit request.
-const ASKING: [&str; 21] = [
-    "what", "why", "how", "where", "when", "who", "whom", "whose", "which", "is", "are", "was",
-    "were", "do", "does", "did", "has", "have", "had", "should", "am",
+/// Question words: a prompt starting with one asks, with or without a
+/// question mark.
+const WH: [&str; 9] = [
+    "what", "why", "how", "where", "when", "who", "whom", "whose", "which",
 ];
+
+/// Words that ask only as a question: the prompt must end with `?`.
+/// `do`, `have`, `can`, `could`, `would`, `will`, and `please` are left
+/// out: "do the refactor", "could you delete it?" are edit requests.
+const AUXILIARY: [&str; 8] = ["is", "are", "was", "were", "does", "did", "should", "am"];
 
 /// A pattern as the host's agent gives it: the pattern alone, or with a
 /// name for refusals to use.
@@ -85,6 +92,11 @@ impl Rules {
     /// the allow list.
     pub(crate) fn check(&self, input: &Input) -> Result<(), String> {
         let text = typed(input);
+        // Backspace and arrows edit or recall text, so what keys type is
+        // not what they leave on the line: no pattern can follow them.
+        if (!self.deny.is_empty() || !self.allow.is_empty()) && edits(input) {
+            return Err(EDITING_KEYS.into());
+        }
         if let Some(rule) = self.deny.iter().find(|rule| rule.regex.is_match(&text)) {
             return Err(rule.name.clone());
         }
@@ -208,9 +220,24 @@ fn typed(input: &Input) -> String {
     text.chars().filter(|c| !is_invisible(*c)).collect()
 }
 
-/// A single line that starts with a word that asks: "how does this
-/// work", "is it done?". A heuristic for "questions only": it refuses
-/// imperative edits ("delete foo.rs", "could you refactor it?").
+/// Whether keys hold any that edit or recall text rather than type it.
+fn edits(input: &Input) -> bool {
+    let Input::Keys { keys } = input else {
+        return false;
+    };
+    keys.iter().any(|key| {
+        matches!(
+            key,
+            Key::Backspace | Key::Up | Key::Down | Key::Left | Key::Right
+        )
+    })
+}
+
+/// One sentence, on one line, that asks: it starts with a question word
+/// ("how does this work"), or with an auxiliary and ends with `?` ("is
+/// it done?"). A heuristic for "questions only", advisory: it refuses
+/// most imperative edits ("delete foo.rs", "do the refactor", "could you
+/// refactor it?"), and the person still sees whatever passes.
 fn is_question(text: &str) -> bool {
     let text = text.trim();
     let first = text
@@ -218,7 +245,14 @@ fn is_question(text: &str) -> bool {
         .find(|word| !word.is_empty())
         .unwrap_or_default()
         .to_lowercase();
-    !text.contains(['\n', '\r']) && ASKING.contains(&first.as_str())
+    // A single sentence: no other terminator or separator before the end.
+    let body = text.strip_suffix('?').unwrap_or(text);
+    let one_sentence = !body.contains([
+        '\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '.', ';', '!', '?', '&', '|',
+    ]);
+    let asks = WH.contains(&first.as_str())
+        || (AUXILIARY.contains(&first.as_str()) && text.ends_with('?'));
+    one_sentence && asks
 }
 
 #[cfg(test)]
@@ -296,6 +330,12 @@ mod tests {
             "delete foo.rs",
             "could you refactor it?",
             "please fix the tests",
+            "do the refactor",
+            "have it delete foo.rs",
+            "is it done",
+            "what is it? delete it",
+            "why not; rm -rf target",
+            "how\u{2028}delete foo.rs",
             "what\nrm -rf",
             "",
         ] {
@@ -310,6 +350,32 @@ mod tests {
         };
         assert_eq!(rules.check(&keys), Err(QUESTIONS_ONLY.into()));
         assert_eq!(rules.check(&Input::Interrupt), Err(QUESTIONS_ONLY.into()));
+        Ok(())
+    }
+
+    #[test]
+    fn editing_keys_are_refused_while_patterns_are_set() -> Result<(), String> {
+        // "git pusx", Backspace, "h": a pattern sees "git pusxh".
+        let mut keys: Vec<Key> = "git pusx".chars().map(Key::Char).collect();
+        keys.extend([Key::Backspace, Key::Char('h'), Key::Enter]);
+        let input = Input::Keys { keys };
+        let rules = rules(&["git push"], &[], false)?;
+        assert_eq!(rules.check(&input), Err(EDITING_KEYS.into()));
+        let recall = Input::Keys {
+            keys: vec![Key::Up, Key::Enter],
+        };
+        assert_eq!(rules.check(&recall), Err(EDITING_KEYS.into()));
+        assert_eq!(
+            rules.check(&Input::Keys {
+                keys: vec![Key::Char('1'), Key::Enter]
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            Rules::default().check(&recall),
+            Ok(()),
+            "no rules, no refusal"
+        );
         Ok(())
     }
 
