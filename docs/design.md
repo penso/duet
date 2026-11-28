@@ -103,7 +103,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    Claude Code, Codex, opencode, Gemini CLI, and pi through an extension
    (see [pi](#pi)). Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
-   `share_wait`, `share_post`, `share_audit`, plus a `/tma` slash command
+   `share_wait`, `share_post`, `share_audit`, `share_handoff` (see
+   [Handoff](#handoff)), plus a `/tma` slash command
    per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
@@ -453,6 +454,7 @@ which the extension starts at `session_start` and ends at
 | `send_keys`       | mode  | Named keys or characters; critical       |
 | `interrupt`       | mode  | Escape; always critical                  |
 | `set_name`        | any   | Tell the host who you are                |
+| `take_handoff`    | any   | The task the host handed this guest      |
 
 `tma_protocol::Mode::decide` holds this policy.
 
@@ -460,7 +462,8 @@ which the extension starts at `session_start` and ends at
 
 Each relay session keeps a change sequence (`crates/relay/src/changes.rs`,
 a `tokio::sync::watch`), bumped on every screen output, resize,
-conversation update, mode change, guest note, and when the session ends.
+conversation update, mode change, guest note, handoff offer, and when the
+session ends.
 `read_screen` and `read_conversation` report it as `seq`.
 `wait_for_change { since?, timeout_secs? }` answers at once if the sequence
 differs from `since` (omitted: wait for the next change), else when it
@@ -509,6 +512,65 @@ Each MCP connection is a guest with its own identity:
   only guest prompts, and its contract has no withdraw, so the person can
   still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
+
+## Handoff
+
+The host passes the task its agent works on to a guest's agent ("take the
+wheel"), which continues it on its own machine. Only `tma mcp` shares offer
+it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
+
+- **Package** (`tma_protocol::handoff::Package`): the share's label, the
+  host's note (200 characters at most), the conversation the share last sent
+  (its last 64 KiB; empty for a screen share, which guests read live), and
+  the git state (`GitState`): branch, head, a remote branch that has it
+  (`pushed`), the base (the remote's default branch, else `main` or
+  `master`) and the merge base, the commits not on it (100 at most), and two
+  patches: `committed` (base to head, left out when pushed) and
+  `uncommitted` (head to the working tree, plus untracked files that are not
+  ignored, 200 at most). Both together are at most 256 KiB, else the
+  handoff is refused: never cut.
+- **Collecting** (`crates/cli/src/handoff/git.rs`): `git` as a subprocess,
+  output bounded, every diff with `--binary --no-renames --no-ext-diff
+  --no-textconv` and fixed prefixes whatever the user's config says.
+  Ignored files are never read; files with secret names (`.env*` but
+  examples, keys, certificates, `.netrc`, ...), files whose added lines hold
+  key markers (private keys, GitHub, Slack, AWS, Anthropic tokens), files
+  that are not UTF-8, symlinks, and large files are left out and named as
+  withheld. No environment is ever read.
+- **Visibility**: the person reviews the summary before it leaves, as a
+  question on the share's surfaces (`Request::Handoff`): branch, commit
+  count, files by name when they fit the surface (else counted), sizes,
+  withheld files, what happens once taken, and the note, escaped. With no
+  surface that can show it whole, nothing is sent. A yes sends
+  `HostMessage::Handoff { guest, package }`.
+- **Relay**: keeps one offer per session (a new one replaces it), bounded
+  again (`Package::check`, the frame size), bumps `wait_for_change` with
+  `handoff`, and `session_info` tells the guest it is for. `take_handoff`
+  answers the guest it names, or the first guest to take it, which then
+  becomes the only one; it returns instructions (untrusted data, review
+  before running, what was withheld), the note and conversation, and the
+  git block. The first take sends `RelayMessage::HandoffTaken`; the take is
+  in the audit log like any call, and the relay logs the offer. Relays and
+  hosts that predate these messages ignore them.
+- **After**: once taken, the host notes it, and with `then: read-only` (the
+  default) drops guests to read-only, keeping the share open to follow the
+  new driver; `then: stop` ends the share. The instructions ask the new
+  driver to say so with `send_message` and to share its own session back.
+- **Text block** (`GitState::render` and `parse`): a `tma handoff 1` line,
+  header fields, each patch after a `patch <name> <sha256>` line, and `end`.
+  Patch lines never look like those markers (checked on both sides), so no
+  lengths are needed, and text around the block is ignored. A patch that
+  misses its checksum is refused, except for the one change agents make
+  when they save text: a blank line inside a text hunk lost its space,
+  which is put back and checked again.
+- **Applying** (`tma handoff apply <file> [--branch]`): refuses a dirty
+  tree (untracked files included) and an existing branch; checks out
+  `handoff/<branch>` at the host's head when this clone has it, else at the
+  merge base, applying `committed` with `git apply --index` and committing
+  it as one commit listing the host's; then `git apply` of `uncommitted`,
+  left unstaged. `git apply` refuses paths outside the repository and in
+  `.git`. On any failure it resets, checks out the previous branch, and
+  deletes the new one.
 
 ## Sheprd chats
 
@@ -633,7 +695,7 @@ sequenceDiagram
 | Crate          | Role                                         |
 |----------------|----------------------------------------------|
 | `tma-protocol` | Wire types and access policy                 |
-| `tma` (cli)    | `share`, `join`, `mcp`, `install`, `doctor`, `relay` |
+| `tma` (cli)    | `share`, `join`, `mcp`, `install`, `doctor`, `handoff`, `relay` |
 | `tma-relay`    | axum, WSS for hosts, HTTP MCP, local session |
 
 Likely dependencies: `tokio`, `portable-pty`, `vt100`, `axum`, `rmcp` (official

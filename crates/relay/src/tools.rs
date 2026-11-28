@@ -13,6 +13,7 @@ use tma_protocol::{
 use crate::{
     changes::{Change, DEFAULT_WAIT, MAX_WAIT},
     guest::summary,
+    handoff,
     mcp::INVALID_PARAMS,
     session::{SharedSession, lock},
 };
@@ -111,7 +112,7 @@ pub(crate) fn list() -> Value {
         },
         {
             "name": "wait_for_change",
-            "description": "Wait until the session changes, instead of sleeping and polling: returns as soon as the change sequence moves past `since`, or after the timeout. Answers the new seq and what changed (screen, size, conversation, mode, guest_note, ended); then read again and call this with the new seq.",
+            "description": "Wait until the session changes, instead of sleeping and polling: returns as soon as the change sequence moves past `since`, or after the timeout. Answers the new seq and what changed (screen, size, conversation, mode, guest_note, handoff, ended); then read again and call this with the new seq.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -162,6 +163,12 @@ pub(crate) fn list() -> Value {
             "name": "send_message",
             "description": "Show a short note to the human supervisor. It is not typed into the agent.",
             "inputSchema": text("The note."),
+        },
+        {
+            "name": "take_handoff",
+            "description": "Take the task the host handed you to continue, once session_info or wait_for_change says a handoff waits: the host's note, the conversation, and its git state as patches, with how to apply them.",
+            "inputSchema": no_args,
+            "annotations": { "readOnlyHint": true },
         },
         {
             "name": "set_name",
@@ -264,6 +271,10 @@ pub(crate) async fn call(
                 change: GuestChange::Renamed,
             });
             Ok(ok(format!("The host now sees you as `{name}`.")))
+        },
+        "take_handoff" => {
+            args::<NoArgs>(name, call.arguments)?;
+            Ok(handoff::take(session, guest))
         },
         other => Err((INVALID_PARAMS, format!("unknown tool `{other}`"))),
     }
@@ -393,11 +404,11 @@ async fn wait(
     }
 }
 
-fn ok(text: String) -> Value {
+pub(crate) fn ok(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": false })
 }
 
-fn error(text: String) -> Value {
+pub(crate) fn error(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
 }
 
@@ -413,8 +424,14 @@ fn session_info(session: &SharedSession, guest: &Guest) -> String {
         View::Screen => ("terminal screen", "read_screen"),
         View::Conversation => ("agent conversation", "read_conversation"),
     };
+    let handoff = lock(session)
+        .handoff
+        .as_ref()
+        .filter(|offer| offer.is_for(guest))
+        .map(|_| "The host handed this task to you: call take_handoff.");
     json!({
         "shared": info.label,
+        "handoff": handoff,
         "you": { "id": guest.id, "name": guest.name, "client": guest.client },
         "view": view,
         "read_with": read_with,

@@ -33,6 +33,7 @@ use crate::{
     conn::Conn,
     e2e,
     guests::{self, Kicked},
+    handoff::Then,
     sink::Sink,
     surface::{Asked, Request, Supervisor},
 };
@@ -97,6 +98,14 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
+    /// The conversation the share shows now, for a handoff.
+    Snapshot(oneshot::Sender<String>),
+    /// Offer the person-approved handoff, then do `then` once it is taken.
+    Handoff {
+        guest: Option<String>,
+        package: Box<tma_protocol::handoff::Package>,
+        then: Then,
+    },
     Stop,
 }
 
@@ -119,6 +128,10 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
+    /// The last conversation sent, for a handoff.
+    conversation: String,
+    /// What to do once the offered handoff is taken.
+    after_handoff: Option<Then>,
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -156,6 +169,8 @@ pub(crate) async fn open(
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
                 audit: AuditLog::default(),
+                conversation: String::new(),
+                after_handoff: None,
             });
         },
     };
@@ -183,6 +198,8 @@ pub(crate) async fn open(
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
+        conversation: String::new(),
+        after_handoff: None,
     })
 }
 
@@ -319,7 +336,22 @@ impl Link {
         match event {
             Event::Output(bytes) => self.conn.output(bytes).await?,
             Event::Conversation(text) => {
+                self.conversation.clone_from(&text);
                 self.conn.send(&HostMessage::Conversation { text }).await?;
+            },
+            Event::Snapshot(reply) => {
+                let _ = reply.send(self.conversation.clone());
+            },
+            Event::Handoff {
+                guest,
+                package,
+                then,
+            } => {
+                self.after_handoff = Some(then);
+                self.conn
+                    .send(&HostMessage::Handoff { guest, package })
+                    .await?;
+                supervisor.note("handoff offered; it waits for the guest to take it");
             },
             Event::Resize(size) => self.conn.send(&HostMessage::Resize { size }).await?,
             Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
@@ -456,6 +488,18 @@ impl Link {
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
                     supervisor.note(note);
+                }
+            },
+            RelayMessage::HandoffTaken { guest } => {
+                supervisor.note(format!("{} took the handoff", guests::who(Some(&guest))));
+                match self.after_handoff.take() {
+                    Some(Then::ReadOnly) if self.mode != Mode::ReadOnly => {
+                        self.set_mode(Mode::ReadOnly, supervisor).await?;
+                    },
+                    Some(Then::Stop) => {
+                        let _ = events_tx.try_send(Event::Stop);
+                    },
+                    _ => {},
                 }
             },
             RelayMessage::Error { message } => {

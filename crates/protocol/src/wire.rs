@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Input, Mode,
     guest::{Guest, GuestStatus},
+    handoff::Package,
 };
 
 /// Path of the host WebSocket on a relay.
@@ -80,6 +81,13 @@ pub enum HostMessage {
     /// keep their access.
     Lock {
         locked: bool,
+    },
+    /// Offer this task to a guest to continue: to the guest with this
+    /// [`Guest::id`], or to the first guest that takes it. It replaces an
+    /// earlier offer. Relays that predate it ignore it.
+    Handoff {
+        guest: Option<String>,
+        package: Box<Package>,
     },
 }
 
@@ -180,6 +188,10 @@ pub enum RelayMessage {
     Audit {
         entry: AuditEntry,
     },
+    /// A guest took the host's handoff. Hosts that predate it ignore it.
+    HandoffTaken {
+        guest: Guest,
+    },
 }
 
 /// What happened to a guest, for [`RelayMessage::GuestChanged`].
@@ -238,6 +250,7 @@ pub enum GuestTool {
     RequestMode,
     SendMessage,
     SetName,
+    TakeHandoff,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

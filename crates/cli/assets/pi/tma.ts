@@ -7,7 +7,7 @@
  * child and is its MCP client:
  *
  * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd]`,
- *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit`, and the same
+ *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit|handoff`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
  *   tma as it changes (no reasoning);
@@ -54,7 +54,7 @@ const SETTLE_MS = 250;
 const GUEST_FRAME = "[A guest of this shared session sent this through tma.";
 
 const MODES = ["read-only", "ask", "auto", "bypass"];
-const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit"];
+const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit", "handoff"];
 
 type Json = any;
 
@@ -406,16 +406,23 @@ export default function (pi: ExtensionAPI) {
 				return { name: "share_lock", args: { locked: true } };
 			case "unlock":
 				return { name: "share_lock", args: { locked: false } };
+			case "handoff": {
+				const [guest, ...note] = rest;
+				const handoff: Json = {};
+				if (guest) handoff.guest = guest;
+				if (note.length) handoff.note = note.join(" ");
+				return { name: "share_handoff", args: handoff };
+			}
 			default:
 				return "";
 		}
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] | status | stop | guests | kick <guest> | lock | unlock | audit";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] | status | stop | guests | kick <guest> | lock | unlock | audit | handoff [guest] [note]";
 
 	pi.registerCommand("tma", {
-		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit",
+		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit, handoff",
 		getArgumentCompletions: (prefix: string) => {
 			const items = COMMANDS.filter((c) => c.startsWith(prefix)).map((c) => ({ value: c, label: c }));
 			return items.length ? items : null;

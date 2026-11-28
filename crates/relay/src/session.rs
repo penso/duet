@@ -17,6 +17,7 @@ use crate::{
     audit::Audit,
     changes::{Change, Changes},
     guest::Guests,
+    handoff::Offer,
     token::TokenHash,
 };
 
@@ -60,6 +61,8 @@ pub(crate) struct Session {
     /// What guests wait on with `wait_for_change`.
     pub(crate) changes: Changes,
     pub(crate) guests: Guests,
+    /// The task the host offers a guest to continue.
+    pub(crate) handoff: Option<Offer>,
     /// Its guests and what they did.
     pub(crate) audit: Audit,
     /// Last host message or guest call, for the idle timeout.
@@ -92,6 +95,7 @@ impl Session {
             conversation: String::new(),
             changes: Changes::default(),
             guests: Guests::default(),
+            handoff: None,
             screen: {
                 let (rows, cols) = dims(size);
                 vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
@@ -183,6 +187,14 @@ impl Session {
                 tracing::debug!(%guest, removed, "guest kicked");
             },
             HostMessage::Lock { locked } => self.guests.locked = locked,
+            HostMessage::Handoff { guest, package } => {
+                let bytes = package.size();
+                self.audit.handoff_offered(guest.as_deref(), bytes);
+                if let Some(offer) = Offer::new(guest, *package) {
+                    self.handoff = Some(offer);
+                    self.changes.bump(Change::Handoff);
+                }
+            },
             HostMessage::Open { .. } => return Applied::End,
         }
         Applied::Continue

@@ -146,7 +146,8 @@ minutes; in Codex, `$tma share`), or just say *"share this with
 Alex"*: the agent calls tma's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/tma status`,
 `/tma stop`, and `/tma inbox` do what they say; `/tma audit` shows who
-joined and every call guests made. In Codex every one of these is `$tma`
+joined and every call guests made; `/tma handoff` hands the task to a guest
+(see [Hand off a task](#hand-off-a-task)). In Codex every one of these is `$tma`
 (`$tma inbox`, ...), and tma names them that way in its dialogs and in
 what it tells the agent.
 
@@ -227,6 +228,28 @@ never taken as yours: tma asks once more, and a harness that keeps
 answering by itself is no longer asked. The inbox only holds prompts you approved, for harnesses that
 cannot take them directly.
 
+### Hand off a task
+
+`/tma handoff [guest] [note]` (or *"let Alex take over"*) passes the task
+your agent works on to a guest's agent, to continue on its own machine. tma
+builds a package: the share's conversation, the git branch with its commits
+not on the base and the uncommitted changes as patches, and the note. It
+never reads ignored files, leaves out files that look like secrets (`.env`,
+keys, files that add tokens), and refuses work over 256 KiB of patches
+rather than cut it (push the branch first: pushed commits are not carried).
+You see its summary in your harness's dialog or the `tma approve` pane and
+say yes before anything leaves. The guest calls `take_handoff`, saves the
+git block it returns, and runs:
+
+```bash
+tma handoff apply handoff.txt   # in a clean clone: makes branch handoff/<branch>
+```
+
+It checks each patch's checksum, refuses a dirty tree, starts from your
+commit (or your base, with your commits applied as one), and applies your
+uncommitted changes. Once taken, guests drop to read-only so you can
+follow along (`then: stop` ends the share instead).
+
 Every guest has a name (its MCP client's, or one it sets), shown on each
 approval and note. `/tma guests` lists who is connected, `/tma kick <name>`
 removes one guest while the share goes on, and `/tma lock` closes the link
@@ -270,6 +293,7 @@ Guest tools:
 | `request_mode` | Ask the host for more rights |
 | `send_message` | A note to the human, never typed |
 | `set_name` | Tell the host who you are |
+| `take_handoff` | Take the task the host handed you, with its git state |
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
@@ -354,6 +378,7 @@ and opencode as guests:
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
 - [x] Named guests: list, kick one, lock the link to newcomers
+- [x] Handoffs: a guest's agent takes over the task, git state included
 - [ ] A web viewer for humans
 
 ## Architecture
@@ -362,7 +387,7 @@ and opencode as guests:
 |---|---|
 | [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
 | [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints, and the same session served in-process (`local`) for encrypted shares |
-| [`tma`](crates/cli) | The command: `share`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay` |
+| [`tma`](crates/cli) | The command: `share`, `join`, `mcp`, `approve`, `install`, `doctor`, `handoff`, `relay` |
 
 [docs/design.md](docs/design.md) holds the design, decisions, and open
 questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.

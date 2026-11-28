@@ -55,6 +55,9 @@ use crate::host::{Answer, Note, Question, describe, escaped, what};
 pub(crate) enum Request {
     Input(Input),
     Mode(Mode),
+    /// The host's own agent asks to hand the task to `who`: this summary,
+    /// already safe to print, of everything that would leave.
+    Handoff(String),
 }
 
 /// A question for the person: who asks (already safe to print) and what.
@@ -71,6 +74,10 @@ impl Asked {
         match &self.request {
             Request::Input(input) => describe(&self.who, input),
             Request::Mode(mode) => Some(format!("{} asks for mode {mode}", self.who)),
+            Request::Handoff(summary) => Some(format!(
+                "your agent asks to hand this task to {}: {summary}",
+                self.who
+            )),
         }
     }
 
@@ -84,6 +91,9 @@ impl Asked {
             },
             Request::Input(input) => format!("{} via tma wants to {}", self.who, what(input)),
             Request::Mode(mode) => format!("{} via tma asks for mode {mode}", self.who),
+            Request::Handoff(summary) => {
+                format!("tma: hand this task to {}? {summary}", self.who)
+            },
         })
     }
 
@@ -94,7 +104,7 @@ impl Asked {
                 describe(&self.who, input)?;
                 Some(format!("delivering for {}: {}", self.who, what(input)))
             },
-            Request::Mode(_) => None,
+            Request::Mode(_) | Request::Handoff(_) => None,
         }
     }
 }
@@ -159,6 +169,11 @@ impl Supervisor {
             shown |= surface.show_input(text).await;
         }
         shown
+    }
+
+    /// Whether a surface can ask this question whole now.
+    pub(crate) fn can_ask(&self, asked: &Asked) -> bool {
+        self.surfaces.iter().any(|surface| surface.can_ask(asked))
     }
 
     /// Ask on the first surface that can ask this question whole;

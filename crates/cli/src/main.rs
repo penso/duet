@@ -10,6 +10,7 @@ mod doctor;
 mod e2e;
 mod elicit;
 mod guests;
+mod handoff;
 mod harness;
 mod host;
 mod inbox;
@@ -146,8 +147,24 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+    /// Continue a task another agent handed off to you.
+    #[command(subcommand)]
+    Handoff(HandoffCommand),
     /// Run a relay.
     Relay(relay::RelayArgs),
+}
+
+#[derive(Subcommand)]
+enum HandoffCommand {
+    /// Put a handoff, saved from `take_handoff`, on a new branch here:
+    /// checks it whole, refuses a dirty tree, and applies its patches.
+    Apply {
+        /// The saved handoff, from its `tma handoff 1` line to `end`.
+        file: PathBuf,
+        /// Branch to create (default: `handoff/<the host's branch>`).
+        #[arg(long)]
+        branch: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -178,6 +195,9 @@ async fn main() -> anyhow::Result<()> {
         } => install::run(&harnesses, relay.as_deref(), dry_run),
         Command::Doctor { relay } => doctor::run(&config::relay(relay)?).await,
         Command::Approve { socket } => approve::client(&socket).await,
+        Command::Handoff(HandoffCommand::Apply { file, branch }) => {
+            handoff::apply::run(&file, branch).await
+        },
         Command::Relay(args) => relay::run(args).await,
     }
 }

@@ -10,6 +10,7 @@ mod changes;
 mod client;
 mod guard;
 mod guest;
+mod handoff;
 mod host;
 mod invite;
 mod limits;

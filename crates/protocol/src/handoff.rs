@@ -1,0 +1,510 @@
+//! A handoff: the host passes the task it works on to a guest agent, which
+//! continues it on its own machine ("take the wheel").
+//!
+//! The host builds a [`Package`]: the share's conversation, its git state
+//! (branch, base, commits not on the base, and the uncommitted changes as
+//! patches), and a note. The relay keeps it for the guest it is meant for,
+//! which takes it with `take_handoff`. The git state comes as a text block
+//! ([`GitState::render`]) the guest agent saves to a file, and
+//! `tma handoff apply` reads it back ([`GitState::parse`]) into a branch.
+//!
+//! Each patch in the block carries its SHA-256, so a block an agent copied
+//! by hand is either exact or refused. Agents tend to strip the one space
+//! of a blank context line; that loss alone is undone, then checked.
+
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Largest conversation a package carries; the host keeps its end.
+pub const MAX_CONVERSATION_BYTES: usize = crate::wire::MAX_CONVERSATION_BYTES;
+
+/// Largest patches a package carries, both together. A handoff that needs
+/// more is refused, never cut: half a patch is no use to the next driver.
+pub const MAX_PATCH_BYTES: usize = 256 * 1024;
+
+/// Longest note from the host, in characters.
+pub const MAX_NOTE_CHARS: usize = 200;
+
+/// Most commits listed; more and the handoff is refused.
+pub const MAX_COMMITS: usize = 100;
+
+/// Most files a package names as withheld.
+pub const MAX_WITHHELD: usize = 100;
+
+/// Largest text block [`GitState::parse`] reads.
+pub const MAX_TEXT_BYTES: usize = MAX_PATCH_BYTES + 64 * 1024;
+
+const MAGIC: &str = "tma handoff 1";
+
+/// What the host hands over.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Package {
+    /// What was shared, such as `claude`.
+    pub from: String,
+    /// The host's words to the next driver.
+    #[serde(default)]
+    pub note: String,
+    /// The share's conversation text, its end when long.
+    #[serde(default)]
+    pub conversation: String,
+    /// The repository the host works in, if any.
+    #[serde(default)]
+    pub git: Option<GitState>,
+}
+
+/// Where the host's work stands in git.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitState {
+    /// The branch checked out, `None` when detached.
+    pub branch: Option<String>,
+    /// The commit checked out.
+    pub head: String,
+    /// A remote branch that has `head`, such as `origin/feat-x`: the guest
+    /// can fetch it, so the commits are not in [`Self::committed`].
+    #[serde(default)]
+    pub pushed: Option<String>,
+    /// What the work branched from.
+    #[serde(default)]
+    pub base: Option<Base>,
+    /// Commits on `head` not on the base, newest first.
+    #[serde(default)]
+    pub commits: Vec<Commit>,
+    /// `git diff` from the base to `head`, when not pushed.
+    #[serde(default)]
+    pub committed: String,
+    /// `git diff` from `head` to the working tree, untracked files
+    /// included.
+    #[serde(default)]
+    pub uncommitted: String,
+    /// Files left out: they looked like secrets, or could not be read.
+    #[serde(default)]
+    pub withheld: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Base {
+    /// Such as `origin/main`.
+    pub name: String,
+    /// The commit the work forked from (the merge base).
+    pub commit: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub sha: String,
+    pub subject: String,
+}
+
+/// Why a package was refused.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum HandoffError {
+    #[error("the patches are {0} bytes, over the {MAX_PATCH_BYTES} a handoff carries")]
+    PatchTooLarge(usize),
+    #[error("the conversation is over {MAX_CONVERSATION_BYTES} bytes")]
+    ConversationTooLarge,
+    #[error("the note is over {MAX_NOTE_CHARS} characters")]
+    NoteTooLong,
+    #[error("{0} commits, over the {MAX_COMMITS} a handoff lists")]
+    TooManyCommits(usize),
+    #[error("too many withheld files")]
+    TooManyWithheld,
+    #[error("not a tma handoff: {0}")]
+    Malformed(String),
+    #[error("the `{0}` patch does not match its checksum: it was changed or cut")]
+    Corrupted(String),
+}
+
+impl Package {
+    /// Refuse a package over the limits; `apply` and the relay check too.
+    pub fn check(&self) -> Result<(), HandoffError> {
+        if self.note.chars().count() > MAX_NOTE_CHARS {
+            return Err(HandoffError::NoteTooLong);
+        }
+        if self.conversation.len() > MAX_CONVERSATION_BYTES {
+            return Err(HandoffError::ConversationTooLarge);
+        }
+        self.git.as_ref().map_or(Ok(()), GitState::check)
+    }
+
+    /// Its size on the wire, roughly: what the relay bounds.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.from.len()
+            + self.note.len()
+            + self.conversation.len()
+            + self.git.as_ref().map_or(0, |git| git.render().len())
+    }
+}
+
+impl GitState {
+    /// Refuse git state over the limits, or patches git did not write.
+    pub fn check(&self) -> Result<(), HandoffError> {
+        let patches = self.committed.len() + self.uncommitted.len();
+        if patches > MAX_PATCH_BYTES {
+            return Err(HandoffError::PatchTooLarge(patches));
+        }
+        if self.commits.len() > MAX_COMMITS {
+            return Err(HandoffError::TooManyCommits(self.commits.len()));
+        }
+        if self.withheld.len() > MAX_WITHHELD {
+            return Err(HandoffError::TooManyWithheld);
+        }
+        for (name, patch) in self.patches() {
+            if !patch.is_empty() && !patch.ends_with('\n') {
+                return Err(HandoffError::Malformed(format!(
+                    "the {name} patch does not end its last line"
+                )));
+            }
+            if patch.split('\n').any(is_marker) {
+                return Err(HandoffError::Malformed(format!(
+                    "the {name} patch holds a line git never writes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn patches(&self) -> [(&'static str, &str); 2] {
+        [
+            ("committed", &self.committed),
+            ("uncommitted", &self.uncommitted),
+        ]
+    }
+
+    /// The text block the guest saves for `tma handoff apply`: a header,
+    /// then each patch after a `patch <name> <sha256>` line, then `end`.
+    /// Patch lines never start that way, so no length is needed.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut out = format!("{MAGIC}\n");
+        if let Some(branch) = &self.branch {
+            let _ = writeln!(out, "branch: {}", one_line(branch));
+        }
+        let _ = writeln!(out, "head: {}", one_line(&self.head));
+        if let Some(pushed) = &self.pushed {
+            let _ = writeln!(out, "pushed: {}", one_line(pushed));
+        }
+        if let Some(base) = &self.base {
+            let _ = writeln!(
+                out,
+                "base: {} {}",
+                one_line(&base.commit),
+                one_line(&base.name)
+            );
+        }
+        for commit in &self.commits {
+            let _ = writeln!(
+                out,
+                "commit: {} {}",
+                one_line(&commit.sha),
+                one_line(&commit.subject)
+            );
+        }
+        for path in &self.withheld {
+            let _ = writeln!(out, "withheld: {}", one_line(path));
+        }
+        for (name, patch) in self.patches() {
+            let _ = writeln!(out, "patch {name} {}", sha256_hex(patch.as_bytes()));
+            out.push_str(patch);
+        }
+        out.push_str("end\n");
+        out
+    }
+
+    /// Read a block back, refusing anything changed or cut. Text before
+    /// its first line and after `end` is ignored, so a guest agent may save
+    /// the whole tool result.
+    pub fn parse(text: &str) -> Result<Self, HandoffError> {
+        let malformed = |what: &str| HandoffError::Malformed(what.to_owned());
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(malformed("too large"));
+        }
+        let start = text
+            .find(&format!("{MAGIC}\n"))
+            .ok_or_else(|| malformed("no `tma handoff 1` line"))?;
+        let mut lines = text[start + MAGIC.len() + 1..].split('\n');
+        let mut git = Self::default();
+        // The patch being read: its name, checksum, and lines so far.
+        let mut open: Option<(&str, &str, Vec<&str>)> = None;
+        for line in lines.by_ref() {
+            if is_marker(line) {
+                if let Some((name, sum, body)) = open.take() {
+                    *git.patch_mut(name)? = verified(name, sum, &body)?;
+                }
+                if line == "end" {
+                    git.check()?;
+                    if git.head.is_empty() {
+                        return Err(malformed("no `head:` line"));
+                    }
+                    return Ok(git);
+                }
+                let mut parts = line.split(' ').skip(1);
+                let (Some(name), Some(sum), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(malformed("a patch line needs a name and a checksum"));
+                };
+                open = Some((name, sum, Vec::new()));
+                continue;
+            }
+            if let Some((_, _, body)) = open.as_mut() {
+                body.push(line);
+                continue;
+            }
+            git.header(line)?;
+        }
+        Err(malformed("no `end` line: the block was cut"))
+    }
+
+    fn header(&mut self, line: &str) -> Result<(), HandoffError> {
+        let (key, value) = line.split_once(' ').ok_or_else(|| {
+            HandoffError::Malformed(format!("unexpected line `{}`", one_line(line)))
+        })?;
+        let pair = |value: &str| {
+            let (first, rest) = value.split_once(' ').unwrap_or((value, ""));
+            (first.to_owned(), rest.to_owned())
+        };
+        match key {
+            "branch:" => self.branch = Some(value.to_owned()),
+            "head:" => value.clone_into(&mut self.head),
+            "pushed:" => self.pushed = Some(value.to_owned()),
+            "base:" => {
+                let (commit, name) = pair(value);
+                self.base = Some(Base { name, commit });
+            },
+            "commit:" => {
+                let (sha, subject) = pair(value);
+                self.commits.push(Commit { sha, subject });
+            },
+            "withheld:" => self.withheld.push(value.to_owned()),
+            other => {
+                return Err(HandoffError::Malformed(format!(
+                    "unknown field `{}`",
+                    one_line(other)
+                )));
+            },
+        }
+        Ok(())
+    }
+
+    fn patch_mut(&mut self, name: &str) -> Result<&mut String, HandoffError> {
+        match name {
+            "committed" => Ok(&mut self.committed),
+            "uncommitted" => Ok(&mut self.uncommitted),
+            other => Err(HandoffError::Malformed(format!(
+                "unknown patch `{}`",
+                one_line(other)
+            ))),
+        }
+    }
+
+    /// The files the patches change, in order, each once.
+    #[must_use]
+    pub fn files(&self) -> Vec<String> {
+        let mut files: Vec<String> = Vec::new();
+        for (_, patch) in self.patches() {
+            for path in patch_files(patch) {
+                if !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+}
+
+/// A line that ends a patch: `patch <name> <sum>` or `end`. git writes
+/// neither: its lines start with a space, `+`, `-`, `@`, `\\`, a header
+/// word, or a base85 length letter followed by no space.
+fn is_marker(line: &str) -> bool {
+    line == "end" || line.starts_with("patch ")
+}
+
+/// A patch from its lines, if it matches its checksum as saved, or once a
+/// blank line inside a text hunk is given back the space it lost.
+fn verified(name: &str, sum: &str, lines: &[&str]) -> Result<String, HandoffError> {
+    let joined = |lines: &[&str]| -> String {
+        lines.iter().fold(String::new(), |mut out, line| {
+            out.push_str(line);
+            out.push('\n');
+            out
+        })
+    };
+    let as_saved = joined(lines);
+    if sha256_hex(as_saved.as_bytes()) == sum {
+        return Ok(as_saved);
+    }
+    let restored = joined(&restore_blank_context(lines));
+    if sha256_hex(restored.as_bytes()) == sum {
+        return Ok(restored);
+    }
+    Err(HandoffError::Corrupted(name.to_owned()))
+}
+
+/// git writes an empty context line as a single space, and never an empty
+/// line inside a text hunk (binary patches have blank lines, outside
+/// hunks). So a blank line inside a hunk lost its space.
+fn restore_blank_context<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut in_hunk = false;
+    lines
+        .iter()
+        .map(|&line| {
+            if line.starts_with("@@ ") {
+                in_hunk = true;
+            } else if line.starts_with("diff --git ") || line == "GIT binary patch" {
+                in_hunk = false;
+            }
+            if in_hunk && line.is_empty() {
+                " "
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+/// The path of each file a `git diff --no-renames` patch changes.
+#[must_use]
+pub fn patch_files(patch: &str) -> Vec<String> {
+    patch
+        .lines()
+        .filter_map(|line| line.strip_prefix("diff --git "))
+        .map(header_path)
+        .collect()
+}
+
+/// The path in a `diff --git a/<path> b/<path>` header, both halves the
+/// same without renames: `a/<path> b/<path>`, or quoted when git escaped
+/// it. Kept as git wrote it, escapes included.
+#[must_use]
+pub fn header_path(rest: &str) -> String {
+    let half = rest.len().saturating_sub(1) / 2;
+    let first = rest.get(..half).unwrap_or(rest);
+    let first = first.trim_matches('"');
+    first.strip_prefix("a/").unwrap_or(first).to_owned()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// A header value on one line: control characters become spaces.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATCH: &str = "diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n\
+                         @@ -1,3 +1,4 @@\n fn a() {}\n \n+fn b() {}\n fn c() {}\n";
+
+    fn git() -> GitState {
+        GitState {
+            branch: Some("feat-x".into()),
+            head: "b".repeat(40),
+            pushed: None,
+            base: Some(Base {
+                name: "origin/main".into(),
+                commit: "a".repeat(40),
+            }),
+            commits: vec![Commit {
+                sha: "b".repeat(40),
+                subject: "feat: half of it".into(),
+            }],
+            committed: PATCH.into(),
+            uncommitted: "diff --git a/new file.txt b/new file.txt\nnew file mode 100644\n\
+                          --- /dev/null\n+++ b/new file.txt\n@@ -0,0 +1 @@\n+end\n"
+                .into(),
+            withheld: vec![".env".into()],
+        }
+    }
+
+    #[test]
+    fn the_block_round_trips_whatever_the_patches_hold() -> Result<(), HandoffError> {
+        let git = git();
+        let text = git.render();
+        assert!(
+            text.starts_with("tma handoff 1\nbranch: feat-x\n"),
+            "{text}"
+        );
+        assert_eq!(GitState::parse(&text)?, git);
+        // A guest agent may save the whole tool result around it.
+        let saved = format!("Here is the handoff:\n\n{text}\nGood luck.\n");
+        assert_eq!(GitState::parse(&saved)?, git);
+        let bare = GitState {
+            head: "c".repeat(40),
+            ..GitState::default()
+        };
+        assert_eq!(GitState::parse(&bare.render())?, bare);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stripped_blank_context_line_is_given_back_its_space() -> Result<(), HandoffError> {
+        let git = git();
+        let stripped = git.render().replace("\n \n", "\n\n");
+        assert_ne!(stripped, git.render());
+        assert_eq!(GitState::parse(&stripped)?, git);
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_or_cut_copy_is_refused() {
+        let text = git().render();
+        let changed = text.replace("+fn b() {}", "+fn evil() {}");
+        assert_eq!(
+            GitState::parse(&changed),
+            Err(HandoffError::Corrupted("committed".into()))
+        );
+        let trailing = text.replace(" fn c() {}\n", " fn c() {} \n");
+        assert!(GitState::parse(&trailing).is_err());
+        let cut = &text[..text.len() - 30];
+        assert!(GitState::parse(cut).is_err());
+        assert!(GitState::parse("hello").is_err());
+    }
+
+    #[test]
+    fn headers_cannot_inject_lines() -> Result<(), HandoffError> {
+        let mut git = git();
+        git.branch = Some("x\nhead: evil".into());
+        assert_eq!(
+            GitState::parse(&git.render())?.branch.as_deref(),
+            Some("x head: evil")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn limits_refuse_rather_than_cut() {
+        let package = Package {
+            note: "n".repeat(MAX_NOTE_CHARS + 1),
+            ..Package::default()
+        };
+        assert_eq!(package.check(), Err(HandoffError::NoteTooLong));
+        let mut large = git();
+        large.uncommitted = "x\n".repeat(MAX_PATCH_BYTES);
+        assert!(matches!(large.check(), Err(HandoffError::PatchTooLarge(_))));
+        let mut forged = git();
+        forged.uncommitted = "end\n".into();
+        assert!(matches!(forged.check(), Err(HandoffError::Malformed(_))));
+    }
+
+    #[test]
+    fn files_come_from_the_diff_headers() {
+        assert_eq!(git().files(), ["src/x.rs", "new file.txt"]);
+        assert_eq!(
+            header_path("\"a/caf\\303\\251\" \"b/caf\\303\\251\""),
+            "caf\\303\\251"
+        );
+    }
+}

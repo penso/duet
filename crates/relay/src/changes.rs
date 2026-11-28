@@ -28,16 +28,19 @@ pub(crate) enum Change {
     Conversation,
     Mode,
     GuestNote,
+    /// The host offered a handoff (`take_handoff`).
+    Handoff,
     /// The host left or the session expired: nothing will change again.
     Ended,
 }
 
-const KINDS: [Change; 6] = [
+const KINDS: [Change; 7] = [
     Change::Screen,
     Change::Size,
     Change::Conversation,
     Change::Mode,
     Change::GuestNote,
+    Change::Handoff,
     Change::Ended,
 ];
 
