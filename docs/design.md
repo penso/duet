@@ -530,29 +530,43 @@ room (`crates/relay/src/room.rs`), and the host keeps its own copy
   `Action::RoomPost`, which `Mode::decide` allows in every mode, like
   `send_message`: it never types into the agent.
 - **Text** is checked by `room::check_text` on the relay and again on the
-  host: trimmed, 1,000 characters and 20 lines at most, and refused when it
-  holds control (other than line breaks and tabs), invisible, or
-  direction-changing characters. The host escapes it again for its
-  surfaces, as every guest text.
+  host: trimmed, at most 8 lines and 280 columns as the host shows it
+  (`room::shown_len`: printable ASCII is one column, every other character
+  its escape, such as `\u{e9}`), and refused when it holds control (other
+  than line breaks and tabs), invisible, or direction-changing characters.
+  So every note shows a message whole, escaped: the person sees every
+  character a guest can read, without asking their agent. The approve
+  pane's note limit leaves room for that and the author.
 - **Limits**: a burst of 5 posts per guest, then one every 4 s (the
-  refusal says when to retry); 100 messages kept per room; the rate and
-  mute state of at most 64 guests, forgotten when a guest leaves or is
-  kicked. The audit log records `room_post` and `room_read` calls with
-  outcome and sizes, never their text.
+  refusal says when to retry); 100 messages kept per room. Mutes and rate
+  buckets are kept only for guests still in the session (`keep_only`,
+  checked on every post and mute; ids are never reused), so they stay
+  bounded by the session's guest limit while every mute holds and a
+  flooder still in keeps its drained bucket. The audit log records
+  `room_post` and `room_read` calls with outcome and sizes, never their
+  text.
 - **Wire**: a guest's post goes to the host as `RelayMessage::Room` before
   any guest can read it; if the host's queue is full, the post is refused,
   so nothing is in the room that the host was not sent. The host posts with
-  `HostMessage::RoomPost` (the relay echoes the kept message as
-  `RelayMessage::Room`, which is how `share_room_post` confirms it), mutes
-  with `RoomMute { guest, muted }`, and closes with `RoomOpen { open }`. A
+  `HostMessage::RoomPost`; the relay echoes the kept message as
+  `RelayMessage::Room`, which is how `share_room_post` confirms it. The
+  host takes an `Author::Host` message only as the echo of a text it sent
+  and still waits for (at most 8), once, so no relay can post as the host.
+  Muting is `RoomMute { guest, muted }` and closing `RoomOpen { open }`. A
   muted guest, or any guest while the room is closed, is refused; the host
   can always post, and everyone can always read. Hosts that predate rooms
   ignore `Room`, and relays that predate them ignore the host's messages,
   so `share_room_post` reports that nothing was posted.
 - **The host** shows each message as a note on every surface (`room:
-  guest Alex (codex, g2): ...`, cut at 200 characters; the whole text is in
-  `share_room_read`), and drops any message a dishonest relay passes on
-  from a muted guest, while closed, out of order, or with hidden text.
+  guest Alex (codex, g2): ...`), and drops any message a dishonest relay
+  passes on from a muted guest, while closed, out of order, or with hidden
+  text. A mute or a close applies on the host only once the relay has
+  applied it (`guests::applied`): the relay sends every post it took
+  before, in order, so the person still sees each post guests can read.
+  Unmuting and opening apply at once, since they only let more through.
+- **Reading**: `share_room_read { since? }` pages like `room_read`: the
+  oldest 50 after `since`, with `next_since` and `more`; without `since`,
+  the latest 50.
 - **Visibility**: room messages are never input. They are not delivered
   to the host's agent as prompts, not put in the inbox, and not sent on
   Claude Code's channel. The host's agent sees them only when it calls

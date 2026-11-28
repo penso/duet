@@ -190,7 +190,11 @@ impl Session {
             },
             HostMessage::Lock { locked } => self.guests.locked = locked,
             HostMessage::RoomPost { text } => return self.host_post(&text),
-            HostMessage::RoomMute { guest, muted } => self.room.set_muted(&guest, muted),
+            HostMessage::RoomMute { guest, muted } => {
+                let guests = &self.guests;
+                self.room.keep_only(|id| guests.contains(id));
+                self.room.set_muted(&guest, muted);
+            },
             HostMessage::RoomOpen { open } => {
                 self.room.open = open;
                 self.changes.bump(Change::Room);

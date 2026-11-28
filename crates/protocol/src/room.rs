@@ -9,11 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{guest::Guest, is_invisible};
 
-/// Longest room message, in characters.
-pub const MAX_ROOM_CHARS: usize = 1_000;
+/// Longest room message, in columns as the host's surfaces show it:
+/// printable ASCII is one column, and every other character is shown
+/// escaped (`\n`, `\u{e9}`), as the host escapes all guest text. So the
+/// host's person sees every message whole in one note: every character a
+/// guest can read.
+pub const MAX_ROOM_CHARS: usize = 280;
 
 /// Most lines in one room message.
-pub const MAX_ROOM_LINES: usize = 20;
+pub const MAX_ROOM_LINES: usize = 8;
 
 /// Messages a room keeps; older ones are dropped.
 pub const ROOM_HISTORY: usize = 100;
@@ -67,7 +71,9 @@ pub struct RoomMessage {
 pub enum TextError {
     #[error("the message is empty")]
     Empty,
-    #[error("room messages are limited to {MAX_ROOM_CHARS} characters and {MAX_ROOM_LINES} lines")]
+    #[error(
+        "room messages are limited to {MAX_ROOM_CHARS} characters (each one not plain ASCII counts as its escape, such as \\u{{e9}}) and {MAX_ROOM_LINES} lines"
+    )]
     TooLong,
     #[error(
         "the message holds control, invisible, or direction-changing characters; send plain text"
@@ -84,7 +90,7 @@ pub fn check_text(text: &str) -> Result<String, TextError> {
     if text.is_empty() {
         return Err(TextError::Empty);
     }
-    if text.chars().count() > MAX_ROOM_CHARS || text.lines().count() > MAX_ROOM_LINES {
+    if shown_len(text) > MAX_ROOM_CHARS || text.lines().count() > MAX_ROOM_LINES {
         return Err(TextError::TooLong);
     }
     let hidden = |c: char| (c.is_control() && !matches!(c, '\n' | '\t')) || is_invisible(c);
@@ -92,6 +98,18 @@ pub fn check_text(text: &str) -> Result<String, TextError> {
         return Err(TextError::HiddenText);
     }
     Ok(text.to_owned())
+}
+
+/// How many columns `text` takes once escaped for the host's surfaces.
+#[must_use]
+pub fn shown_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            ' '..='~' => 1,
+            '\n' | '\r' | '\t' => 2,
+            _ => c.escape_unicode().count(),
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -112,6 +130,12 @@ mod tests {
         );
         assert_eq!(
             check_text(&"a\n".repeat(MAX_ROOM_LINES + 1)),
+            Err(TextError::TooLong)
+        );
+        // Bounded as shown: an escaped character takes its escape's room.
+        assert_eq!(shown_len("é\n"), r"\u{e9}\n".len());
+        assert_eq!(
+            check_text(&"é".repeat(MAX_ROOM_CHARS / 6 + 1)),
             Err(TextError::TooLong)
         );
         for hidden in ["a\u{1b}[2J", "a\rb", "a\u{202e}b", "a\u{200b}b", "a\u{9b}b"] {

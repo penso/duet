@@ -29,10 +29,6 @@ use crate::{
 const BURST: f64 = 5.0;
 const REFILL_SECS: f64 = 4.0;
 
-/// Guests whose post rate or mute is remembered; past this, rates that
-/// say nothing (full buckets) are forgotten, and further mutes ignored.
-const MAX_TRACKED: usize = 64;
-
 pub(crate) struct Room {
     messages: VecDeque<RoomMessage>,
     last_id: u64,
@@ -109,17 +105,6 @@ impl Room {
 
     fn take(&mut self, id: &str, now: Instant) -> Result<(), Duration> {
         let rate = 1.0 / REFILL_SECS;
-        if self.rates.len() >= MAX_TRACKED && !self.rates.contains_key(id) {
-            self.rates
-                .retain(|_, bucket| !bucket.is_full(now, rate, BURST));
-            // Still full: drop any one. At worst that guest gets a fresh
-            // burst; the map stays bounded.
-            if self.rates.len() >= MAX_TRACKED
-                && let Some(key) = self.rates.keys().next().cloned()
-            {
-                self.rates.remove(&key);
-            }
-        }
         self.rates
             .entry(id.to_owned())
             .or_insert_with(|| Bucket::full(BURST, now))
@@ -127,11 +112,20 @@ impl Room {
     }
 
     pub(crate) fn set_muted(&mut self, id: &str, muted: bool) {
-        if !muted {
-            self.muted.remove(id);
-        } else if self.muted.len() < MAX_TRACKED {
+        if muted {
             self.muted.insert(id.to_owned());
+        } else {
+            self.muted.remove(id);
         }
+    }
+
+    /// Forget the rate and mute of every guest no longer in the session
+    /// (left, kicked, or evicted while idle): ids are never reused, so
+    /// both stay bounded by the session's guest limit, and no guest still
+    /// in loses its mute or its rate.
+    pub(crate) fn keep_only(&mut self, present: impl Fn(&str) -> bool) {
+        self.muted.retain(|id| present(id));
+        self.rates.retain(|id, _| present(id));
     }
 
     pub(crate) fn is_muted(&self, id: &str) -> bool {
@@ -182,6 +176,8 @@ pub(crate) fn post(session: &SharedSession, guest: &Guest, text: &str) -> Value 
     if guard.mode.decide(&Action::RoomPost) == Decision::Deny {
         return error("Not allowed in the host's current mode.".into());
     }
+    let guard = &mut *guard;
+    guard.room.keep_only(|id| guard.guests.contains(id));
     let message = match guard
         .room
         .check(Author::Guest(guest.clone()), text, Instant::now())
@@ -328,17 +324,27 @@ mod tests {
     }
 
     #[test]
-    fn tracked_guests_are_bounded() {
+    fn only_guests_still_in_are_tracked() {
         let mut room = Room::default();
         let now = Instant::now();
-        for n in 0..MAX_TRACKED * 2 {
+        for n in 0..200 {
             let id = format!("g{n}");
             assert!(room.take(&id, now).is_ok());
             room.set_muted(&id, true);
         }
-        assert!(room.rates.len() <= MAX_TRACKED, "{}", room.rates.len());
-        assert_eq!(room.muted.len(), MAX_TRACKED);
-        room.forget("g0");
-        assert!(!room.is_muted("g0"));
+        // Every mute holds, however many guests there are.
+        assert_eq!(room.muted.len(), 200);
+        room.keep_only(|id| id == "g7" || id == "g150");
+        assert_eq!((room.rates.len(), room.muted.len()), (2, 2));
+        assert!(room.is_muted("g150"));
+        // A flooder still in keeps its drained bucket.
+        for _ in 0..4 {
+            assert!(room.take("g7", now).is_ok());
+        }
+        assert!(room.take("g7", now).is_err());
+        room.keep_only(|id| id == "g7");
+        assert!(room.take("g7", now).is_err());
+        room.forget("g150");
+        assert!(!room.is_muted("g150"));
     }
 }

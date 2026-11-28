@@ -41,8 +41,9 @@ enum FromApprover {
     CycleMode,
 }
 
-/// Longest note shown: room for a whole "delivering for ..." note.
-const NOTE_LIMIT: usize = crate::host::REVIEW_LIMIT + 100;
+/// Longest note shown: room for a whole "delivering for ..." note, and a
+/// whole room message with its author (`tma_protocol::room`).
+const NOTE_LIMIT: usize = crate::host::REVIEW_LIMIT + 300;
 
 /// Keys this soon after a question appears are ignored, so a keystroke
 /// meant for something else cannot answer it.

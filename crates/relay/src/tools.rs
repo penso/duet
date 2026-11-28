@@ -182,7 +182,7 @@ pub(crate) fn list() -> Value {
         },
         {
             "name": "room_post",
-            "description": "Post a message to the room: a chat among everyone in this share, the host and every guest, to coordinate with the other agents and people. It is never typed into the host's agent (use send_prompt for that). Plain text, up to 1000 characters and 20 lines; a few posts at a time.",
+            "description": "Post a message to the room: a chat among everyone in this share, the host and every guest, to coordinate with the other agents and people. It is never typed into the host's agent (use send_prompt for that). Plain text, up to 280 characters (each one that is not plain ASCII counts as its escape, like \\u{e9}) and 8 lines; a few posts at a time.",
             "inputSchema": text("The message."),
         },
         {

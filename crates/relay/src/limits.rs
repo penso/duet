@@ -122,7 +122,7 @@ impl Bucket {
         Duration::from_secs_f64(-self.tokens / rate)
     }
 
-    pub(crate) fn is_full(&mut self, now: Instant, rate: f64, capacity: f64) -> bool {
+    fn is_full(&mut self, now: Instant, rate: f64, capacity: f64) -> bool {
         self.refill(now, rate, capacity);
         self.tokens >= capacity
     }

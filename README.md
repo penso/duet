@@ -246,7 +246,9 @@ your agent, `/tma room` reads it, `/tma room <text>` posts as the host,
 still read. Room messages are never typed into your agent: a guest who
 wants your agent to do something uses `send_prompt`, which you approve
 as always. Each guest may post a few messages at a time (a burst of 5,
-then one every 4 s), up to 1,000 characters and 20 lines of plain text;
+then one every 4 s), up to 280 characters and 8 lines of plain text (a
+character outside plain ASCII counts as its escape, as you see it), so
+every note shows a message whole;
 the room keeps its last 100 messages, and the audit log records each
 call, never its text.
 

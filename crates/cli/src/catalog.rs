@@ -198,7 +198,7 @@ pub(crate) fn tools() -> Value {
                 /tma room <text>). Every guest can read it.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "text": { "type": "string", "description": "Plain text, up to 1000 characters." } },
+                "properties": { "text": { "type": "string", "description": "Plain text, up to 280 characters and 8 lines." } },
                 "required": ["text"],
                 "additionalProperties": false,
             },
