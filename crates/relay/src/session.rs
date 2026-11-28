@@ -9,11 +9,29 @@ use std::{
 
 use tma_protocol::{
     Mode,
-    wire::{MAX_CONVERSATION_BYTES, Outcome, RelayMessage, TermSize, View},
+    wire::{HostMessage, MAX_CONVERSATION_BYTES, Outcome, RelayMessage, TermSize, View},
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{audit::Audit, changes::Changes, guest::Guests, token::TokenHash};
+use crate::{
+    audit::Audit,
+    changes::{Change, Changes},
+    guest::Guests,
+    token::TokenHash,
+};
+
+/// Messages from guests waiting to go out to the host.
+pub(crate) const TO_HOST_QUEUE: usize = 32;
+
+/// What a host's message asks of the transport that carried it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Applied {
+    Continue,
+    /// Send this answer back to the host.
+    Reply(RelayMessage),
+    /// The host opened twice: end the session.
+    End,
+}
 
 /// Lines of history kept per session for scrollback.
 const SCROLLBACK_LINES: usize = 1_000;
@@ -126,6 +144,47 @@ impl Session {
             .find(|i| text.is_char_boundary(*i))
             .unwrap_or(text.len());
         self.conversation = text[start..].to_owned();
+    }
+
+    /// Terminal output from the host.
+    pub(crate) fn output(&mut self, bytes: &[u8]) {
+        self.screen.process(bytes);
+        self.changes.bump(Change::Screen);
+    }
+
+    /// Apply a host's control message, waking guests waiting for a change.
+    pub(crate) fn apply(&mut self, message: HostMessage) -> Applied {
+        match message {
+            HostMessage::Resize { size } => {
+                let (rows, cols) = dims(size);
+                self.screen.screen_mut().set_size(rows, cols);
+                self.changes.bump(Change::Size);
+            },
+            HostMessage::SetMode { mode } => {
+                self.mode = mode;
+                self.changes.bump(Change::Mode);
+            },
+            HostMessage::Conversation { text } => {
+                self.set_conversation(text);
+                self.changes.bump(Change::Conversation);
+            },
+            HostMessage::Done {
+                request_id,
+                outcome,
+            } => self.resolve(request_id, outcome),
+            HostMessage::ListGuests => {
+                return Applied::Reply(RelayMessage::Guests {
+                    guests: self.guests.list(),
+                });
+            },
+            HostMessage::Kick { guest } => {
+                let removed = self.guests.remove(&guest);
+                tracing::debug!(%guest, removed, "guest kicked");
+            },
+            HostMessage::Lock { locked } => self.guests.locked = locked,
+            HostMessage::Open { .. } => return Applied::End,
+        }
+        Applied::Continue
     }
 
     pub(crate) fn is_expired(&self) -> bool {

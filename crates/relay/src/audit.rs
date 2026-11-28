@@ -74,7 +74,7 @@ impl Audit {
             seq: self.seq,
             secs: self.started.map_or(0, |start| start.elapsed().as_secs()),
             guest: guest.cloned(),
-            from: client.ip.to_string(),
+            from: client.describe(),
             event,
         };
         info!(

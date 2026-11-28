@@ -36,7 +36,7 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 const PARSE_ERROR: i64 = -32700;
 const METHOD_NOT_FOUND: i64 = -32601;
-const REFUSED: i64 = -32000;
+pub(crate) const REFUSED: i64 = -32000;
 pub(crate) const INVALID_PARAMS: i64 = -32602;
 
 #[derive(Deserialize)]
@@ -66,18 +66,30 @@ pub(crate) async fn handle(
     };
     // Any guest request keeps the session from going idle.
     lock(&session).touch();
-    let request: Request = match serde_json::from_slice(&body) {
+    let request = match parse(&body) {
         Ok(request) => request,
-        Err(error) => {
-            let error = json!({ "code": PARSE_ERROR, "message": error.to_string() });
-            return Json(json!({ "jsonrpc": "2.0", "id": null, "error": error })).into_response();
-        },
+        Err(error) => return Json(error).into_response(),
     };
     if request.method == "initialize" {
         let Some(id) = request.id else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        return join(&state, &session, client, id, &request.params);
+        return match join_guest(&session, client, id, &request.params) {
+            Ok((body, _, token)) => {
+                let Ok(header) = HeaderValue::from_str(&token) else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                let mut response = Json(body).into_response();
+                response.headers_mut().insert(SESSION_HEADER, header);
+                response
+            },
+            Err((body, error)) => {
+                if error == JoinError::Full {
+                    state.metrics.refused(Refusal::TooManyGuests);
+                }
+                Json(body).into_response()
+            },
+        };
     }
     let guest = match guest_of(&session, &headers) {
         Ok(guest) => guest,
@@ -87,12 +99,39 @@ pub(crate) async fn handle(
     let Some(id) = request.id else {
         return StatusCode::ACCEPTED.into_response();
     };
-    let tool_call = request.method == "tools/call";
-    let tool = serde_json::from_value::<GuestTool>(request.params["name"].clone()).ok();
-    let outcome = match request.method.as_str() {
+    let call = Call {
+        id,
+        method: &request.method,
+        params: request.params,
+        size: body.len(),
+    };
+    let reply = answer(&session, &guest, client, call).await;
+    ([(header::CONTENT_TYPE, "application/json")], reply).into_response()
+}
+
+/// A joined guest's request (not `initialize`, not a notification).
+pub(crate) struct Call<'a> {
+    pub(crate) id: Value,
+    pub(crate) method: &'a str,
+    pub(crate) params: Value,
+    /// The request's size in bytes, for the audit log.
+    pub(crate) size: usize,
+}
+
+/// Answer a joined guest's request as JSON-RPC text, recording tool calls
+/// in the session's audit log, whatever transport carried it.
+pub(crate) async fn answer(
+    session: &SharedSession,
+    guest: &Guest,
+    client: Client,
+    call: Call<'_>,
+) -> String {
+    let tool_call = call.method == "tools/call";
+    let tool = serde_json::from_value::<GuestTool>(call.params["name"].clone()).ok();
+    let outcome = match call.method {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools::list() })),
-        "tools/call" => tools::call(&session, &guest, request.params).await,
+        "tools/call" => tools::call(session, guest, call.params).await,
         other => Err((METHOD_NOT_FOUND, format!("unknown method `{other}`"))),
     };
     let audited = match &outcome {
@@ -100,14 +139,43 @@ pub(crate) async fn handle(
         Ok(_) => CallOutcome::Ok,
         Err(_) => CallOutcome::Invalid,
     };
-    let reply = reply_text(id, outcome);
+    let reply = reply_body(call.id, outcome).to_string();
     if tool_call {
-        let sizes = (body.len(), reply.len());
-        lock(&session)
+        let sizes = (call.size, reply.len());
+        lock(session)
             .audit
-            .call(&guest, client, tool, audited, sizes);
+            .call(guest, client, tool, audited, sizes);
     }
-    ([(header::CONTENT_TYPE, "application/json")], reply).into_response()
+    reply
+}
+
+/// A guest's request, or the JSON-RPC error answering one that is not.
+pub(crate) fn parse(bytes: &[u8]) -> Result<Request, Value> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        let error = json!({ "code": PARSE_ERROR, "message": error.to_string() });
+        json!({ "jsonrpc": "2.0", "id": null, "error": error })
+    })
+}
+
+impl Request {
+    pub(crate) fn is_initialize(&self) -> bool {
+        self.method == "initialize"
+    }
+
+    pub(crate) fn into_parts(self) -> (Option<Value>, String, Value) {
+        (self.id, self.method, self.params)
+    }
+}
+
+/// A guest stopped: drop its access, and tell the host.
+pub(crate) fn leave_guest(session: &SharedSession, guest: Guest) {
+    let mut guard = lock(session);
+    if guard.guests.remove(&guest.id) {
+        let _ = guard.notify(RelayMessage::GuestChanged {
+            guest,
+            change: GuestChange::Left,
+        });
+    }
 }
 
 /// A guest ends its own session.
@@ -122,12 +190,7 @@ pub(crate) async fn leave(
     };
     match guest_of(&session, &headers) {
         Ok(guest) => {
-            let mut guard = lock(&session);
-            guard.guests.remove(&guest.id);
-            let _ = guard.notify(RelayMessage::GuestChanged {
-                guest,
-                change: GuestChange::Left,
-            });
+            leave_guest(&session, guest);
             StatusCode::NO_CONTENT
         },
         Err(status) => status,
@@ -142,19 +205,26 @@ fn guest_of(session: &SharedSession, headers: &HeaderMap) -> Result<Guest, Statu
         .get(SESSION_HEADER)
         .and_then(|value| value.to_str().ok())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    lock(session)
-        .guests
-        .touch(token)
-        .ok_or(StatusCode::NOT_FOUND)
+    guest_with(session, token).ok_or(StatusCode::NOT_FOUND)
 }
 
-fn join(
-    state: &AppState,
+/// The guest a token names, if it still may use the session.
+pub(crate) fn guest_with(session: &SharedSession, token: &str) -> Option<Guest> {
+    lock(session).guests.touch(token)
+}
+
+/// A guest joined on `initialize`: the answer, the guest, and the token
+/// that names it from then on.
+type Joined = (Value, Guest, String);
+
+/// Admit a guest on `initialize`, recording it, or its refusal, in the
+/// audit log.
+pub(crate) fn join_guest(
     session: &SharedSession,
     from: Client,
     id: Value,
     params: &Value,
-) -> Response {
+) -> Result<Joined, (Value, JoinError)> {
     let client = params["clientInfo"]["name"].as_str().unwrap_or_default();
     let joined = {
         let mut guard = lock(session);
@@ -167,51 +237,34 @@ fn join(
                     change: GuestChange::Joined,
                 });
             },
-            Err(error @ (JoinError::Locked | JoinError::Full)) => {
-                if *error == JoinError::Full {
-                    state.metrics.refused(Refusal::TooManyGuests);
-                }
-                guard.audit.turned_away(from);
-            },
+            Err(JoinError::Locked | JoinError::Full) => guard.audit.turned_away(from),
             Err(JoinError::Token) => {},
         }
         joined
     };
-    let (guest, token) = match joined {
-        Ok(joined) => joined,
+    match joined {
+        Ok((guest, token)) => {
+            let body = reply_body(id, Ok(initialize(session, &guest, params)));
+            Ok((body, guest, token))
+        },
         Err(error) => {
             let message = match error {
                 JoinError::Locked => "This share is closed to new guests.",
                 JoinError::Full => "This share has too many guests; try again later.",
                 JoinError::Token => "The relay could not generate a token.",
             };
-            return reply(id, Err((REFUSED, message.into())));
+            Err((reply_body(id, Err((REFUSED, message.into()))), error))
         },
-    };
-    let Ok(header) = HeaderValue::from_str(&token) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let mut response = reply(id, Ok(initialize(session, &guest, params)));
-    response.headers_mut().insert(SESSION_HEADER, header);
-    response
+    }
 }
 
-fn reply(id: Value, outcome: Result<Value, (i64, String)>) -> Response {
-    Json(reply_body(id, outcome)).into_response()
-}
-
-fn reply_body(id: Value, outcome: Result<Value, (i64, String)>) -> Value {
+pub(crate) fn reply_body(id: Value, outcome: Result<Value, (i64, String)>) -> Value {
     match outcome {
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err((code, message)) => {
             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
         },
     }
-}
-
-/// The reply as sent, so the audit log can record its size.
-fn reply_text(id: Value, outcome: Result<Value, (i64, String)>) -> String {
-    reply_body(id, outcome).to_string()
 }
 
 fn initialize(session: &SharedSession, guest: &Guest, params: &Value) -> Value {

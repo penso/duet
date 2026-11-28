@@ -25,13 +25,21 @@ serde        = { version = "1.0.229", features = ["derive"] }
 serde_json   = "1.0.154"
 # The chat socket protocol of Sheprd, for its chat adapter.
 sheprd-chat-protocol = { git = "https://github.com/sheprd-labs/sheprd", rev = "48b135259cff73276f67bd0a8bf16dcd3bd11503" }
+# Sheprd's blind relay (client side only) and the end-to-end tunnel inside
+# it, for `tma share --via sheprd` and `tma join`.
+sheprd-relay  = { git = "https://github.com/sheprd-labs/sheprd", rev = "48b135259cff73276f67bd0a8bf16dcd3bd11503", default-features = false, features = ["client", "signed-directory"] }
+sheprd-tunnel = { git = "https://github.com/sheprd-labs/sheprd", rev = "48b135259cff73276f67bd0a8bf16dcd3bd11503", features = ["tokio"] }
 thiserror    = "2.0.21"
 axum               = { version = "0.8.9", features = ["ws"] }
+base64             = "0.23.1"
 crossterm          = "0.29.0"
 futures-util       = "0.3.34"
 getrandom          = "0.4.3"
 hex                = "0.4.3"
+p256               = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
 portable-pty       = "0.9.0"
+# Named only for the connection a guest keeps; sheprd-relay picks its features.
+quinn              = { version = "0.11.12", default-features = false }
 reqwest            = { version = "0.13.5", default-features = false, features = ["json"] }
 secrecy            = "0.10.3"
 sha2               = "0.11.2"
@@ -42,4 +50,6 @@ rustls             = { version = "0.23.46", default-features = false, features =
 toml               = "1.2.3"
 tracing            = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+ureq               = "3.5.2"
+url                = "2.5.9"
 vt100              = "0.18.1"

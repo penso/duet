@@ -23,7 +23,7 @@ use crate::{
 };
 
 pub(crate) struct ShareArgs {
-    pub(crate) relay: String,
+    pub(crate) via: host::Via,
     pub(crate) mode: Mode,
     pub(crate) ttl: Duration,
     pub(crate) agent: Vec<OsString>,
@@ -46,7 +46,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let interactive = std::io::stdin().is_terminal();
     let size = terminal_size();
 
-    let link = host::open(&args.relay, args.mode, args.ttl, size, &label, View::Screen).await?;
+    let link = host::open(&args.via, args.mode, args.ttl, size, &label, View::Screen).await?;
     let join_link = link.join_link.clone();
     eprint!(
         "{}",

@@ -41,6 +41,14 @@ pub(crate) fn tools() -> Value {
                         "maximum": MAX_TTL_MINUTES,
                         "description": "How long the link works, default 30.",
                     },
+                    "via": {
+                        "type": "string",
+                        "enum": ["relay", "sheprd"],
+                        "description": "relay (default unless configured) shares through the tma \
+                            relay, which sees the session; sheprd shares end to end encrypted \
+                            through Sheprd's relays, and guests join with `tma join`. Use sheprd \
+                            when the user asks for encryption or privacy.",
+                    },
                 },
                 "additionalProperties": false,
             },

@@ -13,6 +13,7 @@ mod guest;
 mod host;
 mod invite;
 mod limits;
+pub mod local;
 mod mcp;
 mod metrics;
 mod session;

@@ -1,0 +1,93 @@
+//! How a host's [`crate::host::Link`] reaches its guests: a tma relay's
+//! `/host` WebSocket, or a session served in this process to guests who
+//! reach it end to end through Sheprd's relays.
+
+use futures_util::{SinkExt, StreamExt};
+use tma_protocol::wire::{HostMessage, RelayMessage};
+use tma_relay::local::LocalSession;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::{e2e::Hosted, host::Socket};
+
+pub(crate) enum Conn {
+    Relay(Box<Socket>),
+    /// The session's guest MCP runs here; `_hosted` listens for guests and
+    /// stops with it.
+    Local {
+        session: LocalSession,
+        from_guests: mpsc::Receiver<RelayMessage>,
+        _hosted: Hosted,
+    },
+}
+
+impl Conn {
+    pub(crate) async fn send(&mut self, message: &HostMessage) -> anyhow::Result<()> {
+        match self {
+            Self::Relay(socket) => {
+                socket
+                    .send(Message::Text(serde_json::to_string(message)?.into()))
+                    .await?;
+            },
+            Self::Local { session, .. } => {
+                if !session.apply(message.clone()) {
+                    anyhow::bail!("the session refused the message");
+                }
+            },
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn output(&mut self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        match self {
+            Self::Relay(socket) => socket.send(Message::Binary(bytes.into())).await?,
+            Self::Local { session, .. } => session.output(&bytes),
+        }
+        Ok(())
+    }
+
+    /// The next guest request; `None` once the relay is gone or the share
+    /// expired. Cancel-safe.
+    pub(crate) async fn recv(&mut self) -> Option<RelayMessage> {
+        match self {
+            Self::Relay(socket) => loop {
+                match socket.next().await? {
+                    Ok(Message::Text(text)) => {
+                        if let Ok(message) = serde_json::from_str(&text) {
+                            return Some(message);
+                        }
+                    },
+                    Ok(_) => {},
+                    Err(_) => return None,
+                }
+            },
+            Self::Local {
+                session,
+                from_guests,
+                ..
+            } => {
+                tokio::select! {
+                    message = from_guests.recv() => message,
+                    () = tokio::time::sleep_until(session.expires_at()) => None,
+                }
+            },
+        }
+    }
+
+    /// What to tell the supervisor when [`Conn::recv`] ends.
+    pub(crate) fn ended(&self) -> &'static str {
+        match self {
+            Self::Relay(_) => "relay connection lost; the share ended",
+            Self::Local { .. } => "the share expired; guests can no longer join",
+        }
+    }
+
+    pub(crate) async fn close(&mut self) {
+        match self {
+            Self::Relay(socket) => {
+                let _ = socket.close(None).await;
+            },
+            Self::Local { session, .. } => session.end(),
+        }
+    }
+}

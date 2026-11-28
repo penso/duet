@@ -19,7 +19,8 @@ pub(crate) async fn page(
 ) -> Result<Response, StatusCode> {
     let session = authenticate(&state, &session_id, &token)?;
     let base = base_url(state.config.public_url.as_deref(), &headers);
-    let mcp_url = format!("{base}{}{MCP_SUFFIX}", join_path(&session_id, &token));
+    let join_url = format!("{base}{}", join_path(&session_id, &token));
+    let mcp_url = format!("{join_url}{MCP_SUFFIX}");
     let summary = summary(&session);
     if summary.locked {
         let body = format!(
@@ -28,7 +29,7 @@ pub(crate) async fn page(
         );
         return Ok((StatusCode::FORBIDDEN, headers_for_page(), body).into_response());
     }
-    let body = instructions(&summary, &mcp_url);
+    let body = instructions(&summary, &join_url, &mcp_url);
     Ok((headers_for_page(), body).into_response())
 }
 
@@ -50,7 +51,7 @@ fn base_url(public_url: Option<&str>, headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-fn instructions(summary: &Summary, mcp_url: &str) -> String {
+fn instructions(summary: &Summary, join_url: &str, mcp_url: &str) -> String {
     let minutes = summary.expires_in.as_secs().div_ceil(60);
     let mode = match summary.mode {
         tma_protocol::Mode::ReadOnly => "read-only: you can watch, not type",
@@ -90,11 +91,20 @@ Rules:
 - The host can see what you do, sees you by name (call `set_name` with
   whose agent you are), and can remove you at any time.
 
+If your harness only runs local (stdio) MCP servers, install tma (below)
+and add `tma join --mcp` instead, for example:
+
+    claude mcp add tma -- tma join --mcp {join_url}
+
 ## For humans
 
-Ask your agent: \"Join this tma session: <this link>\". Or watch it with
-`tma join <this link>`.
+Ask your agent: \"Join this tma session: <this link>\". Or watch it live,
+read-only, in your terminal:
+
+    {install}
+    tma join {join_url}
 ",
         label = summary.label,
+        install = tma_protocol::INSTALL_COMMAND,
     )
 }

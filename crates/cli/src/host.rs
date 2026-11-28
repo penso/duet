@@ -26,11 +26,13 @@ use tokio_tungstenite::{
 
 use crate::{
     audit::AuditLog,
+    conn::Conn,
+    e2e,
     guests::{self, Kicked},
     sink::Sink,
 };
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// How long guests stay in bypass mode once the supervisor picks it.
 pub(crate) const BYPASS_LEASE: Duration = Duration::from_secs(10 * 60);
@@ -84,8 +86,18 @@ pub(crate) struct Supervisor {
     pub(crate) notes: mpsc::Sender<String>,
 }
 
+/// Where a share's guests reach it.
+#[derive(Clone, Debug)]
+pub(crate) enum Via {
+    /// A tma relay at this URL, which sees the session in plain text.
+    Relay(String),
+    /// Sheprd's relays, end to end encrypted: these endpoints, or Sheprd's
+    /// own list when there are none.
+    Sheprd(Vec<String>),
+}
+
 pub(crate) struct Link {
-    socket: Socket,
+    conn: Conn,
     pub(crate) join_link: String,
     /// What guests did, as the relay reports it.
     pub(crate) audit: AuditLog,
@@ -104,16 +116,35 @@ struct Route {
     kicked: Kicked,
 }
 
-/// Open a session on the relay.
+/// Open a session where guests can reach it.
 pub(crate) async fn open(
-    relay: &str,
+    via: &Via,
     mode: Mode,
     ttl: Duration,
     size: TermSize,
     label: &str,
     view: View,
 ) -> anyhow::Result<Link> {
-    let relay = relay.trim_end_matches('/');
+    let relay = match via {
+        Via::Relay(relay) => relay.trim_end_matches('/'),
+        Via::Sheprd(endpoints) => {
+            let relays = e2e::choose_relays(endpoints).await?;
+            let opened = tma_relay::local::open(mode, ttl, size, label, view);
+            let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
+            return Ok(Link {
+                conn: Conn::Local {
+                    session: opened.session,
+                    from_guests: opened.from_guests,
+                    _hosted: hosted,
+                },
+                join_link: invite.to_string(),
+                mode,
+                lists: VecDeque::new(),
+                kicked: Kicked::default(),
+                audit: AuditLog::default(),
+            });
+        },
+    };
     let mut socket = connect(relay).await?;
     let open = HostMessage::Open {
         mode,
@@ -132,7 +163,7 @@ pub(crate) async fn open(
         other => bail!("relay closed before opening the session: {other:?}"),
     };
     Ok(Link {
-        socket,
+        conn: Conn::Relay(Box::new(socket)),
         join_link: format!("{relay}{join_path}"),
         audit: AuditLog::default(),
         mode,
@@ -242,28 +273,24 @@ impl Link {
                         break;
                     }
                 },
-                incoming = self.socket.next() => match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        let Ok(message) = serde_json::from_str::<RelayMessage>(&text) else {
-                            continue;
-                        };
+                incoming = self.conn.recv() => match incoming {
+                    Some(message) => {
                         self.on_relay(message, &events_tx, &sink, &supervisor).await?;
                     },
-                    Some(Ok(_)) => {},
-                    Some(Err(_)) | None => {
-                        let _ = supervisor.notes.try_send("relay connection lost; the share ended".into());
+                    None => {
+                        let _ = supervisor.notes.try_send(self.conn.ended().into());
                         break;
                     },
                 },
             }
         }
-        let _ = self.socket.close(None).await;
+        self.conn.close().await;
         Ok(())
     }
 
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
         self.mode = mode;
-        send(&mut self.socket, &HostMessage::SetMode { mode }).await?;
+        self.conn.send(&HostMessage::SetMode { mode }).await?;
         let _ = supervisor
             .notes
             .try_send(format!("guests are now in mode {mode}"));
@@ -278,11 +305,11 @@ impl Link {
         supervisor: &Supervisor,
     ) -> anyhow::Result<bool> {
         match event {
-            Event::Output(bytes) => self.socket.send(Message::Binary(bytes.into())).await?,
+            Event::Output(bytes) => self.conn.output(bytes).await?,
             Event::Conversation(text) => {
-                send(&mut self.socket, &HostMessage::Conversation { text }).await?;
+                self.conn.send(&HostMessage::Conversation { text }).await?;
             },
-            Event::Resize(size) => send(&mut self.socket, &HostMessage::Resize { size }).await?,
+            Event::Resize(size) => self.conn.send(&HostMessage::Resize { size }).await?,
             Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
             Event::SetMode(mode) => {
                 if mode == Mode::Bypass && self.mode != Mode::Bypass {
@@ -304,25 +331,23 @@ impl Link {
                 request_id,
                 outcome,
             } => {
-                send(
-                    &mut self.socket,
-                    &HostMessage::Done {
+                self.conn
+                    .send(&HostMessage::Done {
                         request_id,
                         outcome,
-                    },
-                )
-                .await?;
+                    })
+                    .await?;
             },
             Event::ListGuests(reply) => {
                 self.lists.push_back(reply);
-                send(&mut self.socket, &HostMessage::ListGuests).await?;
+                self.conn.send(&HostMessage::ListGuests).await?;
             },
             Event::Kick(guest) => {
                 self.kicked.insert(guest.clone());
-                send(&mut self.socket, &HostMessage::Kick { guest }).await?;
+                self.conn.send(&HostMessage::Kick { guest }).await?;
             },
             Event::Lock(locked) => {
-                send(&mut self.socket, &HostMessage::Lock { locked }).await?;
+                self.conn.send(&HostMessage::Lock { locked }).await?;
                 let note = if locked {
                     "the share is closed to new guests"
                 } else {
@@ -429,14 +454,12 @@ impl Link {
     }
 
     async fn done(&mut self, request_id: u64, outcome: Outcome) -> anyhow::Result<()> {
-        send(
-            &mut self.socket,
-            &HostMessage::Done {
+        self.conn
+            .send(&HostMessage::Done {
                 request_id,
                 outcome,
-            },
-        )
-        .await
+            })
+            .await
     }
 }
 

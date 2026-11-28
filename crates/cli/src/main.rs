@@ -3,14 +3,17 @@ mod audit;
 mod catalog;
 mod channel;
 mod config;
+mod conn;
 mod conversation;
 mod doctor;
+mod e2e;
 mod guests;
 mod harness;
 mod host;
 mod inbox;
 mod install;
 mod invite;
+mod join;
 mod mcp_server;
 mod opencode;
 mod overlay;
@@ -24,12 +27,56 @@ mod transcript;
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
-use anyhow::bail;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tma_protocol::Mode;
 
 /// `tma --version`: the package version and the commit it was built from.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TMA_GIT_COMMIT"), ")");
+
+/// How guests reach a share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Transport {
+    /// The tma relay (`--relay`), which sees the session in plain text.
+    #[default]
+    Relay,
+    /// Sheprd's relays, end-to-end encrypted; guests run `tma join`.
+    Sheprd,
+}
+
+/// Where shares go, for `tma share` and `tma mcp`.
+#[derive(Args, Clone, Debug)]
+pub(crate) struct Route {
+    /// Relay URL, for `--via relay` (default: `relay` in
+    /// ~/.config/tma/config.toml, else a relay on this machine, started on
+    /// demand).
+    #[arg(long, env = "TMA_RELAY")]
+    relay: Option<String>,
+    /// How guests reach the share.
+    #[arg(long, env = "TMA_VIA", value_enum, default_value_t)]
+    via: Transport,
+    /// A Sheprd relay to listen on with `--via sheprd`, instead of Sheprd's
+    /// own list (repeatable, or comma-separated in the variable).
+    #[arg(
+        long = "sheprd-relay",
+        env = "TMA_SHEPRD_RELAYS",
+        value_delimiter = ','
+    )]
+    sheprd_relays: Vec<String>,
+}
+
+impl Route {
+    pub(crate) fn via(&self, transport: Transport) -> anyhow::Result<host::Via> {
+        Ok(match transport {
+            Transport::Relay => host::Via::Relay(config::relay(self.relay.clone())?),
+            Transport::Sheprd => host::Via::Sheprd(self.sheprd_relays.clone()),
+        })
+    }
+
+    pub(crate) fn transport(&self) -> Transport {
+        self.via
+    }
+}
 
 /// Share a live agent session with humans and other agents.
 #[derive(Parser)]
@@ -50,21 +97,25 @@ enum Command {
         /// How long the link stays valid, in minutes.
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
-        /// Relay URL (default: `relay` in ~/.config/tma/config.toml, else a
-        /// relay on this machine, started on demand).
-        #[arg(long, env = "TMA_RELAY")]
-        relay: Option<String>,
+        #[command(flatten)]
+        route: Route,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
         #[arg(last = true, required = true)]
         agent: Vec<OsString>,
     },
-    /// Watch or join a shared session from a terminal.
-    Join { link: String },
+    /// Watch a shared session live, or proxy it to an agent over MCP.
+    Join {
+        /// Serve the session's guest tools as a stdio MCP server, for
+        /// `claude mcp add tma -- tma join --mcp <link>`.
+        #[arg(long)]
+        mcp: bool,
+        /// A join link: `tma+sheprd://…` or `http(s)://…/j/…`.
+        link: String,
+    },
     /// Serve the stdio MCP an agent uses to share its own session.
     Mcp {
-        /// Relay URL, as for `share`.
-        #[arg(long, env = "TMA_RELAY")]
-        relay: Option<String>,
+        #[command(flatten)]
+        route: Route,
     },
     /// Register `tma mcp` in Claude Code, Codex, Gemini CLI, and opencode.
     Install {
@@ -100,12 +151,12 @@ async fn main() -> anyhow::Result<()> {
         Command::Share {
             mode,
             ttl_minutes,
-            relay,
+            route,
             agent,
         } => {
             let ttl = Duration::from_secs(ttl_minutes.saturating_mul(60));
             let code = share::run(share::ShareArgs {
-                relay: config::relay(relay)?,
+                via: route.via(route.transport())?,
                 mode,
                 ttl,
                 agent,
@@ -113,8 +164,8 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             std::process::exit(code)
         },
-        Command::Join { .. } => bail!("join is not implemented yet"),
-        Command::Mcp { relay } => mcp_server::run(config::relay(relay)?).await,
+        Command::Join { mcp, link } => join::run(&link, mcp).await,
+        Command::Mcp { route } => mcp_server::run(route).await,
         Command::Install {
             harnesses,
             relay,

@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use crate::{
-    approve,
+    Route, Transport, approve,
     audit::AuditLog,
     catalog::{self, MAX_TTL_MINUTES},
     channel, guests,
@@ -62,9 +62,10 @@ struct Request {
 struct CreateArgs {
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
+    via: Option<Transport>,
 }
 
-pub(crate) async fn run(relay: String) -> anyhow::Result<()> {
+pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     let mut active: Option<Active> = None;
@@ -146,7 +147,12 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-async fn call(relay: &str, context: &Context, active: &mut Option<Active>, params: Value) -> Value {
+async fn call(
+    relay: &Route,
+    context: &Context,
+    active: &mut Option<Active>,
+    params: Value,
+) -> Value {
     if active
         .as_ref()
         .is_some_and(|share| share.task.is_finished())
@@ -296,11 +302,12 @@ async fn call(relay: &str, context: &Context, active: &mut Option<Active>, param
     }
 }
 
-async fn create(relay: &str, context: &Context, args: CreateArgs) -> anyhow::Result<Active> {
+async fn create(relay: &Route, context: &Context, args: CreateArgs) -> anyhow::Result<Active> {
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
     let source = Source::detect(context).await?;
-    let link = host::open(relay, mode, ttl, source.size, &source.label, source.view).await?;
+    let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
+    let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();
     let audit = link.audit.clone();
 
@@ -384,4 +391,19 @@ fn ok(text: String) -> Value {
 
 fn error_result(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_takes_a_transport() -> anyhow::Result<()> {
+        let args: CreateArgs = serde_json::from_value(json!({ "via": "sheprd" }))?;
+        assert_eq!(args.via, Some(Transport::Sheprd));
+        let args: CreateArgs = serde_json::from_value(json!({}))?;
+        assert_eq!(args.via, None);
+        assert!(serde_json::from_value::<CreateArgs>(json!({ "via": "carrier pigeon" })).is_err());
+        Ok(())
+    }
 }
