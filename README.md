@@ -190,9 +190,10 @@ To try it without installing: `pi -e crates/cli/assets/pi/tma.ts`.
 **You always see what guests send, before your agent does.** tma asks in
 your harness itself when it supports MCP elicitation forms (a dialog:
 "guest Bob (codex, g2) via tma asks: ..."; in opencode 2, a form in the
-shared session, in place of the prompt box, where Enter lets it through
-and Esc refuses), else in the `tma approve` pane it opens below in tmux or
-Herdr. A prompt too long for Claude Code's dialog goes to that pane
+shared session, in place of the prompt box). Every dialog starts on the
+refusal: approving takes a deliberate tick or Yes, so a stray Enter never
+lets a guest through. Else tma asks in the `tma approve` pane it opens
+below in tmux or Herdr. A prompt too long for Claude Code's dialog goes to that pane
 instead, or is refused without one: it is never shown cut. Where it can do
 neither, guests can read
 but not send. The inbox only holds prompts you approved, for harnesses that

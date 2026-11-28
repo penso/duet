@@ -1,8 +1,9 @@
 //! opencode's own dialog as a surface: tma asks the person with a form in
 //! the shared opencode session, through opencode's local server
 //! (`POST /api/session/<id>/form`). The TUI shows it in place of the prompt
-//! box: the question, then "Let it through to your agent?" with Yes selected, so pressing
-//! Enter is the approval and Esc or No refuses.
+//! box: the question, then "Let it through to your agent?" with No selected,
+//! so a stray Enter refuses; letting it through takes choosing Yes. Esc
+//! refuses too.
 //!
 //! opencode 2 also turns MCP elicitation into the same dialog, so the
 //! generic `elicit` surface works there too. This one is preferred, being
@@ -106,7 +107,7 @@ impl Surface for FormSurface {
 }
 
 /// The form: the whole question as its title, and one yes or no field
-/// with yes selected, so Enter lets it through.
+/// with no selected, so Enter alone refuses.
 fn form(message: &str) -> Value {
     json!({
         "title": message,
@@ -116,7 +117,7 @@ fn form(message: &str) -> Value {
             "type": "boolean",
             "title": "Let it through to your agent? It comes from a guest of your shared \
                       session, not from you.",
-            "default": true,
+            "default": false,
         }],
     })
 }
@@ -217,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn the_form_asks_the_whole_question_with_yes_selected() {
+    fn the_form_asks_the_whole_question_with_no_selected() {
         let message = bob_asks("run the tests\n").message().unwrap_or_default();
         let form = form(&message);
         assert_eq!(
@@ -226,7 +227,13 @@ mod tests {
         );
         assert_eq!(form["fields"][0]["key"], ALLOW);
         assert_eq!(form["fields"][0]["type"], "boolean");
-        assert_eq!(form["fields"][0]["default"], true);
+        assert_eq!(form["fields"][0]["default"], false);
+        // Enter on the form as it opens answers its default: a refusal.
+        let untouched = json!({
+            "status": "answered",
+            "answer": { ALLOW: form["fields"][0]["default"] },
+        });
+        assert_eq!(answer(&untouched), Some(Answer::Deny));
     }
 
     /// A fake opencode server: forms it was given, deleted ids, and the

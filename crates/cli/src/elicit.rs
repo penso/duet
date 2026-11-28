@@ -184,7 +184,9 @@ fn form(message: &str, title: &str, description: &str) -> Value {
                     "type": "boolean",
                     "title": title,
                     "description": description,
-                    "default": true,
+                    // Unticked: a stray Enter, or Accept alone, refuses.
+                    // Letting a guest through takes a tick, then Accept.
+                    "default": false,
                 },
             },
             "required": [ALLOW],
@@ -192,14 +194,14 @@ fn form(message: &str, title: &str, description: &str) -> Value {
     })
 }
 
-/// Only an explicit accept is a yes; a decline or cancel is a no, and no
-/// answer means nobody was there.
+/// Only an accept with `allow` ticked is a yes; an accept without it, a
+/// decline, or a cancel is a no, and no answer means nobody was there.
 fn answer(reply: Result<Value, PeerError>) -> Answer {
     let Ok(result) = reply else {
         return Answer::Unavailable;
     };
     match result["action"].as_str() {
-        Some("accept") if result["content"][ALLOW] != false => Answer::Once,
+        Some("accept") if result["content"][ALLOW] == true => Answer::Once,
         Some("accept" | "decline" | "cancel") => Answer::Deny,
         _ => Answer::Unavailable,
     }
@@ -379,12 +381,30 @@ mod tests {
             json!({ "action": "decline" }),
             json!({ "action": "cancel" }),
             json!({ "action": "accept", "content": { "allow": false } }),
+            // Accept with the field left as it came: the default refuses.
+            json!({ "action": "accept", "content": {} }),
+            json!({ "action": "accept" }),
+            json!({ "action": "accept", "content": { "allow": "true" } }),
         ] {
             let (answer, _) = ask_and_answer(result.clone()).await?;
             assert_eq!(answer, Answer::Deny, "{result}");
         }
         let (answer, _) = ask_and_answer(json!({ "action": "maybe" })).await?;
         assert_eq!(answer, Answer::Unavailable);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_form_starts_unticked_so_its_default_answer_refuses() -> anyhow::Result<()> {
+        let (_, request) =
+            ask_and_answer(json!({ "action": "accept", "content": { "allow": false } })).await?;
+        let schema = &request["params"]["requestedSchema"];
+        let field = &schema["properties"][ALLOW];
+        assert_eq!(field["type"], "boolean");
+        assert_eq!(field["default"], false, "{field}");
+        // What a client sends when the person accepts without touching it.
+        let untouched = json!({ "action": "accept", "content": { ALLOW: field["default"] } });
+        assert_eq!(answer(Ok(untouched)), Answer::Deny);
         Ok(())
     }
 
