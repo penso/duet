@@ -348,15 +348,68 @@ async fn nobody_there_is_not_remembered_and_off_never_asks() -> TestResult {
 }
 
 #[tokio::test]
-async fn the_host_serves_a_bounded_number_of_reads_at_once() {
+async fn reads_are_bounded_per_guest_and_in_all() {
     let code = Code::new(CodeAccess::On, &std::env::temp_dir()).await;
-    let held: Vec<_> = std::iter::from_fn(|| code.slot()).take(100).collect();
+    let one: Vec<_> = std::iter::from_fn(|| code.admit(&guest("g1")))
+        .take(100)
+        .collect();
     assert_eq!(
-        held.len(),
-        MAX_READS,
-        "more reads than the cap were let through"
+        one.len(),
+        MAX_PER_GUEST,
+        "one guest took more than its share"
     );
-    assert!(code.slot().is_none());
-    drop(held);
-    assert!(code.slot().is_some(), "slots come back when reads finish");
+    let mut all = one;
+    for n in 2..100 {
+        all.extend(std::iter::from_fn(|| code.admit(&guest(&format!("g{n}")))).take(MAX_PER_GUEST));
+    }
+    assert_eq!(all.len(), MAX_IN_FLIGHT);
+    all.truncate(MAX_PER_GUEST);
+    assert!(
+        code.admit(&guest("g1")).is_none(),
+        "g1 still holds its four"
+    );
+    assert!(
+        code.admit(&guest("g99")).is_some(),
+        "freed places come back"
+    );
+    drop(all);
+    assert!(code.admit(&guest("g1")).is_some());
+    assert!(code.per_guest.lock().map(|m| m.len() <= 1).unwrap_or(false));
+
+    let git: Vec<_> = std::iter::from_fn(|| code.slot()).take(100).collect();
+    assert_eq!(git.len(), MAX_READS);
+}
+
+/// A question waiting for the person holds no git slot: other guests'
+/// allowed reads go on meanwhile.
+#[tokio::test]
+async fn a_pending_question_does_not_block_other_reads() -> TestResult {
+    let fixture = fixture("pending")?;
+    let code = Arc::new(Code::new(CodeAccess::Ask, &fixture.root).await);
+    let (surface, mut questions, _notes, _live) = live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let kicked = Kicked::default();
+    code.answers().insert("g2".into(), true);
+    let waiting: Vec<_> = (0..MAX_READS + 2)
+        .map(|_| {
+            let (code, supervisor, kicked) = (code.clone(), supervisor.clone(), kicked.clone());
+            tokio::spawn(async move {
+                code.serve(&guest("g1"), read_lib(), &supervisor, &kicked)
+                    .await
+            })
+        })
+        .collect();
+    let question = questions.recv().await.ok_or("not asked")?;
+    let other = code
+        .serve(&guest("g2"), read_lib(), &supervisor, &kicked)
+        .await;
+    assert!(
+        is_ok(&other),
+        "an allowed guest was blocked by a pending question"
+    );
+    let _ = question.reply.send(Answer::Deny);
+    for task in waiting {
+        assert!(!is_ok(&task.await?));
+    }
+    Ok(())
 }

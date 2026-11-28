@@ -488,9 +488,12 @@ nothing is read from anywhere but the host's own disk, by the host.
   `HostMessage::CodeResult { request_id, result }` (text, or a refusal
   for the guest). With `--via sheprd` the same session code runs in the
   host's process, so both transports share one path. At most 8 reads wait
-  per session on the relay, each for two minutes, and the host serves at
-  most 8 at once itself (each runs git), refusing more at once rather than
-  trusting the relay's limit.
+  per session on the relay, each for two minutes. The host bounds reads
+  itself rather than trusting the relay: at most 32 in flight and 4 per
+  guest, questions waiting for the person included, and at most 8 running
+  git, a slot taken only once the read is allowed, so a question one guest
+  left waiting never blocks another's reads. More are refused at once,
+  never queued.
 - **Scope**, checked on the host (`crates/cli/src/code/`): the git root
   (`git rev-parse --show-toplevel`) of the directory the share started
   in. Paths are relative, without `..`, `.`, empty parts, backslashes, or

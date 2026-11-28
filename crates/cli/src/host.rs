@@ -505,7 +505,7 @@ impl Link {
                 call,
                 guest,
             } => {
-                let Some(slot) = self.code.slot() else {
+                let Some(admitted) = self.code.admit(&guest) else {
                     let result = CodeResult::Error {
                         message: code::BUSY.to_owned(),
                     };
@@ -517,7 +517,7 @@ impl Link {
                 let (code, kicked) = (self.code.clone(), self.kicked.clone());
                 let (supervisor, events_tx) = (supervisor.clone(), events_tx.clone());
                 tokio::spawn(async move {
-                    let _slot = slot;
+                    let _admitted = admitted;
                     let served = code.serve(&guest, call, &supervisor, &kicked).await;
                     let result = served.result;
                     let _ = events_tx

@@ -37,16 +37,46 @@ pub(crate) struct Code {
     answers: Mutex<HashMap<String, bool>>,
     /// One question at a time, so a guest's burst of reads asks once.
     asking: tokio::sync::Mutex<()>,
-    /// Reads served at once, whatever the relay lets through: each runs
-    /// git, so a relay that misbehaves must not fork without bound.
+    /// Reads running git at once, whatever the relay lets through, so a
+    /// relay that misbehaves cannot fork without bound. Taken only once a
+    /// read is allowed: a question waiting for the person holds none.
     slots: Arc<Semaphore>,
+    /// Reads in flight, waiting for the person included: all of them, and
+    /// per guest, so one guest cannot crowd out the others.
+    in_flight: Arc<Semaphore>,
+    per_guest: Arc<Mutex<HashMap<String, usize>>>,
 }
 
-/// Code reads served at once on the host.
+/// Code reads running git at once on the host.
 const MAX_READS: usize = 8;
+/// Code reads in flight on the host, and per guest.
+const MAX_IN_FLIGHT: usize = 32;
+const MAX_PER_GUEST: usize = 4;
 
-/// What a guest hears when the host is already serving [`MAX_READS`].
+/// What a guest hears when the host has too many reads already.
 pub(crate) const BUSY: &str = "The host has too many code reads in progress; try again shortly.";
+
+/// One read admitted on the host; dropping it frees its place.
+pub(crate) struct Admitted {
+    _in_flight: OwnedSemaphorePermit,
+    guest: String,
+    per_guest: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        let mut counts = self
+            .per_guest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = counts.get_mut(&self.guest) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.guest);
+            }
+        }
+    }
+}
 
 /// What serving a read did.
 pub(crate) struct Served {
@@ -68,6 +98,8 @@ impl Code {
             answers: Mutex::default(),
             asking: tokio::sync::Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_READS)),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            per_guest: Arc::default(),
         }
     }
 
@@ -81,9 +113,30 @@ impl Code {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// A place to serve one read, or `None` when [`MAX_READS`] are being
-    /// served: the read is then refused with [`BUSY`], never queued.
-    pub(crate) fn slot(&self) -> Option<OwnedSemaphorePermit> {
+    /// Admit one read of `guest`, or `None` when the host already has
+    /// [`MAX_IN_FLIGHT`] reads, or that guest [`MAX_PER_GUEST`]: the read
+    /// is then refused with [`BUSY`], never queued.
+    pub(crate) fn admit(&self, guest: &Guest) -> Option<Admitted> {
+        let mut counts = self
+            .per_guest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if counts.get(&guest.id).copied().unwrap_or(0) >= MAX_PER_GUEST {
+            return None;
+        }
+        // Counted only once admitted, so refusals leave nothing behind.
+        let permit = self.in_flight.clone().try_acquire_owned().ok()?;
+        *counts.entry(guest.id.clone()).or_default() += 1;
+        Some(Admitted {
+            _in_flight: permit,
+            guest: guest.id.clone(),
+            per_guest: self.per_guest.clone(),
+        })
+    }
+
+    /// A place to run git for one allowed read, or `None` when
+    /// [`MAX_READS`] already do.
+    fn slot(&self) -> Option<OwnedSemaphorePermit> {
         self.slots.clone().try_acquire_owned().ok()
     }
 
@@ -139,6 +192,9 @@ impl Code {
         if kicked.contains(Some(guest)) {
             return refuse("You were removed from this share.");
         }
+        let Some(_slot) = self.slot() else {
+            return refuse(BUSY);
+        };
         let read = match call {
             CodeCall::ReadDiff { scope, offset } => repo.diff(scope, offset).await,
             CodeCall::ListFiles { under, offset } => repo.list(under.as_deref(), offset).await,
