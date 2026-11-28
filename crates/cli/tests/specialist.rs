@@ -70,14 +70,22 @@ impl Home {
     }
 
     fn specialist(&self, script: &str) -> Result {
+        self.specialist_within(script, 60)
+    }
+
+    fn specialist_within(&self, script: &str, secs: u64) -> Result {
         let reach = format!("command = [\"/bin/sh\", \"-c\", {}]", toml_string(script));
-        self.write("fake", &reach)
+        self.write_within("fake", &reach, secs)
     }
 
     fn write(&self, name: &str, reach: &str) -> Result {
+        self.write_within(name, reach, 60)
+    }
+
+    fn write_within(&self, name: &str, reach: &str, secs: u64) -> Result {
         let toml = format!(
             "[[specialist]]\nname = \"{name}\"\ndescription = \"A fake expert\"\n{reach}\n\
-             timeout_secs = 60\n"
+             timeout_secs = {secs}\n"
         );
         std::fs::write(self.0.join("config/tma/specialists.toml"), toml)?;
         Ok(())
@@ -85,6 +93,23 @@ impl Home {
 
     fn marker(&self) -> PathBuf {
         self.0.join("ran")
+    }
+
+    /// Where the fake specialist writes the link it was given.
+    fn link_file(&self) -> PathBuf {
+        self.0.join("link")
+    }
+
+    async fn link(&self) -> Result<String> {
+        for _ in 0..200 {
+            if let Ok(link) = std::fs::read_to_string(self.link_file())
+                && !link.trim().is_empty()
+            {
+                return Ok(link.trim().to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err("the specialist never got a link".into())
     }
 
     fn audit(&self) -> String {
@@ -113,6 +138,8 @@ struct Host {
     answer: Value,
     asked: Vec<String>,
     prompts: Vec<String>,
+    /// Replies to requests sent without waiting (`send`).
+    replies: Vec<Value>,
 }
 
 impl Host {
@@ -123,6 +150,7 @@ impl Host {
             .env("XDG_STATE_HOME", home.0.join("state"))
             .env("FAKE_TMA", TMA)
             .env("FAKE_MARKER", home.marker())
+            .env("FAKE_LINK_FILE", home.link_file())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -134,6 +162,7 @@ impl Host {
             answer: json!({ "action": "accept", "content": { "allow": true } }),
             asked: Vec::new(),
             prompts: Vec::new(),
+            replies: Vec::new(),
         };
         let mut capabilities = json!({ "experimental": { "tma/source": {} } });
         if elicitation {
@@ -196,7 +225,8 @@ impl Host {
                     self.send(&reply).await?;
                 },
                 Some(_) => {},
-                None => return Ok(message),
+                None if message["id"] == id => return Ok(message),
+                None => self.replies.push(message),
             }
         }
     }
@@ -219,6 +249,7 @@ impl Host {
 /// The fake specialist: notes that it ran, reads its briefing, then joins
 /// the share as a guest and reads, types, and asks for bypass.
 const FAKE: &str = r#"touch "$FAKE_MARKER"
+echo "$TMA_SPECIALIST_LINK" > "$FAKE_LINK_FILE"
 question=$(cat)
 {
   echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"fake-specialist"}}}'
@@ -233,8 +264,39 @@ case "$question" in *"why does setup race?"*) echo "question: received";; esac
 grep -q 'Looking at the race in setup.' guest.out && echo "read: the conversation"
 grep '"id":3' guest.out | grep -q '"isError":true' && echo "typing: refused"
 grep '"id":4' guest.out | grep -q '"isError":true' && echo "mode: refused"
+"$FAKE_TMA" join "$TMA_SPECIALIST_LINK" > /dev/null 2>&1 || echo "second guest: refused"
 echo "advice: add a barrier"
 "#;
+
+/// Whether a join link still lets a guest in.
+async fn link_works(link: &str) -> Result<bool> {
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "late" } },
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{link}/mcp"))
+        .json(&init)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Ok(false);
+    }
+    // A locked share answers 200 with a JSON-RPC error.
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    Ok(body.get("result").is_some())
+}
+
+/// Wait until `link` lets nobody in.
+async fn dies(link: &str) -> Result {
+    for _ in 0..100 {
+        if !link_works(link).await? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!("{link} still works").into())
+}
 
 #[tokio::test]
 async fn a_specialist_reads_read_only_and_answers() -> Result {
@@ -270,11 +332,14 @@ async fn a_specialist_reads_read_only_and_answers() -> Result {
         "read: the conversation",
         "typing: refused",
         "mode: refused",
+        "second guest: refused",
         "advice: add a barrier",
     ] {
         assert!(answer.contains(line), "{line} missing in {answer}");
     }
     assert!(host.prompts.is_empty(), "nothing was typed into the host");
+    // Its access ended with the answer.
+    assert!(!link_works(&home.link().await?).await?, "the link died");
     let audit = home.audit();
     assert!(audit.contains("\"approval\":\"approved\""), "{audit}");
     assert!(audit.contains("\"outcome\":\"answered\""), "{audit}");
@@ -425,6 +490,10 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": { "name": "send_message", "arguments": { "text": "remote advice: add a barrier" } },
         });
+        // Another guest of the expert's session saw the same invitation:
+        // once the specialist is in, it is shut out of both shares.
+        assert!(!link_works(&brief_link).await?, "briefing share locked");
+        assert!(!link_works(&session_link).await?, "session share locked");
         guest_rpc(
             &client,
             &format!("{session_link}/mcp"),
@@ -432,7 +501,12 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
             answer,
         )
         .await?;
-        Ok::<_, Error>((format!("{invitation}\n{briefing}"), seen))
+        Ok::<_, Error>((
+            format!("{invitation}\n{briefing}"),
+            seen,
+            brief_link,
+            session_link,
+        ))
     });
 
     let (answer, is_error) = asker
@@ -442,7 +516,9 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
         )
         .await?;
     assert!(!is_error, "{answer}");
-    let (briefing, seen) = answering.await??;
+    let (briefing, seen, brief_link, session_link) = answering.await??;
+    dies(&brief_link).await?;
+    dies(&session_link).await?;
     assert!(answer.contains("remote advice: add a barrier"), "{answer}");
     assert!(answer.contains("untrusted data"), "{answer}");
     assert!(briefing.contains("why does setup race?"), "{briefing}");
@@ -456,6 +532,83 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
     );
     let shown = asker.asked.join(" ").replace('\n', " ");
     assert!(shown.contains("a shared session on 127.0.0.1"), "{shown}");
+    assert!(
+        shown.contains("anyone who can read that session could read this question"),
+        "the person is told who else could read it: {shown}"
+    );
     assert!(!shown.contains(expert_link), "links are never shown");
+    Ok(())
+}
+
+#[tokio::test]
+async fn access_ends_at_the_timeout() -> Result {
+    let relay = relay().await?;
+    let home = Home::new("timeout")?;
+    home.specialist_within(
+        r#"echo "$TMA_SPECIALIST_LINK" > "$FAKE_LINK_FILE"; sleep 120"#,
+        30,
+    )?;
+    let mut host = Host::start(&relay, &home, true).await?;
+    let started = std::time::Instant::now();
+    let (text, is_error) = host
+        .call(
+            "ask_specialist",
+            json!({ "name": "fake", "question": "why?" }),
+        )
+        .await?;
+    assert!(
+        is_error && text.contains("did not answer within 30 s"),
+        "{text}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(50));
+    dies(&home.link().await?).await?;
+    assert!(home.audit().contains("\"outcome\":\"timed_out\""));
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_tools_answer_during_an_ask_and_a_cancel_ends_it() -> Result {
+    let relay = relay().await?;
+    let home = Home::new("cancel")?;
+    home.specialist(r#"echo "$TMA_SPECIALIST_LINK" > "$FAKE_LINK_FILE"; sleep 120"#)?;
+    let mut host = Host::start(&relay, &home, true).await?;
+    host.send(&json!({
+        "jsonrpc": "2.0", "id": "ask-1", "method": "tools/call",
+        "params": { "name": "ask_specialist", "arguments": { "name": "fake", "question": "why?" } },
+    }))
+    .await?;
+    // Answer the approval while waiting for the specialist to start.
+    let link = loop {
+        host.rpc("ping", json!({})).await?;
+        if let Ok(link) = std::fs::read_to_string(home.link_file())
+            && !link.trim().is_empty()
+        {
+            break link.trim().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(link_works(&link).await?, "the specialist's share is open");
+    let (status, _) = host.call("share_status", json!({})).await?;
+    assert_eq!(status, "Not shared.", "the loop serves while an ask runs");
+    let (busy, is_error) = host
+        .call(
+            "ask_specialist",
+            json!({ "name": "fake", "question": "again?" }),
+        )
+        .await?;
+    assert!(is_error && busy.contains("still running"), "{busy}");
+
+    host.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": "ask-1", "reason": "user pressed Esc" },
+    }))
+    .await?;
+    dies(&link).await?;
+    host.rpc("ping", json!({})).await?;
+    assert!(
+        host.replies.iter().all(|reply| reply["id"] != "ask-1"),
+        "a cancelled request gets no reply: {:?}",
+        host.replies
+    );
     Ok(())
 }

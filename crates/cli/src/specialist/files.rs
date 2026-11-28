@@ -70,13 +70,32 @@ async fn one(root: &Path, cwd: &Path, asked: &str) -> Result<Attached, String> {
         return Err(format!("`{shown}` is over {} KiB", MAX_FILE_BYTES / 1024));
     }
     let name = relative.to_string_lossy().replace('\\', "/");
-    if !git_ok(root, &["ls-files", "--error-unmatch", "--", &name]).await {
+    if !git_ok(
+        root,
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            &name,
+        ],
+    )
+    .await
+    {
         return Err(format!(
             "`{shown}` is not tracked by git: only tracked files are sent"
         ));
     }
-    if git_ok(root, &["check-ignore", "--no-index", "-q", "--", &name]).await {
-        return Err(format!("`{shown}` is ignored by git: it is never sent"));
+    // `check-ignore` takes paths, not pathspecs. 0 is ignored, 1 is not;
+    // anything else is an error, and refuses.
+    match git_status(root, &["check-ignore", "--no-index", "-q", "--", &name]).await {
+        Some(1) => {},
+        Some(0) => return Err(format!("`{shown}` is ignored by git: it is never sent")),
+        _ => {
+            return Err(format!(
+                "`{shown}`: git could not say whether it is ignored"
+            ));
+        },
     }
     let bytes = tokio::fs::read(&full)
         .await
@@ -113,6 +132,11 @@ async fn repository_root(cwd: &Path) -> Result<PathBuf, String> {
 }
 
 async fn git_ok(root: &Path, args: &[&str]) -> bool {
+    git_status(root, args).await == Some(0)
+}
+
+/// The exit code of `git <args>` in `root`, if it ran.
+async fn git_status(root: &Path, args: &[&str]) -> Option<i32> {
     tokio::process::Command::new("git")
         .args(args)
         .current_dir(root)
@@ -121,7 +145,8 @@ async fn git_ok(root: &Path, args: &[&str]) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .await
-        .is_ok_and(|status| status.success())
+        .ok()?
+        .code()
 }
 
 #[cfg(test)]
@@ -150,6 +175,8 @@ mod tests {
         std::fs::write(dir.join(".gitignore"), "target/\n*.log\n")?;
         std::fs::write(dir.join("debug.log"), "noise\n")?;
         std::fs::write(dir.join("untracked.rs"), "fn x() {}\n")?;
+        // Named like a pathspec that matches a tracked file: still untracked.
+        std::fs::write(dir.join("src/*.rs"), "fn glob() {}\n")?;
         std::fs::write(dir.join(".env"), "A=b\n")?;
         let token = format!("const T: &str = \"ghp_{}\";\n", "z9".repeat(18));
         std::fs::write(dir.join("src/leak.rs"), token)?;
@@ -184,6 +211,7 @@ mod tests {
             async move { gather(&dir, &[path.into()]).await.err().unwrap_or_default() }
         };
         assert!(refused("untracked.rs").await.contains("not tracked"));
+        assert!(refused("src/*.rs").await.contains("not tracked"));
         assert!(refused("debug.log").await.contains("ignored"));
         assert!(refused(".env").await.contains("environment file"));
         assert!(refused("src/leak.rs").await.contains("a GitHub token"));

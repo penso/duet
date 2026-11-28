@@ -141,21 +141,78 @@ pub(crate) fn tools() -> Vec<Value> {
     ]
 }
 
-/// Whether `name` is one of these tools.
-pub(crate) fn handles(name: &str) -> bool {
-    matches!(name, "specialists" | "ask_specialist")
+/// The ask running in the background, if any: `ask_specialist` takes
+/// minutes, so it runs in its own task and `tma mcp` keeps serving other
+/// calls (`share_stop` among them) meanwhile.
+#[derive(Default)]
+pub(crate) struct Asks {
+    running: Option<(Value, tokio::task::JoinHandle<()>)>,
 }
 
-/// Run `specialists` or `ask_specialist`; the tool result.
-pub(crate) async fn call(
-    name: &str,
-    route: &Route,
-    peer: &Peer,
-    context: impl FnOnce() -> Context,
-    arguments: Value,
-) -> Value {
-    let reply = match name {
-        "specialists" => directory::path()
+impl Asks {
+    /// Start `ask_specialist` for request `id`; it replies on its own. One
+    /// ask at a time: another is refused while one runs.
+    pub(crate) fn start(
+        &mut self,
+        id: Value,
+        route: Route,
+        peer: Peer,
+        context: Context,
+        arguments: Value,
+    ) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|(_, task)| !task.is_finished())
+        {
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let busy = result(Err(
+                    "Another ask_specialist is still running: wait for its answer first.".into(),
+                ));
+                peer.reply(id, Ok(busy)).await;
+            });
+            return;
+        }
+        let task = tokio::spawn({
+            let id = id.clone();
+            async move {
+                let reply = match serde_json::from_value(arguments) {
+                    Ok(args) => ask::ask(&route, &peer, context, args).await,
+                    Err(error) => Err(format!("bad arguments: {error}")),
+                };
+                peer.reply(id, Ok(result(reply))).await;
+            }
+        });
+        self.running = Some((id, task));
+    }
+
+    /// The client gave up on request `id` (`notifications/cancelled`):
+    /// end that ask now. Its shares stop and its command is killed as the
+    /// task is dropped.
+    pub(crate) fn cancel(&mut self, id: &Value) {
+        if let Some((running, task)) = &self.running
+            && running == id
+        {
+            task.abort();
+            self.running = None;
+        }
+    }
+}
+
+impl Drop for Asks {
+    fn drop(&mut self) {
+        if let Some((_, task)) = &self.running {
+            task.abort();
+        }
+    }
+}
+
+/// Run `specialists`; the tool result. (`ask_specialist` runs through
+/// [`Asks`].)
+pub(crate) fn list() -> Value {
+    result(
+        directory::path()
             .and_then(|path| directory::load_from(&path))
             .map(|known| {
                 format!(
@@ -164,11 +221,10 @@ pub(crate) async fn call(
                 )
             })
             .map_err(|error| format!("{error:#}")),
-        _ => match serde_json::from_value(arguments) {
-            Ok(args) => ask::ask(route, peer, context(), args).await,
-            Err(error) => Err(format!("bad arguments: {error}")),
-        },
-    };
+    )
+}
+
+fn result(reply: Result<String, String>) -> Value {
     let (text, is_error) = match reply {
         Ok(text) => (text, false),
         Err(text) => (text, true),

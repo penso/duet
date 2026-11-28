@@ -78,6 +78,7 @@ struct CreateArgs {
 pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
     let (peer, mut incoming) = Peer::spawn(BufReader::new(tokio::io::stdin()), tokio::io::stdout());
     let mut active: Option<Active> = None;
+    let mut asks = specialist::Asks::default();
     let feed = Feed::default();
     // Requests are served one at a time; the peer keeps reading meanwhile,
     // so answers to tma's own questions arrive while a tool call waits.
@@ -86,9 +87,27 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
             continue;
         };
         let Some(id) = request.id else {
+            if request.method == "notifications/cancelled" {
+                asks.cancel(&request.params["requestId"]);
+            }
             notification(&peer, &feed, &request);
             continue;
         };
+        if request.method == "tools/call" && request.params["name"] == "ask_specialist" {
+            let arguments = request
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or(Value::Null);
+            asks.start(
+                id,
+                relay.clone(),
+                peer.clone(),
+                context(&peer, &feed),
+                arguments,
+            );
+            continue;
+        }
         let result = match request.method.as_str() {
             "initialize" => {
                 let client = Client::from_initialize(&request.params);
@@ -202,9 +221,8 @@ async fn call(
         *active = None;
     }
     let name = params["name"].as_str().unwrap_or_default();
-    if specialist::handles(name) {
-        let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-        return specialist::call(name, relay, peer, || context(peer, feed), arguments).await;
+    if name == "specialists" {
+        return specialist::list();
     }
     match name {
         "share" => {

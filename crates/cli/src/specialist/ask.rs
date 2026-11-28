@@ -112,7 +112,10 @@ pub(crate) async fn ask(
             format!("The question seems to hold {what}: nothing was sent. Leave it out."),
         );
     }
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => return refused(&record, format!("Nothing was sent: {error}.")),
+    };
     let attached = match files::gather(&cwd, &args.include_code).await {
         Ok(attached) => attached,
         Err(why) => return refused(&record, format!("Nothing was sent: {why}.")),
@@ -156,9 +159,15 @@ pub(crate) async fn ask(
                 .into(),
         );
     }
-    let source = Source::detect(&context)
-        .await
-        .map_err(|error| format!("cannot share this session: {error:#}"))?;
+    let source = match Source::detect(&context).await {
+        Ok(source) => source,
+        Err(error) => {
+            return refused(
+                &record,
+                format!("Nothing was sent: cannot share this session: {error:#}."),
+            );
+        },
+    };
     let session = format!(
         "this session ({}'s {})",
         source.label,
@@ -354,9 +363,19 @@ impl Opening<'_> {
 }
 
 impl Share {
-    async fn stop(self) {
+    async fn stop(mut self) {
         let _ = self.events.send(Event::Stop).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut self.task).await;
+    }
+}
+
+/// A share dropped unstopped (the ask was cancelled, or `stop` gave up
+/// waiting) still ends: told to stop, or cut off when it cannot hear.
+impl Drop for Share {
+    fn drop(&mut self) {
+        if !self.task.is_finished() && self.events.try_send(Event::Stop).is_err() {
+            self.task.abort();
+        }
         self.watcher.abort();
     }
 }

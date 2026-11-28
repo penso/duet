@@ -269,7 +269,9 @@ command lines, in `TMA_SPECIALIST_LINK` and the config's `env`), starts
 in an empty private directory, and answers with its output. A shared-session
 specialist gets a short prompt (its own supervisor approves it) pointing to
 a second read-only share holding the question, and answers with
-`send_message` on your share. Its answer comes back to your agent labelled
+`send_message` on your share. That prompt sits in its shared session, so
+anyone else who can read that session could follow it too; the dialog
+says so, and only the first guest in each share is let in and heard. Its answer comes back to your agent labelled
 as another agent's untrusted advice. The share ends with the answer, or
 after the timeout (5 minutes; `--timeout-secs`, 30 s to 30 min).
 
@@ -277,8 +279,14 @@ after the timeout (5 minutes; `--timeout-secs`, 30 s to 30 min).
 untracked, secret-named (`.env`, keys, `.ssh/`, ...), and binary files are
 refused, as is any file or question holding a credential tma recognises
 (private keys, AWS, GitHub, Anthropic, OpenAI, Slack tokens, ...). At most
-8 files and 128 KiB. Every ask is logged, without its content, to
-`~/.local/state/tma/specialists.log`. A command specialist runs as you:
+8 files and 128 KiB. Your live session itself is not filtered: the
+specialist reads whatever it shows, as any read-only guest would, which
+is why the dialog names it. Every ask is logged, without its content, to
+`~/.local/state/tma/specialists.log`. An ask runs in the background, so
+your other tma tools keep working; if your harness cancels the tool call,
+the shares end and the command is stopped at once. Keep the specialist's
+timeout under your harness's own tool timeout (Codex's
+`tool_timeout_sec`, for example). A command specialist runs as you:
 its own settings decide what else it can reach, so allow it tma's guest
 tools and little more.
 

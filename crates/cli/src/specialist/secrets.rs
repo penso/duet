@@ -27,7 +27,10 @@ const SECRET_EXTENSIONS: [&str; 8] = ["pem", "key", "p12", "pfx", "jks", "keysto
 /// Why a file must not be sent, from its path alone.
 pub(crate) fn secret_path(path: &Path) -> Option<&'static str> {
     let in_secret_dir = path.components().any(|part| match part {
-        Component::Normal(name) => SECRET_DIRS.contains(&name.to_string_lossy().as_ref()),
+        // Lowercased: macOS file systems ignore case, so `.SSH` is `.ssh`.
+        Component::Normal(name) => {
+            SECRET_DIRS.contains(&name.to_string_lossy().to_lowercase().as_str())
+        },
         _ => false,
     });
     if in_secret_dir {
@@ -109,6 +112,8 @@ mod tests {
             "app/.env.production",
             "deploy/server.pem",
             "home/.ssh/config",
+            "home/.SSH/config",
+            ".Aws/config",
             "id_rsa.pub",
             "id_ed25519",
             "config/credentials.json",

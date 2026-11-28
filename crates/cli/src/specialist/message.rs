@@ -90,8 +90,9 @@ pub(crate) fn approval(
     );
     if matches!(specialist.reach, super::directory::Reach::Link(_)) {
         text.push_str(
-            " (anyone else watching that shared session sees the prompt that invites it, and \
-             could read this instead)",
+            ". It is invited by a prompt in its shared session, so anyone who can read that \
+             session could read this question, the files, and your session as well, and the \
+             first to arrive is the one let in",
         );
     }
     if files.is_empty() {

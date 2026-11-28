@@ -624,7 +624,8 @@ sequenceDiagram
    share; notes from anyone else are ignored. A stranger who got in first
    locks the specialist out, so the ask times out rather than taking
    their word, unless they also answer, and the answer is untrusted
-   anyway.
+   anyway. The same rule locks out a specialist whose MCP client
+   reconnects: its second connection is a new guest.
 5. **The answer** goes to the host's agent fenced with a random mark and
    labelled as another agent's untrusted advice, control characters
    replaced. Timeouts and failures say the access has ended.
@@ -635,9 +636,19 @@ sequenceDiagram
    joined; never the question, files, or answer. The share's own relay
    audit applies as for any share.
 
-The stdio server handles one call at a time, so other tma tools wait while
-an ask runs (up to its timeout), as they do for `share_wait`; the
-person's dialog is answered meanwhile.
+**Not filtered**: the live session. The specialist reads what the share
+shows, as any read-only guest does; secrets on screen or in the
+conversation go with it. The dialog names the session it reads, and that
+is the person's call. Only the question and files are checked.
+
+**Running**: an ask takes minutes, so `tma mcp` runs it in its own task
+(`specialist::Asks`, one at a time; a second is refused) and keeps serving
+other calls, `share_stop` included. `notifications/cancelled` for its
+request aborts it with no reply, as MCP asks: dropping a share stops it
+(or cuts its connection), and dropping the command kills it. A harness
+with a shorter tool timeout than the specialist's (Codex's
+`tool_timeout_sec`) should cancel; one that gives up silently leaves the
+ask running until its own timeout.
 
 ## Host MCP (`tma mcp`)
 
