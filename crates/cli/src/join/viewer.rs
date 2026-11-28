@@ -15,6 +15,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use serde_json::{Value, json};
+use tma_protocol::injection::untrusted_body;
 
 use super::{Target, channel::Channel, sanitize};
 
@@ -103,11 +104,12 @@ async fn read(channel: &mut Channel, id: u64, info: &Info) -> anyhow::Result<Str
     if result["isError"] == true {
         anyhow::bail!("{}", sanitize(body));
     }
-    // A screen starts with its size and cursor, then `---`.
-    Ok(body
+    // A screen starts with its size and cursor, then `---`, then the
+    // content as an untrusted-data block (plain from older relays).
+    let content = body
         .split_once("\n---\n")
-        .map_or(body, |(_, screen)| screen)
-        .to_owned())
+        .map_or(body, |(_, screen)| screen);
+    Ok(untrusted_body(content).unwrap_or(content).to_owned())
 }
 
 fn text(result: &Value) -> anyhow::Result<&str> {

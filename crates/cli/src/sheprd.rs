@@ -30,10 +30,7 @@ use sheprd_chat_protocol::{
 use tma_protocol::wire::Outcome;
 use tokio::sync::{oneshot, watch};
 
-use crate::{
-    conversation::{self, Item},
-    sink::frame_guest_prompt,
-};
+use crate::conversation::{self, Item};
 
 /// How long a prompt waits for the chat's acknowledgement.
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -148,12 +145,13 @@ impl SheprdChat {
         }
     }
 
-    /// For chats older than guest prompts: send `text` as a plain prompt,
-    /// framed to say a guest wrote it, queued behind a running turn. The
+    /// For chats older than guest prompts: send `text`, already framed as
+    /// a guest's (`framing::block`), as a plain prompt queued behind a
+    /// running turn. The
     /// caller has had tma's supervisor approve it first when needed.
     pub(crate) async fn prompt(&self, text: &str) -> anyhow::Result<()> {
         let command = Command::Prompt {
-            text: frame_guest_prompt(text),
+            text: text.to_owned(),
             attachments: Vec::new(),
             origin: None,
         };
