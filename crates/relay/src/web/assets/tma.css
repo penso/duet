@@ -155,12 +155,9 @@ button:disabled { opacity: 0.5; cursor: default; }
 button.allow { background: var(--allow); border-color: var(--allow); color: #fff; }
 button.deny { background: var(--deny); border-color: var(--deny); color: #fff; }
 
-.modes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .modes button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
 
-@media (max-width: 480px) {
-  .modes { grid-template-columns: repeat(2, 1fr); }
-}
 
 .guest {
   display: flex;

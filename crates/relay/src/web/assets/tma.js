@@ -209,7 +209,6 @@
     for (const button of document.querySelectorAll('[data-mode]')) {
       button.addEventListener('click', () => {
         const mode = button.dataset.mode;
-        if (mode === 'bypass' && !window.confirm('Bypass: guests type into your agent without asking, for ten minutes. Continue?')) return;
         post('command', { command: 'set_mode', mode }).catch((error) => setStatus(error.message));
       });
     }

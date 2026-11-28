@@ -502,6 +502,13 @@ impl Link {
             },
             RelayMessage::PageCommand { command } if self.page.is_some() => {
                 let event = match command {
+                    // Bypass lets guest input through unasked: only a
+                    // surface on this machine may grant it, never a link
+                    // that could leak.
+                    PageCommand::SetMode { mode: Mode::Bypass } => {
+                        supervisor.note(BYPASS_NOT_FROM_PAGE);
+                        return Ok(());
+                    },
                     PageCommand::SetMode { mode } => Event::SetMode(mode),
                     PageCommand::Kick { guest } => {
                         supervisor.note(format!(
@@ -530,6 +537,10 @@ impl Link {
             .await
     }
 }
+
+/// Why the host page's request for bypass did nothing.
+const BYPASS_NOT_FROM_PAGE: &str =
+    "the host page cannot choose bypass: choose it in your terminal (Ctrl-] m or the approve pane)";
 
 /// The next message the host page sends the relay; never, without a page.
 async fn page_out(page: &mut Option<(Page, mpsc::Receiver<HostMessage>)>) -> Option<HostMessage> {

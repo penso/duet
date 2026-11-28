@@ -476,7 +476,9 @@ The host page is a surface (`crates/cli/src/page.rs`): the host sends it
 bar), `PageForget`, and `PageNote { text, confirm }`; the relay returns
 `PageAnswer { id, allow }` (only for a question still on the page),
 `PageSeen { id }`, `PageCommand` (set mode, kick, lock: the host applies
-them as its own keys, bypass with its ten-minute lease), and
+them as its own keys, except bypass, which it refuses from the page with a
+note: input unasked is granted only on this machine, never through a link
+that could leak), and
 `PagePresence { open }`. The page closes its stream while hidden, so
 "open" means in front of someone; at most 4 pages per session. While open,
 it is asked before every other surface, since the person went there to

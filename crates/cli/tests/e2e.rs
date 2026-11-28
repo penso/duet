@@ -965,5 +965,27 @@ async fn the_host_page_approves_and_denies_guest_input() -> Result {
     assert_eq!(command.status(), 202);
     host.until(|state| (state["session"]["mode"] == "read-only").then_some(()))
         .await?;
+    // Bypass is never granted from a link: the host refuses and says so.
+    let bypass = http
+        .post(format!("{page}/command"))
+        .json(&json!({ "command": "set_mode", "mode": "bypass" }))
+        .send()
+        .await?;
+    assert_eq!(
+        bypass.status(),
+        202,
+        "the relay passes it on; the host decides"
+    );
+    host.until(|state| {
+        let refused = state["notes"].as_array()?.iter().any(|note| {
+            note["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cannot choose bypass"))
+        });
+        refused.then_some(())
+    })
+    .await?;
+    let info: Value = serde_json::from_str(&guest.ok("session_info", json!({})).await?)?;
+    assert_eq!(info["mode"], "read-only");
     Ok(())
 }

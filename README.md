@@ -125,7 +125,8 @@ reply names an owner-only file holding it instead.
 
 Open it on your phone to see each guest request in full, who sent it and
 when, with **Allow** and **Deny**; the guest list with **Remove**; close
-the share to newcomers; and change the guests' mode. While the page is in
+the share to newcomers; and change the guests' mode (except to bypass,
+which only your terminal can grant). While the page is in
 front of you it is asked first; hide it and your terminal asks again. Its
 token is separate from the guest link, ends with the share, and the page
 can revoke it. The page is served by the relay, so it trusts the relay as
