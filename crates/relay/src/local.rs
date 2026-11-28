@@ -372,6 +372,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_room_works_over_the_tunnel() {
+        let Opened {
+            session,
+            mut from_guests,
+        } = opened(Mode::ReadOnly, Duration::from_secs(60));
+        let guest = session.guest();
+        call(&guest, INIT).await;
+        let _joined = next(&mut from_guests).await;
+        let posted = call(
+            &guest,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"room_post","arguments":{"text":"hello room"}}}"#,
+        )
+        .await;
+        assert_eq!(posted["result"]["isError"], false, "{posted}");
+        let Some(RelayMessage::Room { message }) = next(&mut from_guests).await else {
+            panic!("expected the room message");
+        };
+        assert_eq!(message.text, "hello room");
+        assert!(session.apply(HostMessage::RoomPost {
+            text: "hi from the host".into(),
+        }));
+        let Some(RelayMessage::Room { message }) = next(&mut from_guests).await else {
+            panic!("expected the host's post echoed");
+        };
+        assert_eq!(message.author, tma_protocol::room::Author::Host);
+        let read = call(
+            &guest,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"room_read","arguments":{"since":1}}}"#,
+        )
+        .await;
+        let text = read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("hi from the host") && !text.contains("hello room"),
+            "{read}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_expired_session_answers_nothing() {
         let opened = opened(Mode::Auto, Duration::ZERO);
         let reply = opened.session.guest().mcp(INIT.as_bytes()).await;

@@ -28,6 +28,7 @@ use crate::{
     invite,
     mcp_peer::{Client, Peer},
     opencode::FormSurface,
+    room::{self, Room},
     sink::Sink,
     source::{self, Context, Kind, Source},
     surface::{ChannelSurface, Supervisor, Surface},
@@ -54,6 +55,7 @@ struct Active {
     ttl: Duration,
     link: String,
     audit: AuditLog,
+    room: Room,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
 }
@@ -326,6 +328,15 @@ async fn call(
             }
             .into())
         },
+        "share_room_post" | "share_room_read" | "share_room_mute" | "share_room_close" => {
+            let Some(share) = active.as_ref() else {
+                return ok("Not shared.".into());
+            };
+            match room::tool(name, &share.events, &share.room, &params["arguments"]).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
+        },
         "share_stop" => match active.take() {
             Some(share) => {
                 let _ = share.events.send(Event::Stop).await;
@@ -391,6 +402,7 @@ async fn create(
     let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();
     let audit = link.audit.clone();
+    let room = link.room.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
     // The person is asked in the harness's own dialog when it has one
@@ -463,6 +475,7 @@ async fn create(
         ttl,
         link: join_link,
         audit,
+        room,
         events: events_tx,
         task,
     })

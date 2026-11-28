@@ -1,7 +1,7 @@
 //! A per-session change sequence that guests wait on instead of polling.
 //!
-//! Every screen output, resize, conversation update, mode change, and guest
-//! note bumps the sequence. `wait_for_change` returns as soon as it moves
+//! Every screen output, resize, conversation update, mode change, guest
+//! note, and room message bumps the sequence. `wait_for_change` returns as soon as it moves
 //! past what the guest last saw, or when its timeout runs out.
 
 use std::time::Duration;
@@ -28,16 +28,19 @@ pub(crate) enum Change {
     Conversation,
     Mode,
     GuestNote,
+    /// A room message was posted, or the host opened or closed the room.
+    Room,
     /// The host left or the session expired: nothing will change again.
     Ended,
 }
 
-const KINDS: [Change; 6] = [
+const KINDS: [Change; 7] = [
     Change::Screen,
     Change::Size,
     Change::Conversation,
     Change::Mode,
     Change::GuestNote,
+    Change::Room,
     Change::Ended,
 ];
 

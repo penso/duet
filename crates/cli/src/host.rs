@@ -33,6 +33,7 @@ use crate::{
     conn::Conn,
     e2e,
     guests::{self, Kicked},
+    room::Room,
     sink::Sink,
     surface::{Asked, Request, Supervisor},
 };
@@ -97,6 +98,15 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
+    /// Post to the room as the host, text already checked.
+    RoomPost(String),
+    /// Stop a guest, by id, posting to the room, or let it again.
+    RoomMute {
+        guest: String,
+        muted: bool,
+    },
+    /// Open the room to guests' posts, or close it.
+    RoomOpen(bool),
     Stop,
 }
 
@@ -115,6 +125,8 @@ pub(crate) struct Link {
     pub(crate) join_link: String,
     /// What guests did, as the relay reports it.
     pub(crate) audit: AuditLog,
+    /// The chat among the host and its guests.
+    pub(crate) room: Room,
     mode: Mode,
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
@@ -156,6 +168,7 @@ pub(crate) async fn open(
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
                 audit: AuditLog::default(),
+                room: Room::default(),
             });
         },
     };
@@ -180,6 +193,7 @@ pub(crate) async fn open(
         conn: Conn::Relay(Box::new(socket)),
         join_link: format!("{relay}{join_path}"),
         audit: AuditLog::default(),
+        room: Room::default(),
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
@@ -369,6 +383,26 @@ impl Link {
                 };
                 supervisor.note(note);
             },
+            Event::RoomPost(text) => self.conn.send(&HostMessage::RoomPost { text }).await?,
+            Event::RoomMute { guest, muted } => {
+                let note = format!(
+                    "{} {} in the room",
+                    escaped(&guest),
+                    if muted { "muted" } else { "unmuted" }
+                );
+                self.conn
+                    .send(&HostMessage::RoomMute { guest, muted })
+                    .await?;
+                supervisor.note(note);
+            },
+            Event::RoomOpen(open) => {
+                self.conn.send(&HostMessage::RoomOpen { open }).await?;
+                supervisor.note(if open {
+                    "the room is open to guests' posts"
+                } else {
+                    "the room is closed: guests can read it, not post"
+                });
+            },
             Event::Stop => return Ok(false),
         }
         Ok(true)
@@ -455,6 +489,11 @@ impl Link {
             },
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
+                    supervisor.note(note);
+                }
+            },
+            RelayMessage::Room { message } => {
+                if let Some(note) = self.room.receive(message) {
                     supervisor.note(note);
                 }
             },

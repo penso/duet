@@ -120,6 +120,9 @@ pub enum Action {
     ReadScrollback,
     /// Side message to the supervisor; never typed into the agent.
     Message,
+    /// A message to the room, which the host and every guest read; never
+    /// typed into the agent.
+    RoomPost,
     /// Ask the supervisor for a higher mode.
     RequestMode {
         mode: Mode,
@@ -144,7 +147,9 @@ impl Mode {
     #[must_use]
     pub fn decide(self, action: &Action) -> Decision {
         match action {
-            Action::ReadScreen | Action::ReadScrollback | Action::Message => Decision::Allow,
+            Action::ReadScreen | Action::ReadScrollback | Action::Message | Action::RoomPost => {
+                Decision::Allow
+            },
             Action::RequestMode { mode } if *mode <= self => Decision::Allow,
             Action::RequestMode { .. } => Decision::AskSupervisor,
             Action::SendInput { input } => match self {
@@ -229,7 +234,12 @@ mod tests {
     #[test]
     fn everyone_can_read_and_message() {
         for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
-            for action in [Action::ReadScreen, Action::ReadScrollback, Action::Message] {
+            for action in [
+                Action::ReadScreen,
+                Action::ReadScrollback,
+                Action::Message,
+                Action::RoomPost,
+            ] {
                 assert_eq!(mode.decide(&action), Decision::Allow);
             }
         }

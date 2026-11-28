@@ -103,7 +103,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    Claude Code, Codex, opencode, Gemini CLI, and pi through an extension
    (see [pi](#pi)). Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
-   `share_wait`, `share_post`, `share_audit`, plus a `/tma` slash command
+   `share_wait`, `share_post`, `share_audit`, the room's `share_room_*`
+   tools (see [Room](#room)), plus a `/tma` slash command
    per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
@@ -453,6 +454,8 @@ which the extension starts at `session_start` and ends at
 | `send_keys`       | mode  | Named keys or characters; critical       |
 | `interrupt`       | mode  | Escape; always critical                  |
 | `set_name`        | any   | Tell the host who you are                |
+| `room_post`       | any   | A message to the room; never typed       |
+| `room_read`       | any   | The room's messages after `since`        |
 
 `tma_protocol::Mode::decide` holds this policy.
 
@@ -460,7 +463,8 @@ which the extension starts at `session_start` and ends at
 
 Each relay session keeps a change sequence (`crates/relay/src/changes.rs`,
 a `tokio::sync::watch`), bumped on every screen output, resize,
-conversation update, mode change, guest note, and when the session ends.
+conversation update, mode change, guest note, room message or room
+opening and closing (`room`), and when the session ends.
 `read_screen` and `read_conversation` report it as `seq`.
 `wait_for_change { since?, timeout_secs? }` answers at once if the sequence
 differs from `since` (omitted: wait for the next change), else when it
@@ -509,6 +513,61 @@ Each MCP connection is a guest with its own identity:
   only guest prompts, and its contract has no withdraw, so the person can
   still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
+
+## Room
+
+Each share has a room: a chat among the host and all its guests, apart
+from prompts, so agents and people can coordinate without going through
+the host's agent. Types live in `tma_protocol::room`; the relay keeps the
+room (`crates/relay/src/room.rs`), and the host keeps its own copy
+(`crates/cli/src/room.rs`).
+
+- **Guests** call `room_post { text }` and `room_read { since? }`.
+  Messages carry an id (counting up per room), the author (`host`, or the
+  guest's id, name, and client), and seconds since the session opened.
+  `room_read` answers messages after `since`, oldest first, at most 50,
+  with `next_since` and `more`; without `since`, the latest 50. Posting is
+  `Action::RoomPost`, which `Mode::decide` allows in every mode, like
+  `send_message`: it never types into the agent.
+- **Text** is checked by `room::check_text` on the relay and again on the
+  host: trimmed, 1,000 characters and 20 lines at most, and refused when it
+  holds control (other than line breaks and tabs), invisible, or
+  direction-changing characters. The host escapes it again for its
+  surfaces, as every guest text.
+- **Limits**: a burst of 5 posts per guest, then one every 4 s (the
+  refusal says when to retry); 100 messages kept per room; the rate and
+  mute state of at most 64 guests, forgotten when a guest leaves or is
+  kicked. The audit log records `room_post` and `room_read` calls with
+  outcome and sizes, never their text.
+- **Wire**: a guest's post goes to the host as `RelayMessage::Room` before
+  any guest can read it; if the host's queue is full, the post is refused,
+  so nothing is in the room that the host was not sent. The host posts with
+  `HostMessage::RoomPost` (the relay echoes the kept message as
+  `RelayMessage::Room`, which is how `share_room_post` confirms it), mutes
+  with `RoomMute { guest, muted }`, and closes with `RoomOpen { open }`. A
+  muted guest, or any guest while the room is closed, is refused; the host
+  can always post, and everyone can always read. Hosts that predate rooms
+  ignore `Room`, and relays that predate them ignore the host's messages,
+  so `share_room_post` reports that nothing was posted.
+- **The host** shows each message as a note on every surface (`room:
+  guest Alex (codex, g2): ...`, cut at 200 characters; the whole text is in
+  `share_room_read`), and drops any message a dishonest relay passes on
+  from a muted guest, while closed, out of order, or with hidden text.
+- **Visibility**: room messages are never input. They are not delivered
+  to the host's agent as prompts, not put in the inbox, and not sent on
+  Claude Code's channel. The host's agent sees them only when it calls
+  `share_room_read` (on `/tma room`, or when the person asks), which frames
+  them as guests' words, not the person's requests. A guest who wants the
+  host's agent to act sends a prompt with `send_prompt`, which the person
+  sees or approves as any other.
+- **Transports**: the room is part of the session code, so the HTTP relay
+  and `tma_relay::local` (Sheprd's tunnel) serve it the same way.
+
+Host tools: `share_room_post { text }`, `share_room_read { since? }`,
+`share_room_mute { guest, muted? }`, `share_room_close { closed? }`, and
+`/tma room [text | mute <name> | unmute <name> | close | open]`. A
+`tma share` terminal shows room messages on its bar; it has no tools to
+post.
 
 ## Sheprd chats
 
@@ -683,4 +742,6 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 1. Should end-to-end (`--via sheprd`) become the default once a guest-side
    install is no longer a hurdle?
 2. Public relay: who runs it? (Abuse limits are in place; see Relay.)
-3. Should guests see each other, and can the host share to several at once?
+3. Should guests see each other's names and status beyond the room's
+   authors, and should the host forward a room message to its agent in one
+   step (today a guest sends it with `send_prompt`)?

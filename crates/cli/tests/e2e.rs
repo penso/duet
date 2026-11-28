@@ -682,6 +682,83 @@ async fn a_harness_that_cannot_ask_refuses_guest_input() -> Result {
     Ok(())
 }
 
+/// Two guests and the host's agent talk in the share's room: the person
+/// sees every message as a note, nothing reaches the agent as input, and
+/// the host can mute a guest or close the room.
+#[tokio::test]
+async fn guests_and_the_host_talk_in_the_room() -> Result {
+    let relay = relay().await?;
+    let mut host = HostAgent::start(&relay).await?;
+    host.initialize(true).await?;
+    let (text, is_error) = host
+        .call("share", json!({ "mode": "auto", "ttl_minutes": 5 }))
+        .await?;
+    assert!(!is_error, "{text}");
+    let link = join_link(&text).ok_or_else(|| format!("no link in {text}"))?;
+    let alex = Guest::join(&link).await?;
+    let bo = Guest::join(&link).await?;
+    alex.ok(
+        "room_post",
+        json!({ "text": "I review the diff; Bo, run the tests?" }),
+    )
+    .await?;
+    let room = bo.ok("room_read", json!({})).await?;
+    assert!(room.contains("I review the diff"), "{room}");
+    bo.ok("room_post", json!({ "text": "on it" })).await?;
+
+    // The host's copy fills as the relay passes messages on.
+    let mut room = String::new();
+    for _ in 0..50 {
+        room = host.call("share_room_read", json!({})).await?.0;
+        if room.contains("on it") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(room.contains("not the user's requests"), "{room}");
+    assert!(
+        room.contains("I review the diff") && room.contains("on it"),
+        "{room}"
+    );
+    let (posted, is_error) = host
+        .call("share_room_post", json!({ "text": "thanks, both" }))
+        .await?;
+    assert!(!is_error, "{posted}");
+    alex.read_until("room_read", "thanks, both").await?;
+    // The person saw the room; the agent got no prompt and nothing waits.
+    assert!(
+        host.notes
+            .iter()
+            .any(|note| note.contains("room: guest") && note.contains("on it")),
+        "{:?}",
+        host.notes
+    );
+    assert!(host.asked.is_empty(), "{:?}", host.asked);
+    let (inbox, _) = host.call("share_inbox", json!({})).await?;
+    assert!(!inbox.contains("on it"), "{inbox}");
+
+    let (muted, is_error) = host
+        .call("share_room_mute", json!({ "guest": "g2" }))
+        .await?;
+    assert!(!is_error, "{muted}");
+    let refused = bo
+        .refused("room_post", json!({ "text": "still here" }))
+        .await?;
+    assert!(refused.contains("muted"), "{refused}");
+    let (closed, is_error) = host.call("share_room_close", json!({})).await?;
+    assert!(!is_error, "{closed}");
+    let refused = alex
+        .refused("room_post", json!({ "text": "hello?" }))
+        .await?;
+    assert!(refused.contains("closed"), "{refused}");
+    let (audit, _) = host.call("share_audit", json!({})).await?;
+    assert!(
+        audit.contains("room_post") && !audit.contains("on it"),
+        "{audit}"
+    );
+    Ok(())
+}
+
 /// A harness that feeds tma its own conversation, as the pi extension
 /// does: guests read it, and approved prompts go back to the harness.
 #[tokio::test]

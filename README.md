@@ -233,6 +233,23 @@ removes one guest while the share goes on, and `/tma lock` closes the link
 to new guests. In a Sheprd chat, guest prompts go through Sheprd's own
 guest approval, on desktop and phone, instead of tma's approve pane.
 
+### The room
+
+Every share has a room: a chat among everyone in it, the host and every
+guest, apart from prompts, so several agents and people can coordinate
+without touching your agent. Guests use `room_post` and `room_read` (and
+`wait_for_change` reports `room`); you see every message as a tma note
+(`room: guest Alex (codex, g2): ...`), escaped and named by author. In
+your agent, `/tma room` reads it, `/tma room <text>` posts as the host,
+`/tma room mute <name>` (or `unmute`) stops one guest posting, and
+`/tma room close` (or `open`) closes it to guests' posts; everyone can
+still read. Room messages are never typed into your agent: a guest who
+wants your agent to do something uses `send_prompt`, which you approve
+as always. Each guest may post a few messages at a time (a burst of 5,
+then one every 4 s), up to 1,000 characters and 20 lines of plain text;
+the room keeps its last 100 messages, and the audit log records each
+call, never its text.
+
 ## How it works
 
 ```mermaid
@@ -270,6 +287,8 @@ Guest tools:
 | `request_mode` | Ask the host for more rights |
 | `send_message` | A note to the human, never typed |
 | `set_name` | Tell the host who you are |
+| `room_post` | Post to the share's room, a chat with the host and the other guests |
+| `room_read` | Read the room: newer messages with `since` |
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
@@ -354,6 +373,7 @@ and opencode as guests:
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
 - [x] Named guests: list, kick one, lock the link to newcomers
+- [x] A room: several guests and the host chat in one share
 - [ ] A web viewer for humans
 
 ## Architecture
