@@ -248,7 +248,9 @@ leaving is noted with it, and each guest sees its own in `session_info`.
 | anything else (pi, the inbox, other agents under `tma share`) | prompts only: tokens and cost unknown |
 
 Cap it, and a guest past its cap has its prompts refused (it is told why,
-and so are you):
+and so are you). Under a cap a guest's prompts go one at a time, each
+once the last is counted, and its keys are refused; a guest whose turn
+tma could not find becomes unknown, and is refused too:
 
 ```bash
 tma share --mode auto --guest-max-tokens 2000000 -- claude

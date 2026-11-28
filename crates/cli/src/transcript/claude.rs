@@ -249,7 +249,7 @@ mod tests {
             name: "Alex".into(),
             client: "codex".into(),
         };
-        ledger.delivered(Some(&alex), "run the tests", true);
+        ledger.delivered(Some(&alex), "run the tests", crate::usage::Form::Framed);
         let mut meter = Meter::new(&ledger);
         crate::transcript::replay_meter(
             &mut reader(),
@@ -350,7 +350,7 @@ mod live {
             name: "live".into(),
             client: "test".into(),
         };
-        ledger.delivered(Some(&guest), &first, true);
+        ledger.delivered(Some(&guest), &first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);
         let mut claude = Claude {
             config: PathBuf::from("/nonexistent"),

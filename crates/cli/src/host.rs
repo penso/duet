@@ -13,6 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Action, Decision, Input, Mode,
     guest::{Guest, GuestStatus},
+    usage::GuestUsage,
     visibility::{self, Gate},
     wire::{
         Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage,
@@ -35,7 +36,7 @@ use crate::{
     guests::{self, Kicked},
     sink::Sink,
     surface::{Asked, Request, Supervisor},
-    usage::{self, Ledger},
+    usage::{self, Form, Ledger},
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -100,6 +101,14 @@ pub(crate) enum Event {
     Lock(bool),
     /// Tell the supervisor something, on every surface. Safe to print.
     Note(String),
+    /// Refuse a guest's input for its cap, found right before delivery:
+    /// the relay hears the guest's usage first, so it can say why.
+    CapRefused {
+        request_id: u64,
+        guest: Option<String>,
+        usage: GuestUsage,
+        note: String,
+    },
     Stop,
 }
 
@@ -328,6 +337,13 @@ impl Link {
                     usage: change.usage,
                 })
                 .await?;
+            if change.lost {
+                supervisor.note(format!(
+                    "tma could not find the turn of a prompt from {}: what its prompts spend is \
+                     unknown from now on, and a cap refuses it",
+                    change.who
+                ));
+            }
             if change.reached {
                 supervisor.note(format!(
                     "{} reached its cap ({}): its prompts are refused from now on",
@@ -352,17 +368,25 @@ impl Link {
         let Some((usage, note)) = usage::refusal(input, guest, ledger) else {
             return Ok(false);
         };
+        let guest = guest.map(|guest| guest.id.clone());
+        self.refuse_for_cap(request_id, guest, usage, note, supervisor)
+            .await?;
+        Ok(true)
+    }
+
+    async fn refuse_for_cap(
+        &mut self,
+        request_id: u64,
+        guest: Option<String>,
+        usage: GuestUsage,
+        note: String,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
         if let Some(guest) = guest {
-            self.conn
-                .send(&HostMessage::Usage {
-                    guest: guest.id.clone(),
-                    usage,
-                })
-                .await?;
+            self.conn.send(&HostMessage::Usage { guest, usage }).await?;
         }
         supervisor.note(note);
-        self.done(request_id, Outcome::NotAllowed).await?;
-        Ok(true)
+        self.done(request_id, Outcome::NotAllowed).await
     }
 
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
@@ -433,6 +457,15 @@ impl Link {
                 supervisor.note(note);
             },
             Event::Note(text) => supervisor.note(text),
+            Event::CapRefused {
+                request_id,
+                guest,
+                usage,
+                note,
+            } => {
+                self.refuse_for_cap(request_id, guest, usage, note, supervisor)
+                    .await?;
+            },
             Event::Stop => return Ok(false),
         }
         Ok(true)
@@ -518,6 +551,10 @@ impl Link {
                     GuestChange::Joined => "joined".to_owned(),
                     GuestChange::Renamed => "renamed itself".to_owned(),
                     GuestChange::Left => match ledger.describe(&guest.id) {
+                        Some(usage) if ledger.at_cap(&guest.id) => format!(
+                            "left at its cap ({usage}); it can rejoin as a new guest with a new \
+                             budget until you lock the share"
+                        ),
                         Some(usage) => format!("left ({usage})"),
                         None => "left".to_owned(),
                     },
@@ -589,13 +626,19 @@ impl Route {
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for tma's supervisor.
         // An older chat answers `unsupported`, and tma's own approval runs.
+        if let (Sink::Sheprd(chat), Input::Prompt { .. }) = (&self.sink, &input)
+            && chat.takes_guests()
+            && let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger)
+        {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        }
         if let (Sink::Sheprd(chat), Input::Prompt { text }) = (&self.sink, &input)
             && chat.takes_guests()
             && let Some(outcome) = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await
         {
             // The chat names the guest on the turn itself: nothing to match.
             if outcome == Outcome::Done {
-                self.ledger.delivered(guest.as_ref(), text, false);
+                self.ledger.delivered(guest.as_ref(), text, Form::Untracked);
             }
             return self.done(request_id, outcome).await;
         }
@@ -637,12 +680,15 @@ impl Route {
         if self.kicked.contains(guest.as_ref()) {
             return self.done(request_id, Outcome::Denied).await;
         }
-        if self.sink.deliver(&input).await.is_err() {
-            return self.done(request_id, Outcome::Failed).await;
+        // Checked again now, the approval may have taken a while, and
+        // recorded in the same step, so prompts sent at once cannot all
+        // pass the cap before one is counted.
+        if let Err((usage, note)) = self.ledger.admit(guest.as_ref(), &input, self.sink.form()) {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
         }
-        if let Input::Prompt { text } = &input {
-            let in_session = self.sink.delivery() == Delivery::Session;
-            self.ledger.delivered(guest.as_ref(), text, in_session);
+        if self.sink.deliver(&input).await.is_err() {
+            self.ledger.withdraw(guest.as_ref(), &input);
+            return self.done(request_id, Outcome::Failed).await;
         }
         self.answer(request_id, Outcome::Done, self.sink.delivery())
             .await;
@@ -650,6 +696,24 @@ impl Route {
 
     async fn done(&self, request_id: u64, outcome: Outcome) {
         self.answer(request_id, outcome, Delivery::Session).await;
+    }
+
+    /// Refused for its cap at delivery: the link tells the relay the
+    /// guest's usage, then refuses, and notes it.
+    async fn refuse_for_cap(
+        &self,
+        request_id: u64,
+        guest: Option<Guest>,
+        usage: GuestUsage,
+        note: String,
+    ) {
+        let refused = Event::CapRefused {
+            request_id,
+            guest: guest.map(|guest| guest.id),
+            usage,
+            note,
+        };
+        let _ = self.events.send(refused).await;
     }
 
     async fn answer(&self, request_id: u64, outcome: Outcome, delivery: Delivery) {

@@ -533,10 +533,20 @@ turn, everything else is the person's and charged to nobody:
 | Sheprd chat | Sheprd names the guest on the prompt (`Alex (g1)` via `tma`) | each `Turn` entry's `tokens`; Sheprd gives no per-turn cost |
 | pi, inbox, opencode 1, any other screen | never | none: unknown |
 
-Each delivery is claimed once and expires after ten minutes, and a frame
-pasted with other words claims nothing. Messages reported again (Claude
+A delivery is matched only in the exact form its sink wrote it
+(`usage::Form`): typed into a terminal, the turn must be the guest's
+words; framed, tma's frame at the very start (inside a channel tag at
+most) and then the words. Guest text is untrusted and the frame is
+public, so a guest that types the frame is matched on its own words and
+can neither hide its turn nor bill another guest's. Each delivery is
+claimed once. One never found within ten minutes (or pushed out by 32
+newer ones) makes its guest's usage unknown from then on, and the
+supervisor is told: its turn went uncounted. On a terminal, the person
+typing a guest's still-pending words exactly would charge their turn to
+that guest. Messages reported again (Claude
 Code writes one record per content block; pollers read the same messages
-every second) are charged once, by id, for what they add. Sub-agent work
+every second) are charged once, by id, for what they add; a turn keeps
+its owner across polls once its prompt scrolls out of the window read. Sub-agent work
 in the transcript counts for the turn. A pane or `tma share` transcript
 may appear only after the share starts: until it is found, usage is
 unknown. Codex and Claude Code transcripts in a plain terminal measure
@@ -560,19 +570,25 @@ a long Claude Code context reaches it quickly), USD, or both: per share
 --guest-max-tokens N --guest-max-cost USD`) and per guest (`share_cap`,
 `/tma cap <name> <20k|$2|off>`, over the share's default). The one rule is
 `GuestUsage::budget`: at or past any limit, or with a limit on something
-the source does not measure, the guest is refused. The host checks it for
-every guest input after the mode and before anyone is asked; interrupts
-always pass, since they stop spending. It sends the guest's usage, then
+the source does not measure (or that tma lost track of for this guest),
+the guest is refused. Under a cap, also: keys are refused, since they can
+type and submit anything the meter cannot see; and a prompt waits until
+the guest's last one is counted (its turn found), so prompts sent at once
+cannot all pass before any is charged. Interrupts always pass, since they
+stop spending. The host checks it for every guest input after the mode
+and before anyone is asked, then again right before delivery (approval
+may take a while), recording the prompt in the same step. It sends the guest's usage, then
 `Done` with `NotAllowed`, so the relay tells the guest it reached its cap
 (an older relay says the mode refused it), and notes the refusal on every
 surface; reaching a cap is noted once. A cap on what the source cannot
 measure is refused when it is set (`share` fails, `tma share` of anything
 but Claude Code exits), so a share is never silently read-only. The cap is
-checked against what was counted so far: the turn that crosses it runs to
-its end. Raising a cap lets a guest spend more, so `share_cap` is a tool
+checked against what was counted so far: the one turn that crosses it
+runs to its end. Raising a cap lets a guest spend more, so `share_cap` is a tool
 call the person approves in their harness, like `share`, and every change
 is noted on every surface. A guest that rejoins gets a new id and a new
-account: lock the share to stop that.
+account: when one leaves at its cap, the note says so; lock the share to
+stop that.
 
 ## Sheprd chats
 

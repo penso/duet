@@ -36,7 +36,9 @@ const MAX_PENDING: usize = 32;
 /// How long a delivered prompt may take to show up in the source.
 const PENDING_FOR: Duration = Duration::from_secs(10 * 60);
 
-/// Accounts kept; guests get new ids when they rejoin.
+/// Accounts kept; guests get new ids when they rejoin. The oldest is
+/// dropped past this, its usage with it: the relay holds at most 16
+/// guests at once, so only a share with hundreds of joins gets here.
 const MAX_ACCOUNTS: usize = 256;
 
 /// What the shared session reports about the agent's spending.
@@ -70,6 +72,21 @@ impl Measures {
     }
 }
 
+/// How a delivered prompt shows in the source, so its turn is matched
+/// only in the exact form the sink wrote it: guest text is untrusted, and
+/// tma's frame is public.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// Starts no turn of its own (the inbox), or the source names the
+    /// guest itself (a Sheprd chat): nothing to match.
+    Untracked,
+    /// Typed into a terminal exactly as the guest wrote it.
+    Typed,
+    /// Sent as a conversation message behind tma's frame
+    /// (`sink::frame_guest_prompt`).
+    Framed,
+}
+
 /// What one turn, or one message of it, spent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Spent {
@@ -91,11 +108,17 @@ struct Account {
     cap: Option<Cap>,
     /// The supervisor was told it reached its cap.
     told: bool,
+    /// A delivered prompt's turn was never found (its words did not show
+    /// as sent): what this guest spent is unknown from then on.
+    lost: bool,
+    /// The supervisor was told it became unknown.
+    told_lost: bool,
 }
 
 struct Pending {
     guest: String,
     text: String,
+    form: Form,
     at: Instant,
 }
 
@@ -130,6 +153,8 @@ pub(crate) struct Changed {
     pub(crate) usage: GuestUsage,
     /// It reached its cap just now.
     pub(crate) reached: bool,
+    /// Its usage became unknown just now: a prompt's turn was never found.
+    pub(crate) lost: bool,
 }
 
 impl Ledger {
@@ -230,7 +255,8 @@ impl Ledger {
     /// (older relays send none) fall under the default cap with nothing
     /// spent.
     pub(crate) fn budget(&self, guest: Option<&Guest>) -> (Budget, GuestUsage) {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.expire();
         let usage = match guest {
             Some(guest) => inner.usage(&guest.id),
             None => GuestUsage {
@@ -241,22 +267,71 @@ impl Ledger {
         (usage.budget(), usage)
     }
 
-    /// A prompt of `guest`'s reached the agent. `in_session`: it starts a
-    /// turn the source will show, so that turn is the guest's; else (the
-    /// inbox) only the prompt is counted.
-    pub(crate) fn delivered(&self, guest: Option<&Guest>, text: &str, in_session: bool) {
+    /// Admit `input` from `guest` against its cap, right before it is
+    /// delivered, and record a prompt as delivered in the same step: two
+    /// prompts sent at once cannot both pass before either is counted.
+    /// On a refusal, the guest's usage and the supervisor's note.
+    pub(crate) fn admit(
+        &self,
+        guest: Option<&Guest>,
+        input: &Input,
+        form: Form,
+    ) -> Result<(), (GuestUsage, String)> {
+        let mut inner = self.lock();
+        inner.expire();
+        let usage = match guest {
+            Some(guest) => inner.usage(&guest.id),
+            None => GuestUsage {
+                cap: inner.default_cap,
+                ..inner.blank()
+            },
+        };
+        if let Some(note) = refusal_note(&who(guest), usage.budget_for(input), &usage) {
+            return Err((usage, note));
+        }
+        drop(inner);
+        if let Input::Prompt { text } = input {
+            self.delivered(guest, text, form);
+        }
+        Ok(())
+    }
+
+    /// Take back what [`Self::admit`] recorded: the delivery failed.
+    pub(crate) fn withdraw(&self, guest: Option<&Guest>, input: &Input) {
+        let (Some(guest), Input::Prompt { .. }) = (guest, input) else {
+            return;
+        };
+        let mut inner = self.lock();
+        if let Some(index) = inner.pending.iter().rposition(|p| p.guest == guest.id) {
+            inner.pending.remove(index);
+        }
+        if let Some(account) = inner.accounts.get_mut(&guest.id) {
+            account.prompts = account.prompts.saturating_sub(1);
+        }
+        inner.dirty.insert(guest.id.clone());
+        drop(inner);
+        self.bump();
+    }
+
+    /// A prompt of `guest`'s reached the agent, in `form`: a typed or
+    /// framed one starts a turn the source will show, which is then the
+    /// guest's; an untracked one is only counted.
+    pub(crate) fn delivered(&self, guest: Option<&Guest>, text: &str, form: Form) {
         let Some(guest) = guest else {
             return;
         };
         let mut inner = self.lock();
         inner.account(guest).prompts += 1;
-        if in_session {
-            if inner.pending.len() == MAX_PENDING {
-                inner.pending.pop_front();
+        if form != Form::Untracked {
+            if inner.pending.len() == MAX_PENDING
+                && let Some(dropped) = inner.pending.pop_front()
+            {
+                inner.lose(&dropped.guest);
             }
             inner.pending.push_back(Pending {
                 guest: guest.id.clone(),
                 text: text.to_owned(),
+                form,
                 at: Instant::now(),
             });
         }
@@ -270,14 +345,11 @@ impl Ledger {
     /// into a terminal exactly as sent. Each delivery is claimed once.
     fn claim(&self, turn: &str) -> Option<String> {
         let mut inner = self.lock();
-        let now = Instant::now();
-        inner
-            .pending
-            .retain(|pending| now.duration_since(pending.at) < PENDING_FOR);
+        inner.expire();
         let index = inner
             .pending
             .iter()
-            .position(|pending| is_turn_of(turn, &pending.text))?;
+            .position(|pending| is_turn_of(turn, &pending.text, pending.form))?;
         inner.pending.remove(index).map(|pending| pending.guest)
     }
 
@@ -314,14 +386,28 @@ impl Ledger {
                 let account = inner.accounts.get_mut(&id)?;
                 let reached = usage.budget() == Budget::Reached && !account.told;
                 account.told |= reached;
+                let lost = account.lost && !account.told_lost;
+                account.told_lost |= lost;
                 Some(Changed {
                     who: account.who.clone(),
                     guest: id,
                     usage,
                     reached,
+                    lost,
                 })
             })
             .collect()
+    }
+
+    /// Whether a guest has a cap it can no longer send under: reached,
+    /// or on usage tma cannot count for it.
+    pub(crate) fn at_cap(&self, id: &str) -> bool {
+        let inner = self.lock();
+        inner.accounts.contains_key(id)
+            && matches!(
+                inner.usage(id).budget(),
+                Budget::Reached | Budget::Unmeasured
+            )
     }
 
     /// One guest's usage, as one line, if it has an account.
@@ -364,6 +450,27 @@ impl Ledger {
 }
 
 impl Inner {
+    /// Drop deliveries never seen in the source: their guests' spending
+    /// is unknown from now on, since their turns were not counted.
+    fn expire(&mut self) {
+        let now = Instant::now();
+        let (kept, expired): (VecDeque<Pending>, VecDeque<Pending>) =
+            std::mem::take(&mut self.pending)
+                .into_iter()
+                .partition(|pending| now.duration_since(pending.at) < PENDING_FOR);
+        self.pending = kept;
+        for pending in expired {
+            self.lose(&pending.guest);
+        }
+    }
+
+    fn lose(&mut self, id: &str) {
+        if let Some(account) = self.accounts.get_mut(id) {
+            account.lost = true;
+            self.dirty.insert(id.to_owned());
+        }
+    }
+
     /// What an account with nothing spent reports here.
     fn blank(&self) -> GuestUsage {
         GuestUsage {
@@ -371,6 +478,7 @@ impl Inner {
             tokens: self.measures.tokens.then(Tokens::default),
             cost_micros: self.measures.cost.then_some(0),
             cap: self.default_cap,
+            waiting: false,
         }
     }
 
@@ -378,11 +486,14 @@ impl Inner {
         let Some(account) = self.accounts.get(id) else {
             return self.blank();
         };
+        let known = !account.lost;
         GuestUsage {
             prompts: account.prompts,
-            tokens: self.measures.tokens.then_some(account.tokens),
-            cost_micros: (self.measures.cost && !account.unpriced).then_some(account.cost_micros),
+            tokens: (known && self.measures.tokens).then_some(account.tokens),
+            cost_micros: (known && self.measures.cost && !account.unpriced)
+                .then_some(account.cost_micros),
             cap: account.cap.unwrap_or(self.default_cap),
+            waiting: self.pending.iter().any(|pending| pending.guest == id),
         }
     }
 
@@ -402,32 +513,35 @@ impl Inner {
 }
 
 /// Whether the host refuses `input` for its guest's cap: the guest's
-/// usage, and the note for the supervisor. An interrupt always goes
-/// through: it stops the agent spending.
+/// usage, and the note for the supervisor (see `GuestUsage::budget_for`).
 pub(crate) fn refusal(
     input: &Input,
     guest: Option<&Guest>,
     ledger: &Ledger,
 ) -> Option<(GuestUsage, String)> {
-    if matches!(input, Input::Interrupt) {
-        return None;
-    }
-    let (budget, usage) = ledger.budget(guest);
-    let who = who(guest);
+    let (_, usage) = ledger.budget(guest);
+    refusal_note(&who(guest), usage.budget_for(input), &usage).map(|note| (usage, note))
+}
+
+/// What the supervisor reads when a guest is refused for its cap.
+fn refusal_note(who: &str, budget: Budget, usage: &GuestUsage) -> Option<String> {
     let cap = describe_cap(&usage.cap).unwrap_or_default();
-    let note = match budget {
+    Some(match budget {
         Budget::Within => return None,
         Budget::Unmeasured => {
-            format!(
-                "refused {who}'s input: its cap of {cap} is on usage this session does not report"
-            )
+            format!("refused {who}'s input: its cap of {cap} is on usage tma cannot count for it")
         },
         Budget::Reached => format!(
             "refused {who}'s input: it reached its cap of {cap} ({})",
             usage.describe()
         ),
-    };
-    Some((usage, note))
+        Budget::Waiting => format!(
+            "refused {who}'s input: under its cap of {cap}, its last prompt is not counted yet"
+        ),
+        Budget::Uncountable => {
+            format!("refused {who}'s keys: under its cap of {cap}, only prompts can be counted")
+        },
+    })
 }
 
 /// A cap given in dollars, as millionths: `None` unless positive.
@@ -436,20 +550,32 @@ pub(crate) fn dollars_to_micros(dollars: f64) -> Option<u64> {
 }
 
 /// Whether a user turn in the source is the prompt tma delivered as
-/// `sent`: the guest's words after tma's frame (a channel message may
-/// close its tag after them), or, typed into a terminal, the words alone.
-fn is_turn_of(turn: &str, sent: &str) -> bool {
-    let sent = sent.trim();
+/// `sent`, in the exact form the sink wrote it: typed, the words alone;
+/// framed, tma's frame then the words (a Claude Code channel message
+/// wraps both in its tag). A frame inside a typed prompt is the guest's
+/// own words, matched as such, so it can neither hide a turn nor bill
+/// another guest.
+fn is_turn_of(turn: &str, sent: &str, form: Form) -> bool {
+    let (turn, sent) = (turn.trim(), sent.trim());
     if sent.is_empty() {
         return false;
     }
-    let turn = turn.trim();
-    match turn.split_once(GUEST_FRAME) {
-        Some((_, words)) => {
-            let words = words.trim();
-            words.strip_suffix("</channel>").unwrap_or(words).trim() == sent
+    match form {
+        Form::Untracked => false,
+        Form::Typed => turn == sent,
+        Form::Framed => {
+            let turn = match turn.strip_prefix("<channel ") {
+                Some(tagged) => tagged
+                    .split_once('>')
+                    .map(|(_, inner)| inner.trim())
+                    .and_then(|inner| inner.strip_suffix("</channel>"))
+                    .unwrap_or_default()
+                    .trim(),
+                None => turn,
+            };
+            turn.strip_prefix(GUEST_FRAME)
+                .is_some_and(|words| words.trim() == sent)
         },
-        None => turn == sent,
     }
 }
 

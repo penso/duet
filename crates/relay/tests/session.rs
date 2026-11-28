@@ -247,6 +247,7 @@ async fn guests_see_their_own_usage_and_why_a_cap_refuses_them() -> Result<(), E
             tokens: Some(50_000),
             cost_micros: None,
         },
+        waiting: false,
     };
     let report = HostMessage::Usage {
         guest: "g1".into(),

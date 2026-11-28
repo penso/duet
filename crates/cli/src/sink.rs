@@ -60,6 +60,18 @@ impl Sink {
         }
     }
 
+    /// How a prompt delivered here shows in the source, for `usage`.
+    pub(crate) fn form(&self) -> crate::usage::Form {
+        use crate::usage::Form;
+        match self {
+            Self::Pty(_) | Self::Pane(_) => Form::Typed,
+            Self::Sheprd(_) | Self::Channel(_) | Self::Opencode(_) | Self::Client(_) => {
+                Form::Framed
+            },
+            Self::Inbox(_) => Form::Untracked,
+        }
+    }
+
     /// Where delivered input went, for the guest's answer.
     pub(crate) fn delivery(&self) -> Delivery {
         match self {

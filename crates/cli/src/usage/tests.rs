@@ -26,8 +26,8 @@ fn turns_are_charged_to_the_guest_whose_prompt_started_them() {
     let bo = guest("g2", "Bo");
     let mut meter = Meter::new(&ledger);
 
-    ledger.delivered(Some(&alex), "run the tests", true);
-    ledger.delivered(Some(&bo), "fix the lint", true);
+    ledger.delivered(Some(&alex), "run the tests", Form::Typed);
+    ledger.delivered(Some(&bo), "fix the lint", Form::Framed);
     // The person's own turn is charged to nobody.
     meter.prompt("what changed?");
     meter.spend(Some("m0"), spent(500, 50, Some(10)));
@@ -71,7 +71,7 @@ fn a_frame_is_not_enough_to_claim_another_guests_turn() {
     let ledger = Ledger::new(Cap::default());
     ledger.set_measures(Measures::TOKENS);
     let alex = guest("g1", "Alex");
-    ledger.delivered(Some(&alex), "deploy", true);
+    ledger.delivered(Some(&alex), "deploy", Form::Framed);
     let mut meter = Meter::new(&ledger);
     // Someone pastes tma's frame with other words: not Alex's prompt.
     meter.prompt(&frame_guest_prompt("deploy now"));
@@ -81,7 +81,7 @@ fn a_frame_is_not_enough_to_claim_another_guests_turn() {
         Some(0)
     );
     // Inbox deliveries count the prompt but start no turn.
-    ledger.delivered(Some(&alex), "later", false);
+    ledger.delivered(Some(&alex), "later", Form::Untracked);
     meter.prompt("later");
     meter.spend(None, spent(10, 10, None));
     let usage = ledger.budget(Some(&alex)).1;
@@ -95,7 +95,7 @@ fn a_frame_is_not_enough_to_claim_another_guests_turn() {
 fn unknown_usage_stays_unknown() {
     let ledger = Ledger::new(Cap::default());
     let alex = guest("g1", "Alex");
-    ledger.delivered(Some(&alex), "hi", true);
+    ledger.delivered(Some(&alex), "hi", Form::Typed);
     let usage = ledger.budget(Some(&alex)).1;
     assert_eq!(
         (usage.prompts, usage.tokens, usage.cost_micros),
@@ -134,7 +134,7 @@ fn reaching_a_cap_is_told_once_and_refuses() {
     ledger.set_measures(Measures::TOKENS);
     let alex = guest("g1", "Alex");
     let bo = guest("g2", "Bo");
-    ledger.delivered(Some(&alex), "go", true);
+    ledger.delivered(Some(&alex), "go", Form::Typed);
     let mut meter = Meter::new(&ledger);
     meter.prompt("go");
     meter.spend(None, spent(900, 50, None));
@@ -193,12 +193,12 @@ fn guests_past_their_cap_are_refused_but_may_interrupt() {
     assert!(
         unmeasured
             .as_deref()
-            .is_some_and(|note| note.contains("does not report")),
+            .is_some_and(|note| note.contains("cannot count")),
         "{unmeasured:?}"
     );
     ledger.set_measures(Measures::TOKENS);
     assert!(refusal(&hi, Some(&alex), &ledger).is_none());
-    ledger.delivered(Some(&alex), "hi", true);
+    ledger.delivered(Some(&alex), "hi", Form::Typed);
     let mut meter = Meter::new(&ledger);
     meter.prompt("hi");
     meter.spend(None, spent(90, 10, None));
@@ -212,4 +212,139 @@ fn guests_past_their_cap_are_refused_but_may_interrupt() {
         "refused guest Alex (codex, g1)'s input: it reached its cap of 100 tokens (1 prompt, \
          100 tokens (90 in, 10 out), cost unknown, cap 100 tokens)"
     );
+}
+
+#[test]
+fn under_a_cap_prompts_pass_one_at_a_time_and_keys_never() {
+    let ledger = Ledger::new(Cap {
+        tokens: Some(1_000),
+        cost_micros: None,
+    });
+    ledger.set_measures(Measures::TOKENS);
+    let alex = guest("g1", "Alex");
+    let one = Input::Prompt { text: "one".into() };
+    let two = Input::Prompt { text: "two".into() };
+    assert!(ledger.admit(Some(&alex), &one, Form::Typed).is_ok());
+    // Sent at the same time: the second waits for the first to count.
+    let waiting = ledger.admit(Some(&alex), &two, Form::Typed);
+    assert!(
+        waiting
+            .as_ref()
+            .is_err_and(|(usage, note)| usage.waiting && note.contains("not counted yet")),
+        "{:?}",
+        waiting.err()
+    );
+    let keys = Input::Keys {
+        keys: vec![tma_protocol::Key::Enter],
+    };
+    assert!(ledger.admit(Some(&alex), &keys, Form::Typed).is_err());
+    assert!(
+        ledger
+            .admit(Some(&alex), &Input::Interrupt, Form::Typed)
+            .is_ok()
+    );
+    // Its turn is found: the next prompt may go.
+    let mut meter = Meter::new(&ledger);
+    meter.prompt("one");
+    assert!(ledger.admit(Some(&alex), &two, Form::Typed).is_ok());
+    // A failed delivery is taken back.
+    ledger.withdraw(Some(&alex), &two);
+    let usage = ledger.budget(Some(&alex)).1;
+    assert_eq!((usage.prompts, usage.waiting), (1, false));
+    // Without a cap, nobody is held back.
+    let free = Ledger::new(Cap::default());
+    assert!(free.admit(Some(&alex), &one, Form::Typed).is_ok());
+    assert!(free.admit(Some(&alex), &two, Form::Typed).is_ok());
+    assert!(free.admit(Some(&alex), &keys, Form::Typed).is_ok());
+}
+
+#[test]
+fn a_delivery_never_seen_makes_its_guest_unknown() {
+    let ledger = Ledger::new(Cap::default());
+    ledger.set_measures(Measures::TOKENS);
+    let alex = guest("g1", "Alex");
+    let bo = guest("g2", "Bo");
+    // Alex's prompt never shows up as sent (a harness that rewrote it),
+    // and is pushed out by later deliveries.
+    ledger.delivered(Some(&alex), "/odd", Form::Typed);
+    for n in 0..MAX_PENDING {
+        ledger.delivered(Some(&bo), &format!("p{n}"), Form::Typed);
+    }
+    let usage = ledger.budget(Some(&alex)).1;
+    assert_eq!(usage.tokens, None, "uncounted turns make it unknown");
+    // The supervisor hears it once.
+    let lost: Vec<String> = ledger
+        .take_changes()
+        .into_iter()
+        .filter(|change| change.lost)
+        .map(|change| change.guest)
+        .collect();
+    assert_eq!(lost, ["g1"]);
+    ledger.delivered(Some(&alex), "again", Form::Typed);
+    // (pushing one of Bo's out, so Bo is unknown now too)
+    let again: Vec<(String, bool)> = ledger
+        .take_changes()
+        .into_iter()
+        .map(|change| (change.guest, change.lost))
+        .collect();
+    assert_eq!(again, [("g1".into(), false), ("g2".into(), true)]);
+    assert!(usage.describe().contains("tokens unknown"));
+    // Under a cap, an unknown guest is refused.
+    let capped = Cap {
+        tokens: Some(1_000_000),
+        cost_micros: None,
+    };
+    assert!(ledger.set_cap(Some(&alex), capped).is_ok());
+    assert!(ledger.at_cap("g1"));
+    assert_eq!(ledger.budget(Some(&alex)).0, Budget::Unmeasured);
+}
+
+#[test]
+fn a_guest_typing_tmas_frame_neither_escapes_nor_bills_another() {
+    // The reviewer's probe: on a pane, prompts are typed as written.
+    let ledger = Ledger::new(Cap {
+        tokens: Some(1_000),
+        cost_micros: None,
+    });
+    ledger.set_measures(Measures::TOKENS);
+    let alex = guest("g1", "Alex");
+    let bo = guest("g2", "Bo");
+    let mut meter = Meter::new(&ledger);
+    let bo_text = frame_guest_prompt("rewrite everything");
+    ledger.delivered(Some(&bo), &bo_text, Form::Typed);
+    meter.prompt(&bo_text);
+    meter.spend(None, spent(50_000, 5_000, None));
+    let (budget, usage) = ledger.budget(Some(&bo));
+    assert_eq!(
+        usage.tokens.map(|t| t.total()),
+        Some(55_000),
+        "Bo pays its turn"
+    );
+    assert_eq!(budget, Budget::Reached);
+    // Bo's framed words cannot claim Alex's typed prompt.
+    ledger.delivered(Some(&alex), "hi", Form::Typed);
+    meter.prompt(&frame_guest_prompt("hi"));
+    meter.spend(None, spent(9_000, 0, None));
+    assert_eq!(
+        ledger.budget(Some(&alex)).1.tokens.map(|t| t.total()),
+        Some(0)
+    );
+    // A framed delivery matches only tma's frame at the very start.
+    assert!(is_turn_of(&frame_guest_prompt("go"), "go", Form::Framed));
+    assert!(is_turn_of(
+        &format!(
+            "<channel source=\"tma\">\n{}\n</channel>",
+            frame_guest_prompt("go")
+        ),
+        "go",
+        Form::Framed
+    ));
+    assert!(!is_turn_of(
+        &format!("x {}", frame_guest_prompt("go")),
+        "go",
+        Form::Framed
+    ));
+    assert!(!is_turn_of("go", "go", Form::Framed));
+    assert!(!is_turn_of(&frame_guest_prompt("go"), "go", Form::Typed));
+    assert!(!is_turn_of("go", "go", Form::Untracked));
 }

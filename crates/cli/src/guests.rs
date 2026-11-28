@@ -287,7 +287,11 @@ mod tests {
         assert!(text.contains("- Alex (codex, id g1): joined 1m ago, last seen 4s ago"));
         assert_eq!(describe_list(&[], None), "No guests are connected.");
         let ledger = Ledger::new(tma_protocol::usage::Cap::default());
-        ledger.delivered(Some(&status("g1", "Alex").guest), "hi", true);
+        ledger.delivered(
+            Some(&status("g1", "Alex").guest),
+            "hi",
+            crate::usage::Form::Typed,
+        );
         let text = describe_list(&[status("g1", "Alex"), status("g2", "Bo")], Some(&ledger));
         assert!(
             text.contains("last seen 4s ago; 1 prompt, tokens unknown, cost unknown"),

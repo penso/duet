@@ -44,6 +44,9 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 /// what tma keeps.
 const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// Entries of a chat's transcript read for usage, newest first.
+const METERED_ENTRIES: usize = 256;
+
 /// What tma calls itself in Sheprd's guest labels: "Alex via tma".
 const TOOL: &str = "tma";
 
@@ -305,8 +308,11 @@ fn follow(
 /// the turns again: each is charged once, by entry id. Sheprd gives turn
 /// tokens but no per-turn cost.
 fn meter_turns(transcript: &Transcript, meter: &mut Meter) {
-    meter.reset();
-    for entry in &transcript.entries {
+    // The newest entries only, well within what the meter remembers, so
+    // no turn is charged twice; the owner is kept from the last snapshot
+    // for a turn whose prompt is older than that.
+    let skip = transcript.entries.len().saturating_sub(METERED_ENTRIES);
+    for entry in &transcript.entries[skip..] {
         match &entry.kind {
             EntryKind::User {
                 guest: Some(guest), ..
@@ -466,8 +472,8 @@ mod tests {
             name: "Alex".into(),
             client: "codex".into(),
         };
-        ledger.delivered(Some(&alex), "add a test", false);
-        ledger.delivered(Some(&alex), "and docs", true);
+        ledger.delivered(Some(&alex), "add a test", crate::usage::Form::Untracked);
+        ledger.delivered(Some(&alex), "and docs", crate::usage::Form::Framed);
         let turn = |input, output| {
             serde_json::from_value::<EntryKind>(serde_json::json!({
                 "type": "turn",

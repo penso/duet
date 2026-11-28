@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Input;
+
 /// Tokens the host's agent spent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
@@ -64,6 +66,11 @@ pub struct GuestUsage {
     pub cost_micros: Option<u64>,
     #[serde(default, skip_serializing_if = "Cap::is_none")]
     pub cap: Cap,
+    /// A prompt of the guest's was delivered and its turn is not counted
+    /// yet: under a cap, nothing more goes through until it is, so prompts
+    /// sent at once cannot all pass the cap before any is charged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// Whether a guest may still send prompts, against its cap.
@@ -73,14 +80,36 @@ pub enum Budget {
     Within,
     /// At or past its cap.
     Reached,
-    /// A cap is set on something the session does not measure: refused,
-    /// since the host cannot tell whether the guest is under it.
+    /// A cap is set on something the session does not measure (or that
+    /// tma lost track of for this guest): refused, since the host cannot
+    /// tell whether the guest is under it.
     Unmeasured,
+    /// Under a cap, the guest's last prompt has not been counted yet.
+    Waiting,
+    /// Under a cap, input whose turn could not be counted: raw keys can
+    /// type and submit anything, unseen by the meter.
+    Uncountable,
 }
 
 impl GuestUsage {
-    /// The one rule for caps: a guest at or past any of its limits, or
-    /// with a limit on something unknown, is refused.
+    /// The one rule for caps, for a guest sending `input`: with no cap,
+    /// anything goes. Under a cap an interrupt always goes (it stops the
+    /// spending); keys never do; a prompt goes only while the guest is
+    /// under every limit, on what is measured, with nothing uncounted.
+    #[must_use]
+    pub fn budget_for(&self, input: &Input) -> Budget {
+        if self.cap.is_none() || matches!(input, Input::Interrupt) {
+            return Budget::Within;
+        }
+        match self.budget() {
+            Budget::Within if matches!(input, Input::Keys { .. }) => Budget::Uncountable,
+            Budget::Within if self.waiting => Budget::Waiting,
+            budget => budget,
+        }
+    }
+
+    /// The cap alone: at or past any limit, or with a limit on something
+    /// unknown, the guest is refused.
     #[must_use]
     pub fn budget(&self) -> Budget {
         let checks = [
@@ -185,6 +214,7 @@ mod tests {
             tokens: total.map(|input| Tokens { input, output: 0 }),
             cost_micros: cost,
             cap,
+            waiting: false,
         }
     }
 
@@ -227,6 +257,38 @@ mod tests {
     }
 
     #[test]
+    fn under_a_cap_only_countable_input_goes_one_at_a_time() {
+        let prompt = Input::Prompt { text: "hi".into() };
+        let keys = Input::Keys {
+            keys: vec![crate::Key::Enter],
+        };
+        let capped = usage(
+            Some(1),
+            None,
+            Cap {
+                tokens: Some(100),
+                cost_micros: None,
+            },
+        );
+        assert_eq!(capped.budget_for(&prompt), Budget::Within);
+        assert_eq!(capped.budget_for(&keys), Budget::Uncountable);
+        assert_eq!(capped.budget_for(&Input::Interrupt), Budget::Within);
+        let waiting = GuestUsage {
+            waiting: true,
+            ..capped
+        };
+        assert_eq!(waiting.budget_for(&prompt), Budget::Waiting);
+        assert_eq!(waiting.budget_for(&Input::Interrupt), Budget::Within);
+        // Without a cap nothing is held back.
+        let free = GuestUsage {
+            waiting: true,
+            ..usage(None, None, Cap::default())
+        };
+        assert_eq!(free.budget_for(&keys), Budget::Within);
+        assert_eq!(free.budget_for(&prompt), Budget::Within);
+    }
+
+    #[test]
     fn usage_reads_plainly_and_says_unknown() {
         let known = GuestUsage {
             prompts: 3,
@@ -239,6 +301,7 @@ mod tests {
                 tokens: Some(50_000),
                 cost_micros: Some(1_000_000),
             },
+            waiting: false,
         };
         assert_eq!(
             known.describe(),

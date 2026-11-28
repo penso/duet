@@ -276,7 +276,11 @@ mod tests {
             client: "claude-code".into(),
         };
         // Typed into the pane Codex runs in, as written.
-        ledger.delivered(Some(&bo), "add a test for parse()", true);
+        ledger.delivered(
+            Some(&bo),
+            "add a test for parse()",
+            crate::usage::Form::Typed,
+        );
         let mut codex = Codex {
             sessions: PathBuf::from("/nonexistent"),
             cwd: PathBuf::from("/repo"),
@@ -385,7 +389,7 @@ mod live {
             name: "live".into(),
             client: "test".into(),
         };
-        ledger.delivered(Some(&guest), &first, true);
+        ledger.delivered(Some(&guest), &first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);
         crate::transcript::replay_meter(&mut codex, &mut meter, &jsonl);
         let usage = ledger.budget(Some(&guest)).1;

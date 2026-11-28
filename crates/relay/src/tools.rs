@@ -322,31 +322,39 @@ async fn send_input(session: &SharedSession, guest: &Guest, input: Input) -> Val
         }
         guard.request(|request_id| RelayMessage::Input {
             request_id,
-            input,
+            input: input.clone(),
             guest: Some(guest.clone()),
         })
     };
     // The host refuses a guest past its cap as not allowed, having just
     // reported its usage: say so rather than blame the mode.
-    let not_allowed = || cap_refusal(session, guest).unwrap_or_else(|| NOT_ALLOWED.into());
+    let not_allowed = || cap_refusal(session, guest, &input).unwrap_or_else(|| NOT_ALLOWED.into());
     wait(request, "Delivered to the session.", not_allowed).await
 }
 
 /// Why the host refused a guest's input, when it was its cap: the host
 /// reports the guest's usage before refusing, so it is known here.
-fn cap_refusal(session: &SharedSession, guest: &Guest) -> Option<String> {
+fn cap_refusal(session: &SharedSession, guest: &Guest, input: &Input) -> Option<String> {
     let usage = lock(session).guests.usage(&guest.id)?;
     let cap = describe_cap(&usage.cap)?;
-    match usage.budget() {
+    match usage.budget_for(input) {
         Budget::Within => None,
+        Budget::Waiting => Some(format!(
+            "Refused: the host capped your prompts at {cap}, and your last prompt is not \
+             counted yet. Wait for its turn to start, then send the next."
+        )),
+        Budget::Uncountable => Some(format!(
+            "Refused: the host capped your prompts at {cap}, and keys cannot be counted \
+             against it; send prompts instead."
+        )),
         Budget::Reached => Some(format!(
             "Refused: you reached the host's cap of {cap} for your prompts ({}). Reading \
              still works; ask the host with send_message if you need more.",
             usage.describe()
         )),
         Budget::Unmeasured => Some(format!(
-            "Refused: the host capped your prompts at {cap}, but this session does not report \
-             that usage, so none can be let through. Reading still works."
+            "Refused: the host capped your prompts at {cap}, but cannot count that usage for \
+             you here, so none can be let through. Reading still works."
         )),
     }
 }

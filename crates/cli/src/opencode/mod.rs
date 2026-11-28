@@ -292,12 +292,13 @@ fn render(messages: &Value) -> String {
 
 /// Charge what each assistant message spent to whoever started its turn.
 /// Each poll reads the same messages again, and a message's usage grows
-/// while it streams: both are charged once, by id.
+/// while it streams: both are charged once, by id. The turn's owner is
+/// kept from the last poll: a long turn's prompt scrolls out of the
+/// window, and its messages stay its guest's.
 fn meter_messages(messages: &Value, meter: &mut Meter) {
     let Some(messages) = messages.as_array() else {
         return;
     };
-    meter.reset();
     for message in messages.iter().rev() {
         let id = message["id"].as_str().unwrap_or_default();
         match message["type"].as_str() {
@@ -400,7 +401,11 @@ mod tests {
             name: "Alex".into(),
             client: "codex".into(),
         };
-        ledger.delivered(Some(&alex), "add a changelog entry", true);
+        ledger.delivered(
+            Some(&alex),
+            "add a changelog entry",
+            crate::usage::Form::Framed,
+        );
         let page: Value =
             serde_json::from_str(include_str!("../transcript/fixtures/opencode_guest.json"))?;
         let mut meter = Meter::new(&ledger);
@@ -417,6 +422,35 @@ mod tests {
         );
         assert_eq!(usage.cost_micros, Some(5_000));
         Ok(())
+    }
+
+    #[test]
+    fn a_long_guest_turn_stays_charged_after_its_prompt_scrolls_out() {
+        use tma_protocol::{guest::Guest, usage::Cap};
+
+        use crate::usage::{Form, Ledger, Measures};
+
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS_AND_COST);
+        let alex = Guest {
+            id: "g1".into(),
+            name: "Alex".into(),
+            client: "codex".into(),
+        };
+        ledger.delivered(Some(&alex), "refactor", Form::Framed);
+        let assistant = |id: &str, input: u64| json!({ "id": id, "type": "assistant", "cost": 0.001, "tokens": { "input": input, "output": 1 } });
+        let mut meter = Meter::new(&ledger);
+        let first = json!([
+            assistant("m1", 100),
+            { "id": "u1", "type": "user", "text": frame_guest_prompt("refactor") },
+        ]);
+        meter_messages(&first, &mut meter);
+        // Later polls: the window holds only this turn's messages.
+        let later = json!([assistant("m2", 200), assistant("m1", 100)]);
+        meter_messages(&later, &mut meter);
+        let usage = ledger.budget(Some(&alex)).1;
+        assert_eq!(usage.tokens.map(|t| t.total()), Some(302));
+        assert_eq!(usage.cost_micros, Some(2_000));
     }
 
     #[test]
@@ -505,7 +539,7 @@ mod live {
             name: "live".into(),
             client: "test".into(),
         };
-        ledger.delivered(Some(&guest), first, true);
+        ledger.delivered(Some(&guest), first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);
         meter_messages(&messages, &mut meter);
         let usage = ledger.budget(Some(&guest)).1;
