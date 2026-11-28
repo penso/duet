@@ -564,7 +564,11 @@ between them on stdio, newline-delimited JSON-RPC both ways:
 - **Pass-through.** Every line goes on as it came, byte for byte, JSON or
   not; tma only reads it. The one change is in the agent's
   `available_commands_update`, where `tma` is added to the list so clients
-  offer `/tma`.
+  offer `/tma`. Clients such as Zed refuse a `/` command they were not
+  told of, so when a session opens (`session/new` or `session/load`
+  answered) and the agent has sent no list for it, tma sends one holding
+  only `tma`, right after the agent's answer; the agent's own list then
+  replaces it.
 - **The shared session** is the one the client last created
   (`session/new`), loaded (`session/load`, replayed as updates), or
   prompted; at most 16 sessions' conversations are kept. Updates for a
@@ -634,8 +638,16 @@ Verified live on 2026-11-28 with `sheprd-acp -- tma acp --mode ask --
 opencode acp` (opencode 2.2.5): the guest read the person's turn without
 Sheprd's note, `sheprd-acp` drew the question as its own permission
 dialog with "No, refuse" selected (Enter refused; Down, Enter allowed),
-and the allowed prompt ran as a turn shown in the client. Zed is
-configured through `agent_servers` (README), not yet tested live.
+and the allowed prompt ran as a turn shown in the client.
+
+Verified live in Zed 1.30.2 on macOS 27 (a Sheprd VM), configured as in
+the README, over a scripted agent that sends no command list: Zed offered
+`/tma` only once tma sent its own list (it had refused `/tma` as unknown
+before), `/tma` showed the link and never reached the agent, Zed drew the
+guest prompt as an inline permission card with "No, refuse" first, the
+allowed prompt ran as a framed turn, the refused one never reached the
+agent, `/tma guests` and `/tma mode read-only` worked, and quitting Zed
+ended tma and the agent.
 
 ## Security
 

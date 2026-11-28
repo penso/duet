@@ -98,7 +98,17 @@ async fn with_session() -> anyhow::Result<Rig> {
         .send(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }))
         .await?;
     rig.client.next().await?;
+    // tma's own command list, the agent having sent none yet.
+    rig.client.next().await?;
     Ok(rig)
+}
+
+fn commands(value: &Value) -> Vec<String> {
+    let list = value["params"]["update"]["availableCommands"].as_array();
+    list.into_iter()
+        .flatten()
+        .filter_map(|c| c["name"].as_str().map(str::to_owned))
+        .collect()
 }
 
 fn prompt(id: u64, text: &str) -> Value {
@@ -108,6 +118,58 @@ fn prompt(id: u64, text: &str) -> Value {
 
 fn end_turn(id: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } })
+}
+
+#[tokio::test]
+async fn the_client_learns_of_tma_even_from_an_agent_without_commands() -> anyhow::Result<()> {
+    let mut rig = rig();
+    rig.client
+        .send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new",
+                       "params": { "cwd": "/w", "mcpServers": [] } }))
+        .await?;
+    rig.agent.next().await?;
+    rig.agent
+        .send(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }))
+        .await?;
+    // The answer first, as it came; then `/tma`, so the client offers it.
+    assert_eq!(rig.client.next().await?["result"]["sessionId"], "s1");
+    let listed = rig.client.next().await?;
+    assert_eq!(listed["params"]["sessionId"], "s1");
+    assert_eq!(commands(&listed), ["tma"]);
+    // The agent's own list replaces it, with `/tma` added.
+    rig.agent
+        .send(
+            &json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": { "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "init", "description": "x" }] } } }),
+        )
+        .await?;
+    assert_eq!(commands(&rig.client.next().await?), ["init", "tma"]);
+    // Loading it again: the agent's list stands, tma adds none.
+    rig.client
+        .send(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/load",
+                       "params": { "sessionId": "s1", "cwd": "/w", "mcpServers": [] } }),
+        )
+        .await?;
+    rig.agent.next().await?;
+    rig.agent
+        .send(&json!({ "jsonrpc": "2.0", "id": 2, "result": {} }))
+        .await?;
+    assert_eq!(rig.client.next().await?["id"], 2);
+    assert!(rig.client.quiet().await);
+    // A failed `session/new` opens nothing.
+    rig.client
+        .send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "session/new",
+                       "params": { "cwd": "/w", "mcpServers": [] } }))
+        .await?;
+    rig.agent.next().await?;
+    rig.agent
+        .send(&json!({ "jsonrpc": "2.0", "id": 3, "error": { "code": -32000, "message": "no" } }))
+        .await?;
+    assert_eq!(rig.client.next().await?["id"], 3);
+    assert!(rig.client.quiet().await);
+    Ok(())
 }
 
 #[tokio::test]

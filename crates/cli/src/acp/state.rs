@@ -95,6 +95,10 @@ pub(crate) struct State {
     order: VecDeque<String>,
     /// `session/new` requests waiting for their session id.
     new_sessions: HashSet<String>,
+    /// `session/load` requests waiting for their answer: the session of each.
+    loads: HashMap<String, String>,
+    /// Sessions the agent sent its command list for.
+    listed: HashSet<String>,
     /// Prompt turns running, by request id key: the session of each.
     turns: HashMap<String, String>,
 }
@@ -132,6 +136,7 @@ impl State {
                 let session = load.session_id.0.to_string();
                 self.conversations.remove(&session);
                 self.share(&session);
+                self.loads.insert(id_key(id), session);
             }
         } else if method == AGENT_METHOD_NAMES.session_prompt
             && let Ok(prompt) = serde_json::from_value::<PromptRequest>(params.clone())
@@ -144,18 +149,26 @@ impl State {
         }
     }
 
-    /// A message the agent sent the client.
-    pub(crate) fn agent_sent(&mut self, value: &Value) {
+    /// A message the agent sent the client. Returns a session it just
+    /// opened, new or loaded, when the agent has sent no command list for
+    /// it: the client then offers no commands, `/tma` included, unless
+    /// tma sends a list of its own.
+    pub(crate) fn agent_sent(&mut self, value: &Value) -> Option<String> {
         match classify(value) {
             Message::Response { id } => {
                 let key = id_key(id);
                 self.turns.remove(&key);
-                if self.new_sessions.remove(&key)
-                    && let Some(result) = value.get("result")
-                    && let Ok(new) = serde_json::from_value::<NewSessionResponse>(result.clone())
-                {
-                    self.share(&new.session_id.0);
-                }
+                let loaded = self.loads.remove(&key);
+                let result = value.get("result")?;
+                let opened = if self.new_sessions.remove(&key) {
+                    let new = serde_json::from_value::<NewSessionResponse>(result.clone()).ok()?;
+                    let session = new.session_id.0.to_string();
+                    self.share(&session);
+                    session
+                } else {
+                    loaded?
+                };
+                (!self.listed.contains(&opened)).then_some(opened)
             },
             Message::Notification { method, params }
                 if method == CLIENT_METHOD_NAMES.session_update =>
@@ -163,8 +176,9 @@ impl State {
                 if let Ok(note) = serde_json::from_value::<SessionNotification>(params.clone()) {
                     self.update(&note);
                 }
+                None
             },
-            _ => {},
+            _ => None,
         }
     }
 
@@ -207,6 +221,7 @@ impl State {
         while self.order.len() > MAX_SESSIONS {
             if let Some(old) = self.order.pop_front() {
                 self.conversations.remove(&old);
+                self.listed.remove(&old);
             }
         }
     }
@@ -230,6 +245,9 @@ impl State {
         // During a turn the person's words come from the prompt itself;
         // the agent echoes them only when it replays a loaded session.
         let in_turn = self.turns.values().any(|s| *s == session);
+        if matches!(note.update, SessionUpdate::AvailableCommandsUpdate(_)) {
+            self.listed.insert(session.clone());
+        }
         let conversation = self.conversation(&session);
         match &note.update {
             SessionUpdate::UserMessageChunk(chunk) if !in_turn => {

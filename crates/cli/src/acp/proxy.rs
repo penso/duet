@@ -10,8 +10,9 @@ use std::{
 };
 
 use agent_client_protocol::v1::schema::{
-    AGENT_METHOD_NAMES, AvailableCommand, CLIENT_METHOD_NAMES, ContentBlock, ContentChunk,
-    PromptRequest, PromptResponse, SessionNotification, SessionUpdate, StopReason,
+    AGENT_METHOD_NAMES, AvailableCommand, AvailableCommandsUpdate, CLIENT_METHOD_NAMES,
+    ContentBlock, ContentChunk, PromptRequest, PromptResponse, SessionNotification, SessionUpdate,
+    StopReason,
 };
 use anyhow::bail;
 use serde_json::Value;
@@ -197,11 +198,11 @@ impl Proxy {
                 Message::Response { id } if self.inner.client.is_ours(id) => continue,
                 _ => {},
             }
-            let was_busy = {
+            let (was_busy, unlisted) = {
                 let mut state = lock(&self.inner.state);
                 let was_busy = state.busy();
-                state.agent_sent(&value);
-                was_busy && !state.busy()
+                let unlisted = state.agent_sent(&value);
+                (was_busy && !state.busy(), unlisted)
             };
             if was_busy {
                 self.inner.idle.notify_waiters();
@@ -213,8 +214,27 @@ impl Proxy {
             if self.inner.client.send_line(line).await.is_err() {
                 break;
             }
+            // Clients such as Zed refuse a `/` command they were not told
+            // of: list `/tma` until the agent sends its own list, which
+            // then replaces this one, with `/tma` added.
+            if let Some(session) = unlisted
+                && self.send_tma_command(session).await.is_err()
+            {
+                break;
+            }
         }
         self.inner.agent.close();
+    }
+
+    async fn send_tma_command(&self, session: String) -> anyhow::Result<()> {
+        let ours = AvailableCommand::new(COMMAND, command::DESCRIPTION);
+        let update =
+            SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![ours]));
+        let note = serde_json::to_value(SessionNotification::new(session, update))?;
+        self.inner
+            .client
+            .notify(CLIENT_METHOD_NAMES.session_update, note)
+            .await
     }
 
     async fn run_command(&self, id: Value, session: String, args: String) {
