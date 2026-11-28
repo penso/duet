@@ -1,0 +1,170 @@
+//! `tma doctor`: what works here, and what to fix.
+//!
+//! Read-only: it never opens a session, starts a relay, or changes a
+//! harness's configuration.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+use serde_json::Value;
+
+use crate::{
+    VERSION, host,
+    install::{self, Harness},
+    pane::Pane,
+    source::{self, Found},
+};
+
+pub(crate) async fn run(relay: &str) -> anyhow::Result<()> {
+    println!("tma {VERSION}\n");
+    println!("relay  {relay}: {}", relay_status(relay).await);
+    println!("\nharnesses (`tma install` registers tma in them)");
+    for harness in install::ALL {
+        println!("  {:<9} {}", harness.program(), harness_status(harness));
+    }
+    println!("\n`tma mcp` here would share: {}", source_status().await);
+    println!("`tma share -- <agent>` always shares the terminal it starts.");
+    Ok(())
+}
+
+async fn relay_status(relay: &str) -> String {
+    match host::probe(relay).await {
+        Ok(()) => "reachable".into(),
+        Err(_) if host::starts_on_demand(relay) => {
+            "not running; `tma share` and `tma mcp` start one here when needed".into()
+        },
+        Err(error) => format!("UNREACHABLE ({error:#}); pick another with --relay or TMA_RELAY"),
+    }
+}
+
+fn harness_status(harness: Harness) -> String {
+    if install::find_in_path(harness.program()).is_none() {
+        return "not installed".into();
+    }
+    let mcp = match registration(harness) {
+        Ok(true) => "yes",
+        Ok(false) => "NO",
+        Err(_) => "unknown (config unreadable)",
+    };
+    let command = match install::slash_command(harness) {
+        Ok((path, _)) if path.is_file() => "yes",
+        Ok(_) => "NO",
+        Err(_) => "unknown",
+    };
+    let hint = if mcp == "NO" || command == "NO" {
+        "  -> run `tma install`"
+    } else {
+        ""
+    };
+    format!("mcp: {mcp}, /tma command: {command}{hint}")
+}
+
+/// Whether the harness's user config registers a `tma` MCP server.
+fn registration(harness: Harness) -> anyhow::Result<bool> {
+    let path = config_path(harness)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| path.display().to_string()),
+    };
+    Ok(registers_tma(harness, &text))
+}
+
+fn config_path(harness: Harness) -> anyhow::Result<PathBuf> {
+    let home = || -> anyhow::Result<PathBuf> {
+        Ok(PathBuf::from(
+            std::env::var_os("HOME").context("HOME is not set")?,
+        ))
+    };
+    let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    Ok(match harness {
+        Harness::Claude => match env_dir("CLAUDE_CONFIG_DIR") {
+            Some(dir) => dir.join(".claude.json"),
+            None => home()?.join(".claude.json"),
+        },
+        Harness::Codex => match env_dir("CODEX_HOME") {
+            Some(dir) => dir.join("config.toml"),
+            None => home()?.join(".codex/config.toml"),
+        },
+        Harness::Gemini => home()?.join(".gemini/settings.json"),
+        Harness::Opencode => install::opencode_config()?,
+    })
+}
+
+/// `text` is the harness's config file, as [`config_path`] finds it.
+fn registers_tma(harness: Harness, text: &str) -> bool {
+    let json = || serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+    match harness {
+        Harness::Claude | Harness::Gemini => json()["mcpServers"]["tma"].is_object(),
+        Harness::Opencode => json()["mcp"]["tma"].is_object(),
+        Harness::Codex => text.lines().any(|line| {
+            matches!(
+                line.trim(),
+                "[mcp_servers.tma]" | "[mcp_servers.\"tma\"]" | "[mcp_servers.'tma']"
+            )
+        }),
+    }
+}
+
+async fn source_status() -> String {
+    match source::find().await {
+        Found::Sheprd(_) => "this Sheprd chat's conversation".into(),
+        Found::Pane(found) => match found.pane {
+            Pane::Tmux { id } => format!("this tmux pane's screen ({id})"),
+            Pane::Herdr { id } => format!("this Herdr pane's screen ({id})"),
+        },
+        Found::Inbox => inbox_status(
+            std::env::var_os("TMUX_PANE").is_some(),
+            std::env::var_os("HERDR_PANE_ID").is_some()
+                || std::env::var_os("HC_TERMINAL_ID").is_some(),
+        ),
+    }
+}
+
+/// The inbox fallback, with a hint when a multiplexer was there but did not
+/// answer.
+fn inbox_status(in_tmux: bool, in_herdr: bool) -> String {
+    let base = "an inbox: guests see what the agent posts, and their messages wait in \
+                share_inbox (no tmux, Herdr, or Sheprd chat found)";
+    let hint = match (in_herdr, in_tmux) {
+        (true, _) => "; Herdr's pane variables are set, but `herdr pane current` failed",
+        (false, true) => "; TMUX_PANE is set, but tmux did not answer",
+        (false, false) => "",
+    };
+    format!("{base}{hint}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_tma_in_each_harness_config() {
+        let servers = r#"{"mcpServers": {"tma": {"command": "/bin/tma", "args": ["mcp"]}}}"#;
+        assert!(registers_tma(Harness::Claude, servers));
+        assert!(registers_tma(Harness::Gemini, servers));
+        assert!(!registers_tma(Harness::Opencode, servers));
+        let opencode = r#"{"mcp": {"tma": {"type": "local", "command": ["/bin/tma", "mcp"]}}}"#;
+        assert!(registers_tma(Harness::Opencode, opencode));
+        let codex = "model = \"x\"\n\n[mcp_servers.tma]\ncommand = \"/bin/tma\"\n";
+        assert!(registers_tma(Harness::Codex, codex));
+    }
+
+    #[test]
+    fn other_servers_and_bad_configs_do_not_count() {
+        let other = r#"{"mcpServers": {"tmax": {}}, "tma": {}}"#;
+        assert!(!registers_tma(Harness::Claude, other));
+        assert!(!registers_tma(Harness::Claude, "not json"));
+        assert!(!registers_tma(
+            Harness::Codex,
+            "[mcp_servers.tmax]\n# [mcp_servers.tma]"
+        ));
+    }
+
+    #[test]
+    fn inbox_status_says_why_a_pane_was_missed() {
+        assert!(!inbox_status(false, false).contains(';'));
+        assert!(inbox_status(true, false).contains("TMUX_PANE"));
+        assert!(inbox_status(true, true).contains("Herdr"));
+    }
+}

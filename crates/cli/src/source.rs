@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use crate::{
     host::Event,
     inbox::Inbox,
-    pane::Pane,
+    pane::{self, Pane},
     sheprd::{self, SheprdChat},
     sink::Sink,
 };
@@ -62,35 +62,37 @@ enum Feed {
 
 impl Source {
     pub(crate) async fn detect() -> anyhow::Result<Self> {
-        if let Some(id) = sheprd::endpoint() {
-            let connected = SheprdChat::connect(&id)?;
-            return Ok(Self {
-                kind: Kind::SheprdChat,
-                label: connected.agent,
+        Ok(match find().await {
+            Found::Sheprd(id) => {
+                let connected = SheprdChat::connect(&id)?;
+                Self {
+                    kind: Kind::SheprdChat,
+                    label: connected.agent,
+                    view: View::Conversation,
+                    size: CONVERSATION_SIZE,
+                    sink: Sink::Sheprd(connected.chat),
+                    feed: Feed::Conversation(connected.conversation),
+                }
+            },
+            Found::Pane(found) => {
+                let size = found.pane.size().await?;
+                Self {
+                    kind: Kind::Pane,
+                    label: found.label.unwrap_or_else(|| "agent".into()),
+                    view: View::Screen,
+                    size,
+                    sink: Sink::Pane(found.pane.clone()),
+                    feed: Feed::Screen(found.pane),
+                }
+            },
+            Found::Inbox => Self {
+                kind: Kind::Inbox,
+                label: parent_name().unwrap_or_else(|| "agent".into()),
                 view: View::Conversation,
                 size: CONVERSATION_SIZE,
-                sink: Sink::Sheprd(connected.chat),
-                feed: Feed::Conversation(connected.conversation),
-            });
-        }
-        if let Ok(found) = Pane::current().await {
-            let size = found.pane.size().await?;
-            return Ok(Self {
-                kind: Kind::Pane,
-                label: found.label.unwrap_or_else(|| "agent".into()),
-                view: View::Screen,
-                size,
-                sink: Sink::Pane(found.pane.clone()),
-                feed: Feed::Screen(found.pane),
-            });
-        }
-        Ok(Self {
-            kind: Kind::Inbox,
-            label: parent_name().unwrap_or_else(|| "agent".into()),
-            view: View::Conversation,
-            size: CONVERSATION_SIZE,
-            sink: Sink::Inbox(Inbox::default()),
-            feed: Feed::Posts,
+                sink: Sink::Inbox(Inbox::default()),
+                feed: Feed::Posts,
+            },
         })
     }
 
@@ -112,6 +114,24 @@ impl Source {
             },
             Feed::Posts => {},
         }
+    }
+}
+
+/// Which source this process would share, in the order above, without
+/// connecting to it yet.
+pub(crate) enum Found {
+    Sheprd(sheprd_chat_protocol::EndpointId),
+    Pane(pane::Found),
+    Inbox,
+}
+
+pub(crate) async fn find() -> Found {
+    if let Some(id) = sheprd::endpoint() {
+        return Found::Sheprd(id);
+    }
+    match Pane::current().await {
+        Ok(found) => Found::Pane(found),
+        Err(_) => Found::Inbox,
     }
 }
 

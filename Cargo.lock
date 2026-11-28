@@ -1469,6 +1469,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "portable-pty",
+ "reqwest",
  "serde",
  "serde_json",
  "sheprd-chat-protocol",

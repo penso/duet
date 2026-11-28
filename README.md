@@ -49,11 +49,23 @@ popular harness already speaks.
 
 ## Quick start
 
-Build from source (Rust 1.99):
+Install with Cargo (Rust 1.99):
 
 ```bash
-cargo install --path crates/cli
+cargo install --git https://github.com/penso/tma tma
 ```
+
+Or, once a release is published (not yet), a prebuilt binary for macOS or
+Linux, checksum verified, into `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/penso/tma/main/install.sh | sh
+brew install penso/tap/tma   # coming with the first release
+```
+
+`tma --version` names the commit it was built from, and `tma doctor`
+checks the relay, which agents have tma installed, and what `tma mcp`
+would share from this terminal.
 
 Run a relay. There is no public relay yet, so start your own:
 
@@ -216,7 +228,7 @@ and opencode as guests:
 |---|---|
 | [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
 | [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints |
-| [`tma`](crates/cli) | The command: `share`, `mcp`, `approve`, `install`, `relay` |
+| [`tma`](crates/cli) | The command: `share`, `mcp`, `approve`, `install`, `doctor`, `relay` |
 
 [docs/design.md](docs/design.md) holds the design, decisions, and open
 questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.
@@ -229,6 +241,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+`cargo test` includes an end-to-end test (`crates/cli/tests/e2e.rs`) that
+runs the real binary as relay, `tma share`, and `tma mcp`, and acts as a
+guest over MCP, on localhost only. CI runs all of this on macOS and Linux;
+[packaging/README.md](packaging/README.md) covers releases, `install.sh`,
+and Homebrew.
+
 ## License
 
-MIT, as declared in [`Cargo.toml`](Cargo.toml).
+MIT: see [LICENSE](LICENSE).
