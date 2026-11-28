@@ -334,3 +334,52 @@ fn descriptions_name_the_keys() {
         Some("guest wants to press keys '1' enter")
     );
 }
+
+/// The guest hears whether its approved prompt reached the session or only
+/// the host's inbox; refusals never claim either.
+#[tokio::test]
+async fn the_answer_says_where_an_approved_prompt_went() {
+    let delivery = |reported: Option<Event>| match reported {
+        Some(Event::Done {
+            outcome, delivery, ..
+        }) => Some((outcome, delivery)),
+        _ => None,
+    };
+    let yes = || std::sync::Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
+    let input = prompt("run the tests");
+
+    let (route, _inbox, mut reported) = inbox_route(vec![yes()]);
+    route
+        .run(1, decision(Mode::Ask, &input), Some(alex()), input.clone())
+        .await;
+    assert_eq!(
+        delivery(reported.recv().await),
+        Some((Outcome::Done, Delivery::Inbox))
+    );
+
+    let (typed, _keys) = std::sync::mpsc::channel();
+    let (events, mut reported) = mpsc::channel(4);
+    let route = Route {
+        sink: Sink::Pty(typed),
+        events,
+        supervisor: Supervisor::new(vec![yes()]),
+        kicked: Kicked::default(),
+    };
+    route
+        .run(2, decision(Mode::Ask, &input), Some(alex()), input.clone())
+        .await;
+    assert_eq!(
+        delivery(reported.recv().await),
+        Some((Outcome::Done, Delivery::Session))
+    );
+
+    let no = std::sync::Arc::new(AskOnly(Answer::Deny, std::sync::Mutex::default()));
+    let (route, _inbox, mut reported) = inbox_route(vec![no]);
+    route
+        .run(3, decision(Mode::Ask, &input), Some(alex()), input)
+        .await;
+    assert_eq!(
+        delivery(reported.recv().await),
+        Some((Outcome::Denied, Delivery::Session))
+    );
+}

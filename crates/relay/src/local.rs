@@ -358,6 +358,7 @@ mod tests {
         assert!(session.apply(HostMessage::Done {
             request_id,
             outcome: Outcome::Denied,
+            delivery: Default::default(),
         }));
         let reply = task.await.unwrap_or_default();
         assert_eq!(reply["result"]["isError"], true, "{reply}");

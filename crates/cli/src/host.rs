@@ -15,7 +15,8 @@ use tma_protocol::{
     guest::{Guest, GuestStatus},
     visibility::{self, Gate},
     wire::{
-        GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage, TermSize, View,
+        Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage,
+        TermSize, View,
     },
 };
 use tokio::{
@@ -88,6 +89,7 @@ pub(crate) enum Event {
     Done {
         request_id: u64,
         outcome: Outcome,
+        delivery: Delivery,
     },
     /// Ask the relay who is connected.
     ListGuests(oneshot::Sender<Vec<GuestStatus>>),
@@ -340,11 +342,13 @@ impl Link {
             Event::Done {
                 request_id,
                 outcome,
+                delivery,
             } => {
                 self.conn
                     .send(&HostMessage::Done {
                         request_id,
                         outcome,
+                        delivery,
                     })
                     .await?;
             },
@@ -423,6 +427,7 @@ impl Link {
                                 .send(Event::Done {
                                     request_id,
                                     outcome: Outcome::Done,
+                                    delivery: Delivery::Session,
                                 })
                                 .await;
                         },
@@ -466,6 +471,7 @@ impl Link {
             .send(&HostMessage::Done {
                 request_id,
                 outcome,
+                delivery: Delivery::Session,
             })
             .await
     }
@@ -491,6 +497,7 @@ async fn finish(request_id: u64, answer: Answer, events_tx: &mpsc::Sender<Event>
         .send(Event::Done {
             request_id,
             outcome,
+            delivery: Delivery::Session,
         })
         .await;
     if answer == Answer::Revoke {
@@ -550,20 +557,24 @@ impl Route {
         if self.kicked.contains(guest.as_ref()) {
             return self.done(request_id, Outcome::Denied).await;
         }
-        let outcome = if self.sink.deliver(&input).await.is_ok() {
-            Outcome::Done
-        } else {
-            Outcome::Failed
-        };
-        self.done(request_id, outcome).await;
+        if self.sink.deliver(&input).await.is_err() {
+            return self.done(request_id, Outcome::Failed).await;
+        }
+        self.answer(request_id, Outcome::Done, self.sink.delivery())
+            .await;
     }
 
     async fn done(&self, request_id: u64, outcome: Outcome) {
+        self.answer(request_id, outcome, Delivery::Session).await;
+    }
+
+    async fn answer(&self, request_id: u64, outcome: Outcome, delivery: Delivery) {
         let _ = self
             .events
             .send(Event::Done {
                 request_id,
                 outcome,
+                delivery,
             })
             .await;
     }

@@ -154,9 +154,12 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    `server:tma` with `--dangerously-load-development-channels` or
    `--channels` (version 2.1.80 or later; events are never acknowledged,
    so tma does not guess). Otherwise, once approved, they wait in
-   `share_inbox`, the dialog says so ("Put it in tma's inbox"), and every
+   `share_inbox`, the dialog says so ("Put it in tma's inbox"), every
    other tma tool reply tells the agent how many wait, since nothing can
-   push to the model without a channel. Prompts are prefixed with a note
+   push to the model without a channel, and the guest hears that it was
+   approved and waits in the host's inbox, not that it was delivered
+   (`HostMessage::Done` carries `delivery: inbox`, left out for the
+   session, so older relays read it as before). Prompts are prefixed with a note
    saying they come from a guest. `tma install` cannot turn the channel on:
    it is a launch flag, so install prints it. A channel server must connect
    on MCP 2025-11-25 or older (Claude Code does not register channels on
@@ -282,7 +285,8 @@ surface: Sheprd asks for every guest prompt as part of delivering it (see
 A surface (`crates/cli/src/surface.rs`) is where the person sees guest
 activity: `reach()`, `show(note)`, and `ask(question) -> Answer`. The
 `Supervisor` holds a share's surfaces, notes go to all, and questions go to
-the first that can ask.
+the first that can ask that question whole (`Surface::can_ask`, which is
+`reach().asks` unless a surface has limited room).
 
 | Surface | Shows | Asks | Where |
 |---------|-------|------|-------|
@@ -301,8 +305,9 @@ row, cutting the rest with an ellipsis, and shows only the first four rows
 ("… (+N more lines)"). So the message holds the question alone, wrapped to
 the width of the terminal `tma mcp` shares with its harness (`/dev/tty`,
 less a margin, 20 to 100 columns, 60 when unknown), and a question that
-still needs more than four rows is not asked there (`Unavailable`): the
-person never approves a part. At 100 columns that is about 400 characters,
+still needs more than four rows is not asked there (`can_ask` is false):
+the next surface that can ask takes it, the `tma approve` pane in tmux or
+Herdr, and with none it is refused. The person never approves a part. At 100 columns that is about 400 characters,
 more than the review limit. Accept is a yes unless
 `allow` is false; decline and cancel are a no; no answer within 110 s (under
 the relay's two minutes) or an error means nobody was there. Notes go out as

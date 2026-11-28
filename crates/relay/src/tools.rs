@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tma_protocol::{
     Action, Decision, Input, Key, Mode,
     guest::Guest,
-    wire::{GuestChange, Outcome, RelayMessage, View},
+    wire::{Delivery, GuestChange, Outcome, RelayMessage, View},
 };
 
 use crate::{
@@ -343,14 +343,23 @@ async fn request_mode(session: &SharedSession, guest: &Guest, mode: Mode) -> Val
     wait(request, &format!("The supervisor granted mode {mode}.")).await
 }
 
+/// What a guest hears when the host approved its prompt but has no way to
+/// put it in the session: its agent reads it from tma's inbox.
+const IN_INBOX: &str = "Approved by the host. It waits in the host's inbox until their agent \
+                        reads it; it was not typed into the session.";
+
 async fn wait(
-    request: Result<tokio::sync::oneshot::Receiver<Outcome>, crate::session::Busy>,
+    request: Result<tokio::sync::oneshot::Receiver<(Outcome, Delivery)>, crate::session::Busy>,
     done: &str,
 ) -> Value {
     let Ok(answer) = request else {
         return error("The host has too many pending requests; try again shortly.".into());
     };
-    match tokio::time::timeout(APPROVAL_TIMEOUT, answer).await {
+    let answer = tokio::time::timeout(APPROVAL_TIMEOUT, answer).await;
+    if let Ok(Ok((Outcome::Done, Delivery::Inbox))) = answer {
+        return ok(IN_INBOX.into());
+    }
+    match answer.map(|answer| answer.map(|(outcome, _)| outcome)) {
         Ok(Ok(Outcome::Done)) => ok(done.into()),
         Ok(Ok(Outcome::NotAllowed)) => error("Not allowed in the host's current mode.".into()),
         Ok(Ok(Outcome::Denied)) => error("The supervisor denied it.".into()),

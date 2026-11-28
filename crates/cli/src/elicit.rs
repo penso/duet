@@ -34,7 +34,9 @@ const FALLBACK_WIDTH: usize = 60;
 const MIN_WIDTH: usize = 20;
 const MAX_WIDTH: usize = 100;
 /// Rows of the message Claude Code shows before it folds the rest into
-/// "… (+N more lines)". A question that needs more is not asked here.
+/// "… (+N more lines)". A question that needs more is not asked here: the
+/// next surface that can ask takes it (a `tma approve` pane), else it is
+/// refused.
 const MAX_LINES: usize = 4;
 
 pub(crate) struct Elicitation {
@@ -68,6 +70,19 @@ impl Elicitation {
     }
 }
 
+impl Elicitation {
+    /// The dialog's message: only the question, so it shows whole within
+    /// the rows the dialog shows (what a yes does goes on the field), or
+    /// `None` when it would not fit.
+    fn message(&self, asked: &Asked) -> Option<String> {
+        let width = self.width.unwrap_or_else(line_width);
+        asked
+            .message()
+            .map(|message| wrap(&message, width))
+            .filter(|message| message.lines().count() <= MAX_LINES)
+    }
+}
+
 impl Surface for Elicitation {
     fn reach(&self) -> Reach {
         Reach {
@@ -85,15 +100,13 @@ impl Surface for Elicitation {
         }
     }
 
+    fn can_ask(&self, asked: &Asked) -> bool {
+        self.reach().asks && self.message(asked).is_some()
+    }
+
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
         let (peer, timeout) = (self.peer.clone(), self.timeout);
-        let width = self.width.unwrap_or_else(line_width);
-        // Only the question goes in the message, so it shows whole within
-        // the rows the dialog shows; what a yes does goes on the field.
-        let message = asked
-            .message()
-            .map(|message| wrap(&message, width))
-            .filter(|message| message.lines().count() <= MAX_LINES);
+        let message = self.message(asked);
         let (title, description) = after(&asked.request, self.inbox);
         Box::pin(async move {
             let Some(message) = message else {
@@ -310,6 +323,39 @@ mod tests {
         let message = request["params"]["message"].as_str().unwrap_or_default();
         assert!(message.lines().all(|line| line.len() <= MAX_WIDTH));
         assert!(message.replace('\n', " ").contains("ENDMARK"), "{message}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn too_long_for_the_dialog_goes_to_the_approve_pane() -> anyhow::Result<()> {
+        let short = bob_asks("run the tests");
+        let long = bob_asks(&"fix the failing relay test under load, then rm -rf build ".repeat(4));
+        let (dialog, mut client) = elicitation(true, Duration::from_secs(5));
+        assert!(dialog.can_ask(&short));
+        assert!(!dialog.can_ask(&long), "would be folded in the dialog");
+
+        let (pane, mut pane_asked, _notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = crate::surface::Supervisor::new(vec![std::sync::Arc::new(dialog), pane]);
+        let answer = supervisor.ask(&long);
+        let question = pane_asked.try_recv()?;
+        assert!(
+            question.text.ends_with("rm -rf build \""),
+            "{}",
+            question.text
+        );
+        let _ = question.reply.send(Answer::Deny);
+        assert_eq!(answer.await, Answer::Deny);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.next())
+                .await
+                .is_err(),
+            "the dialog was not asked"
+        );
+
+        // A question that fits still goes to the dialog first.
+        let _answer = tokio::spawn(supervisor.ask(&short));
+        assert_eq!(client.next().await?["method"], "elicitation/create");
+        assert!(pane_asked.try_recv().is_err());
         Ok(())
     }
 

@@ -191,9 +191,10 @@ To try it without installing: `pi -e crates/cli/assets/pi/tma.ts`.
 your harness itself when it supports MCP elicitation forms (a dialog:
 "guest Bob (codex, g2) via tma asks: ..."; in opencode 2, a form in the
 shared session, in place of the prompt box, where Enter lets it through
-and Esc refuses; a prompt too long for Claude Code's dialog is refused,
-never shown cut), else in the `tma approve` pane it opens below in tmux or
-Herdr. Where it can do neither, guests can read
+and Esc refuses), else in the `tma approve` pane it opens below in tmux or
+Herdr. A prompt too long for Claude Code's dialog goes to that pane
+instead, or is refused without one: it is never shown cut. Where it can do
+neither, guests can read
 but not send. The inbox only holds prompts you approved, for harnesses that
 cannot take them directly.
 

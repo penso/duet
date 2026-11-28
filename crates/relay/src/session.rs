@@ -9,7 +9,7 @@ use std::{
 
 use tma_protocol::{
     Mode,
-    wire::{HostMessage, MAX_CONVERSATION_BYTES, Outcome, RelayMessage, TermSize, View},
+    wire::{Delivery, HostMessage, MAX_CONVERSATION_BYTES, Outcome, RelayMessage, TermSize, View},
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -65,7 +65,7 @@ pub(crate) struct Session {
     /// Last host message or guest call, for the idle timeout.
     pub(crate) last_active: Instant,
     to_host: mpsc::Sender<RelayMessage>,
-    pending: HashMap<u64, oneshot::Sender<Outcome>>,
+    pending: HashMap<u64, oneshot::Sender<(Outcome, Delivery)>>,
     next_request: u64,
 }
 
@@ -112,7 +112,7 @@ impl Session {
     pub(crate) fn request(
         &mut self,
         message: impl FnOnce(u64) -> RelayMessage,
-    ) -> Result<oneshot::Receiver<Outcome>, Busy> {
+    ) -> Result<oneshot::Receiver<(Outcome, Delivery)>, Busy> {
         self.pending.retain(|_, waiter| !waiter.is_closed());
         if self.pending.len() >= MAX_PENDING {
             return Err(Busy);
@@ -126,9 +126,9 @@ impl Session {
     }
 
     /// The host answered request `id`. Unknown ids are ignored.
-    pub(crate) fn resolve(&mut self, id: u64, outcome: Outcome) {
+    pub(crate) fn resolve(&mut self, id: u64, outcome: Outcome, delivery: Delivery) {
         if let Some(waiter) = self.pending.remove(&id) {
-            let _ = waiter.send(outcome);
+            let _ = waiter.send((outcome, delivery));
         }
     }
 
@@ -171,7 +171,8 @@ impl Session {
             HostMessage::Done {
                 request_id,
                 outcome,
-            } => self.resolve(request_id, outcome),
+                delivery,
+            } => self.resolve(request_id, outcome, delivery),
             HostMessage::ListGuests => {
                 return Applied::Reply(RelayMessage::Guests {
                     guests: self.guests.list(),
