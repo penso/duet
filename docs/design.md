@@ -569,8 +569,10 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   merge base, applying `committed` with `git apply --index` and committing
   it as one commit listing the host's; then `git apply` of `uncommitted`,
   left unstaged. `git apply` refuses paths outside the repository and in
-  `.git`. On any failure it resets, checks out the previous branch, and
-  deletes the new one.
+  `.git`. Every git command tma runs has `core.hooksPath=/dev/null`: a
+  repository whose hooks are tracked files would otherwise run what the
+  patch wrote there on checkout or commit. On any failure it resets, checks
+  out the previous branch, and deletes the new one.
 
 ## Sheprd chats
 

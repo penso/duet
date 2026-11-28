@@ -364,6 +364,22 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
     let (ok, said) = apply(&there, &saved).await?;
     assert!(!ok && said.contains("working tree has changes"), "{said}");
     std::fs::remove_file(there.join("mine.txt"))?;
+    // A clone whose hooks are tracked files: the host's patch could write
+    // one, so apply must never run hooks.
+    git(&there, &["config", "core.hooksPath", "hooks"]).await?;
+    std::fs::create_dir_all(there.join(".git/info"))?;
+    std::fs::write(there.join(".git/info/exclude"), "hooks/\n")?;
+    std::fs::create_dir_all(there.join("hooks"))?;
+    for hook in ["pre-commit", "post-checkout", "post-commit"] {
+        let path = there.join("hooks").join(hook);
+        std::fs::write(
+            &path,
+            "#!/bin/sh\ntouch \"$(git rev-parse --show-toplevel)/.git/hook-ran\"\n",
+        )?;
+        let mut perms = std::fs::metadata(&path)?.permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&path, perms)?;
+    }
     let (ok, said) = apply(&there, &saved).await?;
     assert!(ok, "{said}");
     assert!(said.contains("handoff/feat-x"), "{said}");
@@ -385,6 +401,10 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
         "half done\n"
     );
     assert!(!there.join(".env").exists());
+    assert!(
+        !there.join(".git/hook-ran").exists(),
+        "a hook ran during apply"
+    );
 
     // A copy changed on the way is refused whole.
     let changed = root.join("changed.txt");

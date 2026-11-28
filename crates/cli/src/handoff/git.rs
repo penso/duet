@@ -4,7 +4,7 @@
 //!
 //! The user's git configuration could change what a diff looks like
 //! (prefixes, renames, external diff tools), so every diff states what it
-//! needs. Ignored files are never read.
+//! needs. Ignored files are never read, and no hook ever runs.
 
 use std::{
     path::{Path, PathBuf},
@@ -96,6 +96,11 @@ impl Git {
                 "core.fsmonitor=false",
                 "-c",
                 "diff.relative=false",
+                // Patches come from another machine: a repository whose
+                // hooks live in a tracked directory would run what the
+                // patch wrote there on commit or checkout. No hooks.
+                "-c",
+                "core.hooksPath=/dev/null",
             ])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
