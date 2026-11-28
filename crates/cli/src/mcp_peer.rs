@@ -32,6 +32,9 @@ pub(crate) struct Client {
     pub(crate) version: Option<String>,
     /// It takes `elicitation/create` requests in form mode.
     pub(crate) elicitation_form: bool,
+    /// It feeds tma its own conversation and takes guest prompts
+    /// (`client_source`).
+    pub(crate) feeds_source: bool,
 }
 
 impl Client {
@@ -47,6 +50,8 @@ impl Client {
             name: text(&info["name"]),
             version: text(&info["version"]),
             elicitation_form,
+            feeds_source: params["capabilities"]["experimental"][crate::client_source::CAPABILITY]
+                .is_object(),
         }
     }
 }
@@ -281,6 +286,9 @@ pub(crate) mod tests {
         let both = json!({ "capabilities": { "elicitation": { "form": {}, "url": {} } } });
         assert!(Client::from_initialize(&both).elicitation_form);
         assert!(!Client::from_initialize(&json!({})).elicitation_form);
+        assert!(!client.feeds_source);
+        let pi = json!({ "capabilities": { "experimental": { "tma/source": {} } } });
+        assert!(Client::from_initialize(&pi).feeds_source);
     }
 
     #[tokio::test]

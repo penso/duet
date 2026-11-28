@@ -1,5 +1,6 @@
 //! `tma install`: register `tma mcp` in every agent harness found, so any
-//! session can share itself.
+//! session can share itself. pi has no MCP elicitation, so it gets an
+//! extension that runs `tma mcp` itself (`pi`).
 //!
 //! The share tool is never pre-approved: each harness keeps asking the user
 //! before an agent shares its session.
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
-use crate::catalog;
+use crate::{catalog, pi};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Harness {
@@ -17,13 +18,15 @@ pub(crate) enum Harness {
     Codex,
     Gemini,
     Opencode,
+    Pi,
 }
 
-pub(crate) const ALL: [Harness; 4] = [
+pub(crate) const ALL: [Harness; 5] = [
     Harness::Claude,
     Harness::Codex,
     Harness::Gemini,
     Harness::Opencode,
+    Harness::Pi,
 ];
 
 impl Harness {
@@ -33,6 +36,7 @@ impl Harness {
             Self::Codex => "codex",
             Self::Gemini => "gemini",
             Self::Opencode => "opencode",
+            Self::Pi => "pi",
         }
     }
 
@@ -47,7 +51,7 @@ impl Harness {
             Self::Claude => s(&["claude", "mcp", "add", "--scope", "user"]),
             Self::Codex => s(&["codex", "mcp", "add"]),
             Self::Gemini => s(&["gemini", "mcp", "add", "--scope", "user"]),
-            Self::Opencode => return None,
+            Self::Opencode | Self::Pi => return None,
         };
         // Env options go after the name and before `--`: Claude's and
         // Gemini's `-e` take several values and would swallow the name.
@@ -74,11 +78,16 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
             println!("skip {}: not installed", harness.program());
             continue;
         }
-        let result = match harness.command(&exe, relay) {
-            Some(args) => run_command(&args, dry_run),
-            None => opencode(&exe, relay, dry_run),
-        }
-        .and_then(|()| write_slash_command(harness, dry_run));
+        let result = match (harness, harness.command(&exe, relay)) {
+            (_, Some(args)) => {
+                run_command(&args, dry_run).and_then(|()| write_slash_command(harness, dry_run))
+            },
+            // The extension registers `/tma` itself.
+            (Harness::Pi, None) => pi_extension(&exe, relay, dry_run),
+            (_, None) => {
+                opencode(&exe, relay, dry_run).and_then(|()| write_slash_command(harness, dry_run))
+            },
+        };
         match result {
             Ok(()) => {
                 done += 1;
@@ -90,7 +99,7 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
     if done > 0 && !dry_run {
         println!(
             "\nRestart running agents, then type `/tma share` (in Codex, `/prompts:tma share`) \
-             or just ask: \"share this session\"."
+             or just ask: \"share this session\". In a running pi, `/reload` loads the extension."
         );
     }
     Ok(())
@@ -129,6 +138,8 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
             opencode_config()?.with_file_name("command").join("tma.md"),
             markdown(false),
         ),
+        // The extension is the command; this is the file `tma doctor` checks.
+        Harness::Pi => (pi::extension_path()?, String::new()),
         Harness::Gemini => (
             home.join(".gemini/commands/tma.toml"),
             format!(
@@ -150,6 +161,19 @@ fn write_slash_command(harness: Harness, dry_run: bool) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&path, content)?;
+    Ok(())
+}
+
+fn pi_extension(exe: &str, relay: Option<&str>, dry_run: bool) -> anyhow::Result<()> {
+    let path = pi::extension_path()?;
+    println!("  write {}", path.display());
+    if dry_run {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, pi::extension(exe, relay)?)?;
     Ok(())
 }
 
@@ -275,5 +299,14 @@ mod tests {
             "gemini mcp add --scope user tma -- /bin/tma mcp"
         );
         assert!(Harness::Opencode.command("/bin/tma", None).is_none());
+        assert!(Harness::Pi.command("/bin/tma", None).is_none());
+    }
+
+    #[test]
+    fn pi_gets_an_extension_in_its_agent_dir() -> anyhow::Result<()> {
+        let (path, _) = slash_command(Harness::Pi)?;
+        assert!(path.ends_with("extensions/tma.ts"), "{}", path.display());
+        assert_eq!(path, pi::extension_path()?);
+        Ok(())
     }
 }

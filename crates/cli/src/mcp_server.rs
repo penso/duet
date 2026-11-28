@@ -20,6 +20,7 @@ use crate::{
     audit::AuditLog,
     catalog::{self, MAX_TTL_MINUTES},
     channel,
+    client_source::{self, Feed},
     elicit::Elicitation,
     guests,
     host::{self, Event},
@@ -77,13 +78,17 @@ struct CreateArgs {
 pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
     let (peer, mut incoming) = Peer::spawn(BufReader::new(tokio::io::stdin()), tokio::io::stdout());
     let mut active: Option<Active> = None;
+    let feed = Feed::default();
     // Requests are served one at a time; the peer keeps reading meanwhile,
     // so answers to tma's own questions arrive while a tool call waits.
     while let Some(message) = incoming.recv().await {
         let Ok(request) = serde_json::from_value::<Request>(message) else {
             continue;
         };
-        let Some(id) = request.id else { continue };
+        let Some(id) = request.id else {
+            notification(&peer, &feed, &request);
+            continue;
+        };
         let result = match request.method.as_str() {
             "initialize" => {
                 peer.set_client(Client::from_initialize(&request.params));
@@ -101,7 +106,7 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
                 catalog::prompt(name, &request.params["arguments"])
                     .ok_or_else(|| format!("unknown prompt `{name}`"))
             },
-            "tools/call" => Ok(call(&relay, &peer, &mut active, request.params).await),
+            "tools/call" => Ok(call(&relay, &peer, &feed, &mut active, request.params).await),
             other => Err(format!("unknown method `{other}`")),
         };
         peer.reply(id, result).await;
@@ -110,6 +115,29 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
         let _ = active.events.send(Event::Stop).await;
     }
     Ok(())
+}
+
+/// Notifications from the client: a conversation snapshot from a client
+/// that said it sends them; everything else is ignored.
+fn notification(peer: &Peer, feed: &Feed, request: &Request) {
+    let client = peer.client();
+    if request.method == client_source::CONVERSATION && client.feeds_source {
+        feed.apply(&client_label(&client), &request.params);
+    }
+}
+
+/// What a client that feeds its conversation is called in the share.
+fn client_label(client: &Client) -> String {
+    let name = client
+        .name
+        .as_deref()
+        .map(tma_protocol::guest::clean_name)
+        .unwrap_or_default();
+    if name.is_empty() {
+        "agent".into()
+    } else {
+        name
+    }
 }
 
 fn initialize(params: &Value) -> Value {
@@ -133,7 +161,13 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-async fn call(relay: &Route, peer: &Peer, active: &mut Option<Active>, params: Value) -> Value {
+async fn call(
+    relay: &Route,
+    peer: &Peer,
+    feed: &Feed,
+    active: &mut Option<Active>,
+    params: Value,
+) -> Value {
     if active
         .as_ref()
         .is_some_and(|share| share.task.is_finished())
@@ -157,7 +191,7 @@ async fn call(relay: &Route, peer: &Peer, active: &mut Option<Active>, params: V
                 Ok(args) => args,
                 Err(error) => return error_result(format!("bad arguments: {error}")),
             };
-            match create(relay, peer, args).await {
+            match create(relay, peer, feed, args).await {
                 Ok(share) => {
                     let approvals = approvals(share.kind, share.elicits, share.pane);
                     let text = format!(
@@ -304,13 +338,21 @@ fn approvals(kind: Kind, elicits: bool, pane: bool) -> &'static str {
     }
 }
 
-async fn create(relay: &Route, peer: &Peer, args: CreateArgs) -> anyhow::Result<Active> {
+async fn create(
+    relay: &Route,
+    peer: &Peer,
+    feed: &Feed,
+    args: CreateArgs,
+) -> anyhow::Result<Active> {
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
     let client = peer.client();
     let context = Context {
         client_version: client.version.clone(),
         notifications: peer.sender(),
+        client_feed: client
+            .feeds_source
+            .then(|| feed.connect(peer.clone(), client_label(&client))),
     };
     let source = Source::detect(&context).await?;
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;

@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use tma_protocol::{Input, Key};
 
-use crate::{channel::Channel, inbox::Inbox, opencode::Opencode, pane::Pane, sheprd::SheprdChat};
+use crate::{
+    channel::Channel, client_source::ClientPrompts, inbox::Inbox, opencode::Opencode, pane::Pane,
+    sheprd::SheprdChat,
+};
 
 /// TUIs such as Claude Code treat text and Enter arriving together as a
 /// paste, so Enter goes separately after a short pause.
@@ -22,6 +25,9 @@ pub(crate) enum Sink {
     Channel(Channel),
     /// An opencode session, through its server: prompts only.
     Opencode(Opencode),
+    /// A harness that feeds tma its conversation (the pi extension), over
+    /// the MCP connection: prompts only.
+    Client(ClientPrompts),
     /// Approved messages the agent reads itself, for harnesses that cannot
     /// take prompts: prompts only. Never a way around approval.
     Inbox(Inbox),
@@ -42,7 +48,11 @@ impl Sink {
     pub(crate) fn accepts(&self, input: &Input) -> bool {
         match self {
             Self::Pty(_) | Self::Pane(_) => true,
-            Self::Sheprd(_) | Self::Channel(_) | Self::Opencode(_) | Self::Inbox(_) => {
+            Self::Sheprd(_)
+            | Self::Channel(_)
+            | Self::Opencode(_)
+            | Self::Client(_)
+            | Self::Inbox(_) => {
                 matches!(input, Input::Prompt { .. })
             },
         }
@@ -56,6 +66,7 @@ impl Sink {
             Self::Sheprd(_) => "sent to this Sheprd chat as prompts",
             Self::Channel(_) => "pushed into this Claude Code session as tma channel messages",
             Self::Opencode(_) => "queued into this opencode session as prompts",
+            Self::Client(_) => "queued into this session as prompts by its tma extension",
             Self::Inbox(_) => {
                 "kept in share_inbox once the user approves it, until you read it (share_wait \
                  waits for it)"
@@ -68,11 +79,19 @@ impl Sink {
             (Self::Sheprd(chat), Input::Prompt { text }) => return chat.prompt(text).await,
             (Self::Channel(channel), Input::Prompt { text }) => return channel.prompt(text).await,
             (Self::Opencode(session), Input::Prompt { text }) => return session.prompt(text).await,
+            (Self::Client(client), Input::Prompt { text }) => return client.prompt(text).await,
             (Self::Inbox(inbox), Input::Prompt { text }) => {
                 inbox.push(text.clone());
                 return Ok(());
             },
-            (Self::Sheprd(_) | Self::Channel(_) | Self::Opencode(_) | Self::Inbox(_), _) => {
+            (
+                Self::Sheprd(_)
+                | Self::Channel(_)
+                | Self::Opencode(_)
+                | Self::Client(_)
+                | Self::Inbox(_),
+                _,
+            ) => {
                 anyhow::bail!("prompts only")
             },
             (Self::Pty(_) | Self::Pane(_), _) => {},
@@ -92,7 +111,11 @@ impl Sink {
         match self {
             Self::Pty(tx) => Ok(tx.send(text.as_bytes().to_vec())?),
             Self::Pane(pane) => pane.send_text(text).await,
-            Self::Sheprd(_) | Self::Channel(_) | Self::Opencode(_) | Self::Inbox(_) => {
+            Self::Sheprd(_)
+            | Self::Channel(_)
+            | Self::Opencode(_)
+            | Self::Client(_)
+            | Self::Inbox(_) => {
                 anyhow::bail!("prompts only")
             },
         }
@@ -105,7 +128,11 @@ impl Sink {
                 Ok(tx.send(bytes)?)
             },
             Self::Pane(pane) => pane.send_keys(keys).await,
-            Self::Sheprd(_) | Self::Channel(_) | Self::Opencode(_) | Self::Inbox(_) => {
+            Self::Sheprd(_)
+            | Self::Channel(_)
+            | Self::Opencode(_)
+            | Self::Client(_)
+            | Self::Inbox(_) => {
                 anyhow::bail!("prompts only")
             },
         }

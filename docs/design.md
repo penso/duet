@@ -100,7 +100,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
 ### Sharing from an existing session
 
 1. `tma install` registers `tma mcp` (stdio) in each installed harness:
-   Claude Code, Codex, opencode, Gemini CLI. Every session then has
+   Claude Code, Codex, opencode, Gemini CLI, and pi through an extension
+   (see [pi](#pi)). Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
    `share_wait`, `share_post`, `share_audit`, plus a `/tma` slash command
    per harness.
@@ -108,6 +109,10 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    when it decides to. The harness's own tool approval is the human check;
    `tma install` must not auto-allow it.
 3. `tma mcp` runs as the agent's child, so it finds the session to share:
+   - **client**: a client that declared `experimental["tma/source"]` in
+     `initialize` sends its own conversation, and takes guest prompts
+     back (`crates/cli/src/client_source.rs`). This comes first, since the
+     client says so itself; the pi extension is the one client today.
    - **screen**: the terminal multiplexer pane it runs in (`TMUX_PANE`,
      Herdr/Sheprd pane, Zellij), read and typed into through that
      multiplexer's API. A plain terminal cannot be captured from outside.
@@ -157,6 +162,7 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
 | `tma share` PTY    | yes  | yes   | started under tma  |
 | Multiplexer pane   | yes  | yes   | tmux, Herdr, ...   |
 | Harness transcript | yes  | some  | nothing (Claude Code writes need its channel loaded; Codex uses the inbox) |
+| Client-fed (pi)    | yes  | prompts | the tma extension |
 | ACP proxy          | yes  | yes   | ACP-capable client |
 
 ## Permission modes
@@ -297,7 +303,8 @@ they already are:
 
 - **opencode**: a toast shows (`shows: true`), its prompt box asks;
   both through opencode's local server, next to `opencode.rs`.
-- **pi**: a pi extension that shows and answers tma's questions.
+- **pi**: done as a client of `tma mcp` (see [pi](#pi)): its extension
+  answers elicitation forms with a pi dialog, so pi needs no surface here.
 - **Claude Code channels** deliver to the model, not the person, so they
   stay a sink and never a surface; Claude Code's elicitation dialog is the
   surface there.
@@ -305,6 +312,42 @@ they already are:
 A surface must report `reach` honestly (`shows` only if the person sees the
 note without acting), take text already safe to print and show it whole or
 answer `Unavailable`, and answer within the relay's two minutes.
+
+## pi
+
+pi has extensions but no MCP elicitation, so the extension `tma install
+--harness pi` writes (`crates/cli/assets/pi/tma.ts`, to
+`<PI_CODING_AGENT_DIR or ~/.pi/agent>/extensions/tma.ts`, with the tma
+binary's path and `--relay` filled in) runs `tma mcp` as its own child
+over stdio and is its MCP client. The share lives as long as that child,
+which the extension starts at `session_start` and ends at
+`session_shutdown`.
+
+- **Source**: it declares `experimental["tma/source"]` and form
+  elicitation. While shared, it sends `notifications/tma/conversation`, a
+  whole snapshot of the current branch (person, agent text, tool calls with
+  their status, compactions; never reasoning) as `{ items, status }`, at
+  most 80 entries, settled for 250 ms after pi's message, tool, and agent
+  events. tma renders it with `conversation`, like every other source,
+  so its bounds and cleaning apply.
+- **Delivery**: approved prompts come back as a `tma/prompt` request with
+  the text framed as a guest's; the extension queues it with
+  `pi.sendUserMessage` (as a follow-up while the agent works, never with
+  command expansion) and answers `{ "delivered": true }`; anything else
+  counts as not delivered. Guests then read it as `Guest via tma`.
+- **Questions**: `elicitation/create` becomes a pi `select` dialog with
+  the whole message and **No, refuse** preselected. pi's `confirm`
+  preselects Yes, so an Enter meant for the editor would approve; here it
+  refuses. Questions show one at a time; one not answered within 100 s
+  (under tma's 110) closes and answers an error, which tma treats as
+  nobody there. Notes (`notifications/message`) become notifications, and
+  the footer shows `tma: shared (<mode>)`. Notes do not count as showing,
+  so auto mode asks for every prompt, as with any elicitation client.
+- **Tools**: `tools/list` is registered as pi tools, minus `share_inbox`,
+  `share_wait`, and `share_post`, which this share does not need. pi has no
+  tool approval of its own, so the extension asks before the model's
+  `share` runs; the other tools only read or reduce access. `/tma ...` is
+  the person's own command and calls the tools directly.
 
 ## Guest MCP tools
 

@@ -366,6 +366,9 @@ struct HostAgent {
     asked: VecDeque<String>,
     /// `notifications/message` texts.
     notes: Vec<String>,
+    /// Guest prompts tma handed over with `tma/prompt` (a client that
+    /// feeds its own conversation, like the pi extension).
+    prompts: Vec<String>,
 }
 
 impl HostAgent {
@@ -385,6 +388,7 @@ impl HostAgent {
             answer: json!({ "action": "decline" }),
             asked: VecDeque::new(),
             notes: Vec::new(),
+            prompts: Vec::new(),
         })
     }
 
@@ -395,9 +399,13 @@ impl HostAgent {
         } else {
             json!({})
         };
+        self.initialize_as("e2e-harness", capabilities).await
+    }
+
+    async fn initialize_as(&mut self, name: &str, capabilities: Value) -> Result<Value> {
         let params = json!({
             "protocolVersion": "2025-06-18",
-            "clientInfo": { "name": "e2e-harness", "version": "1.0.0" },
+            "clientInfo": { "name": name, "version": "1.0.0" },
             "capabilities": capabilities,
         });
         self.rpc("initialize", params).await
@@ -433,6 +441,14 @@ impl HostAgent {
                 Some("notifications/message") => {
                     let text = message["params"]["data"].as_str().unwrap_or_default();
                     self.notes.push(text.to_owned());
+                },
+                Some("tma/prompt") => {
+                    let text = message["params"]["text"].as_str().unwrap_or_default();
+                    self.prompts.push(text.to_owned());
+                    let reply = json!({
+                        "jsonrpc": "2.0", "id": message["id"], "result": { "delivered": true },
+                    });
+                    self.send(&reply).await?;
                 },
                 Some(_) => {},
                 None => {
@@ -657,6 +673,84 @@ async fn a_harness_that_cannot_ask_refuses_guest_input() -> Result {
     assert!(host.asked.is_empty());
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
     assert_eq!(inbox, "No guest messages.");
+    Ok(())
+}
+
+/// A harness that feeds tma its own conversation, as the pi extension
+/// does: guests read it, and approved prompts go back to the harness.
+#[tokio::test]
+async fn a_client_fed_conversation_is_shared_and_takes_prompts() -> Result {
+    let relay = relay().await?;
+    let mut host = HostAgent::start(&relay).await?;
+    host.initialize_as(
+        "pi",
+        json!({ "elicitation": { "form": {} }, "experimental": { "tma/source": {} } }),
+    )
+    .await?;
+    let snapshot = |text: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tma/conversation",
+            "params": {
+                "status": "idle",
+                "items": [
+                    { "type": "person", "text": "fix the flaky test" },
+                    { "type": "tool", "id": "t1", "status": "done", "title": "bash: cargo test" },
+                    { "type": "agent", "text": text },
+                ],
+            },
+        })
+    };
+    host.send(&snapshot("Looking at it.")).await?;
+    let (text, is_error) = host.call("share", json!({ "mode": "ask" })).await?;
+    assert!(!is_error, "{text}");
+    assert!(!text.contains("share_post"), "{text}");
+    assert!(text.contains("by its tma extension"), "{text}");
+    let link = join_link(&text).ok_or_else(|| format!("no link in {text}"))?;
+    let guest = Guest::join(&link).await?;
+    let read = guest
+        .read_until("read_conversation", "### pi\nLooking at it.")
+        .await?;
+    assert!(read.contains("- [done] bash: cargo test"), "{read}");
+
+    // Updates reach guests as the harness sends them.
+    host.send(&snapshot("Fixed: a race in the setup.")).await?;
+    guest
+        .read_until("read_conversation", "Fixed: a race in the setup.")
+        .await?;
+
+    // The person is asked first; then the harness gets the prompt, framed.
+    host.answer = json!({ "action": "accept", "content": { "allow": true } });
+    let call = guest_calls(
+        &link,
+        "send_prompt",
+        json!({ "text": "add a regression test" }),
+    );
+    let (sent, is_error) = serve_until_done(&mut host, call).await?;
+    assert!(!is_error, "{sent}");
+    assert!(
+        host.asked
+            .pop_front()
+            .unwrap_or_default()
+            .contains("asks: add a regression test"),
+        "{:?}",
+        host.asked
+    );
+    let prompt = host.prompts.pop().unwrap_or_default();
+    assert!(
+        prompt.starts_with("[A guest of this shared session"),
+        "{prompt}"
+    );
+    assert!(prompt.ends_with("add a regression test"), "{prompt}");
+
+    // A no delivers nothing.
+    host.answer = json!({ "action": "decline" });
+    let call = guest_calls(&link, "send_prompt", json!({ "text": "push to main" }));
+    let (refused, is_error) = serve_until_done(&mut host, call).await?;
+    assert!(is_error && refused.contains("denied"), "{refused}");
+    assert!(host.prompts.is_empty(), "{:?}", host.prompts);
+    let (inbox, _) = host.call("share_inbox", json!({})).await?;
+    assert!(inbox.starts_with("No inbox"), "{inbox}");
     Ok(())
 }
 
