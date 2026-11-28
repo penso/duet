@@ -145,22 +145,26 @@ fn ago(secs: u64) -> String {
 /// The one guest `query` names: an id, or else a name, ignoring case.
 pub(crate) fn find<'a>(guests: &'a [GuestStatus], query: &str) -> Result<&'a Guest, String> {
     let query = query.trim();
-    if let Some(status) = guests.iter().find(|status| status.guest.id == query) {
-        return Ok(&status.guest);
-    }
-    let named: Vec<&Guest> = guests
+    // A guest may name itself after another's id: then neither wins.
+    let matching: Vec<&Guest> = guests
         .iter()
         .map(|status| &status.guest)
-        .filter(|guest| guest.name.eq_ignore_ascii_case(query))
+        .filter(|guest| guest.id == query || guest.name.eq_ignore_ascii_case(query))
         .collect();
-    match named.as_slice() {
-        [guest] => Ok(guest),
-        [] => Err(format!(
+    let by_id = matching.iter().find(|guest| guest.id == query);
+    match (matching.as_slice(), by_id) {
+        ([guest], _) => Ok(guest),
+        ([], _) => Err(format!(
             "No guest is named `{}`.\n{}",
             escaped(query),
             describe_list(guests)
         )),
-        _ => Err(format!(
+        (_, Some(_)) => Err(format!(
+            "`{}` is one guest's id and another's name: say the id of the one to kick.\n{}",
+            escaped(query),
+            describe_list(guests)
+        )),
+        (_, None) => Err(format!(
             "Several guests are named `{}`: kick one by id.\n{}",
             escaped(query),
             describe_list(guests)
@@ -233,6 +237,10 @@ mod tests {
         assert_eq!(find(&guests, " g3 ").map(|g| g.id.as_str()), Ok("g3"));
         assert!(find(&guests, "bo").is_err_and(|e| e.contains("by id")));
         assert!(find(&guests, "cy").is_err_and(|e| e.contains("No guest")));
+        // g3 names itself after g1's id: "g1" names neither.
+        let spoof = [status("g1", "Alex"), status("g3", "G1")];
+        assert!(find(&spoof, "g1").is_err_and(|e| e.contains("another's name")));
+        assert_eq!(find(&spoof, "g3").map(|g| g.id.as_str()), Ok("g3"));
     }
 
     #[test]
