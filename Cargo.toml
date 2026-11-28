@@ -33,8 +33,9 @@ getrandom          = "0.4.3"
 hex                = "0.4.3"
 portable-pty       = "0.9.0"
 reqwest            = { version = "0.13.5", default-features = false, features = ["json"] }
+secrecy            = "0.10.3"
 sha2               = "0.11.2"
-tokio              = { version = "1.54.1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio              = { version = "1.54.1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite  = "0.30.0"
 tracing            = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

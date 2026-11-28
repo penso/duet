@@ -1,27 +1,49 @@
-//! What `tma mcp` shares, found without configuration, best first:
+//! What `tma mcp` shares, found without configuration. Detection runs in
+//! this order and the first match wins:
 //!
 //! 1. a Sheprd chat (`SHEPRD_CHAT_ENDPOINT`): its conversation, and guest
 //!    prompts delivered into it;
 //! 2. a tmux or Herdr pane: its screen, and guest input typed into it;
-//! 3. anything else: an inbox the agent reads with `share_inbox`, and a
+//! 3. the harness that started `tma mcp`, found from the process tree:
+//!    - Claude Code: its live JSONL transcript; prompts go through tma's
+//!      channel when the session loads it, else to the inbox;
+//!    - Codex: its live rollout JSONL; prompts go to the inbox;
+//!    - opencode: its session through opencode's local server, which also
+//!      takes the prompts;
+//! 4. anything else: an inbox the agent reads with `share_inbox`, and a
 //!    conversation the agent writes with `share_post`.
+//!
+//! A harness whose session cannot be found falls through to the next step.
 
 use std::time::Duration;
 
+use serde_json::Value;
 use tma_protocol::wire::{TermSize, View};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
+    channel::{self, Channel},
+    harness::{self, Harness},
     host::Event,
     inbox::Inbox,
+    opencode::Opencode,
     pane::{self, Pane},
     sheprd::{self, SheprdChat},
     sink::Sink,
+    transcript::{self, claude::Claude, codex::Codex},
 };
 
 const SCREEN_POLL: Duration = Duration::from_millis(500);
 const SIZE_POLL_EVERY: u32 = 4;
 const CONVERSATION_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
+
+/// What `tma mcp` knows about the client that started it.
+pub(crate) struct Context {
+    /// `clientInfo.version` from `initialize`.
+    pub(crate) client_version: Option<String>,
+    /// Notifications to write to the client, for Claude Code channels.
+    pub(crate) notifications: mpsc::Sender<Value>,
+}
 
 /// A source ready to share.
 pub(crate) struct Source {
@@ -30,6 +52,8 @@ pub(crate) struct Source {
     pub(crate) view: View,
     pub(crate) size: TermSize,
     pub(crate) sink: Sink,
+    /// What guests read, for `share_status`.
+    reading: String,
     feed: Feed,
 }
 
@@ -37,31 +61,20 @@ pub(crate) struct Source {
 pub(crate) enum Kind {
     SheprdChat,
     Pane,
+    Transcript,
     Inbox,
-}
-
-impl Kind {
-    pub(crate) fn describe(self) -> &'static str {
-        match self {
-            Self::SheprdChat => "this Sheprd chat's conversation",
-            Self::Pane => "this terminal pane's screen",
-            Self::Inbox => {
-                "what you post with share_post; guests' messages arrive in share_inbox; wait for them with share_wait"
-            },
-        }
-    }
 }
 
 /// How the relay learns what the source shows.
 enum Feed {
-    Conversation(tokio::sync::watch::Receiver<String>),
+    Conversation(watch::Receiver<String>),
     Screen(Pane),
     /// The agent posts with `share_post`.
     Posts,
 }
 
 impl Source {
-    pub(crate) async fn detect() -> anyhow::Result<Self> {
+    pub(crate) async fn detect(context: &Context) -> anyhow::Result<Self> {
         Ok(match find().await {
             Found::Sheprd(id) => {
                 let connected = SheprdChat::connect(&id)?;
@@ -71,6 +84,7 @@ impl Source {
                     view: View::Conversation,
                     size: CONVERSATION_SIZE,
                     sink: Sink::Sheprd(connected.chat),
+                    reading: "this Sheprd chat's conversation".into(),
                     feed: Feed::Conversation(connected.conversation),
                 }
             },
@@ -82,18 +96,79 @@ impl Source {
                     view: View::Screen,
                     size,
                     sink: Sink::Pane(found.pane.clone()),
+                    reading: "this terminal pane's screen".into(),
                     feed: Feed::Screen(found.pane),
                 }
             },
-            Found::Inbox => Self {
-                kind: Kind::Inbox,
-                label: parent_name().unwrap_or_else(|| "agent".into()),
-                view: View::Conversation,
-                size: CONVERSATION_SIZE,
-                sink: Sink::Inbox(Inbox::default()),
-                feed: Feed::Posts,
+            Found::Harness(found) => match Self::harness(&found, context).await {
+                Some(source) => source,
+                None => Self::inbox_source(),
             },
+            Found::Inbox => Self::inbox_source(),
         })
+    }
+
+    fn inbox_source() -> Self {
+        Self {
+            kind: Kind::Inbox,
+            label: harness::parent_name().unwrap_or_else(|| "agent".into()),
+            view: View::Conversation,
+            size: CONVERSATION_SIZE,
+            sink: Sink::Inbox(Inbox::default()),
+            reading: "what you post with share_post".into(),
+            feed: Feed::Posts,
+        }
+    }
+
+    /// The session of the harness that started `tma mcp`, if it is found.
+    async fn harness(found: &harness::Found, context: &Context) -> Option<Self> {
+        let cwd = std::env::current_dir().ok()?;
+        let name = found.harness.name();
+        let transcript = |following: transcript::Following, sink: Sink| Self {
+            kind: Kind::Transcript,
+            label: name.into(),
+            view: View::Conversation,
+            size: CONVERSATION_SIZE,
+            sink,
+            reading: format!("{name}'s live transcript ({})", following.path.display()),
+            feed: Feed::Conversation(following.conversation),
+        };
+        match found.harness {
+            Harness::ClaudeCode => {
+                let following = transcript::follow(Claude::new(found.pid, cwd)?, name)?;
+                let sink = if channel::enabled(&found.args, context.client_version.as_deref()) {
+                    Sink::Channel(Channel::new(context.notifications.clone()))
+                } else {
+                    Sink::Inbox(Inbox::default())
+                };
+                Some(transcript(following, sink))
+            },
+            Harness::Codex => {
+                let following = transcript::follow(Codex::new(cwd)?, name)?;
+                Some(transcript(following, Sink::Inbox(Inbox::default())))
+            },
+            Harness::Opencode => {
+                let connected = Opencode::connect(&cwd.to_string_lossy()).await.ok()?;
+                Some(Self {
+                    kind: Kind::Transcript,
+                    label: name.into(),
+                    view: View::Conversation,
+                    size: CONVERSATION_SIZE,
+                    sink: Sink::Opencode(connected.session),
+                    reading: "this opencode session, through opencode's local server".into(),
+                    feed: Feed::Conversation(connected.conversation),
+                })
+            },
+        }
+    }
+
+    /// How reading and writing work for this share, in one line.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "guests read {}; approved guest input is {}",
+            self.reading,
+            self.sink.describe()
+        )
     }
 
     pub(crate) fn inbox(&self) -> Option<Inbox> {
@@ -122,6 +197,9 @@ impl Source {
 pub(crate) enum Found {
     Sheprd(sheprd_chat_protocol::EndpointId),
     Pane(pane::Found),
+    /// The harness that started this process; its session is looked up
+    /// when sharing, and the inbox is used if it is not found.
+    Harness(harness::Found),
     Inbox,
 }
 
@@ -129,31 +207,40 @@ pub(crate) async fn find() -> Found {
     if let Some(id) = sheprd::endpoint() {
         return Found::Sheprd(id);
     }
-    match Pane::current().await {
-        Ok(found) => Found::Pane(found),
-        Err(_) => Found::Inbox,
+    if let Ok(found) = Pane::current().await {
+        return Found::Pane(found);
+    }
+    match harness::detect() {
+        Some(found) => Found::Harness(found),
+        None => Found::Inbox,
     }
 }
 
-/// The name of the program that started `tma mcp`: the agent's harness.
-fn parent_name() -> Option<String> {
-    let parent = std::os::unix::process::parent_id().to_string();
-    let output = std::process::Command::new("ps")
-        .args(["-o", "comm=", "-p", &parent])
-        .output()
-        .ok()?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let name = std::path::Path::new(&path)
-        .file_name()?
-        .to_string_lossy()
-        .into_owned();
-    (!name.is_empty()).then_some(name)
+/// What sharing the session of `found` would do, without looking for it.
+pub(crate) fn harness_plan(found: &harness::Found) -> String {
+    let writes = match found.harness {
+        Harness::ClaudeCode if channel::enabled(&found.args, Some("999")) => {
+            "guest prompts through tma's channel"
+        },
+        Harness::ClaudeCode => {
+            "guest prompts wait in share_inbox (start Claude Code with \
+             `--dangerously-load-development-channels server:tma` to take them directly)"
+        },
+        Harness::Codex => "guest prompts wait in share_inbox",
+        Harness::Opencode => "guest prompts queued into the session",
+    };
+    let reads = match found.harness {
+        Harness::Opencode => "its session, through opencode's local server",
+        Harness::ClaudeCode | Harness::Codex => "its live transcript",
+    };
+    format!(
+        "{}'s own session (pid {}): {reads}; {writes}; the inbox if it is not found",
+        found.harness.name(),
+        found.pid
+    )
 }
 
-async fn follow_conversation(
-    mut updates: tokio::sync::watch::Receiver<String>,
-    events: mpsc::Sender<Event>,
-) {
+async fn follow_conversation(mut updates: watch::Receiver<String>, events: mpsc::Sender<Event>) {
     loop {
         let text = updates.borrow_and_update().clone();
         if events.send(Event::Conversation(text)).await.is_err() || updates.changed().await.is_err()

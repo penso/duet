@@ -113,11 +113,28 @@ Alex"*: the agent calls tma's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/tma status`,
 `/tma stop`, and `/tma inbox` do what they say.
 
-tma finds what to share by itself: a Sheprd chat's live conversation, a
-tmux or Herdr pane's screen (with a `tma approve` pane opened below the
-agent), or, anywhere else, what the agent posts, with guests' messages
-waiting in its inbox. Without a relay running, it starts one on this
-machine.
+tma finds what to share by itself, first match wins, and `/tma status`
+says how guests read and write:
+
+| Where the agent runs | Guests read | Approved guest prompts |
+|---|---|---|
+| Sheprd chat | the chat's conversation | sent to the chat |
+| tmux or Herdr pane | the pane's screen | typed into the pane (approvals in a `tma approve` pane below) |
+| Claude Code, any terminal | its live transcript | its session, through tma's channel when loaded; else the inbox |
+| Codex, any terminal | its live transcript | the inbox |
+| opencode, any terminal | its session, through opencode's local server | queued into the session |
+| anything else | what the agent posts with `share_post` | the inbox |
+
+Transcripts show prompts, answers, and tool calls, never the agent's
+private reasoning. Claude Code takes guest prompts directly only when
+started with tma's channel loaded (a research preview, Claude Code 2.1.80
+or later):
+
+```bash
+claude --dangerously-load-development-channels server:tma
+```
+
+Without a relay running, `share` starts one on this machine.
 
 ## How it works
 
@@ -216,9 +233,10 @@ and opencode as guests:
 - [x] Permission modes, approval bar, live mode switching
 - [x] `tma mcp` + `tma install`: any agent shares itself, `/tma share`
 - [x] Sheprd chats, tmux and Herdr panes, or any terminal (inbox fallback)
+- [x] Claude Code, Codex, and opencode transcripts in any terminal
 - [ ] End-to-end encrypted transport over Sheprd's relay
 - [ ] A public relay
-- [ ] Sharing a session in a plain terminal (from the harness's transcript)
+- [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
 - [ ] `tma join` and a web viewer for humans; revoking a single guest
 

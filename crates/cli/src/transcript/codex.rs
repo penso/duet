@@ -1,0 +1,245 @@
+//! Codex's transcript: `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl`.
+//!
+//! Codex does not say which rollout a process writes, so the session is
+//! the newest rollout of the last few days whose `session_meta` names this
+//! working directory.
+
+use std::{
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
+
+use serde_json::Value;
+
+use super::{Format, content_text, tool_title};
+use crate::conversation::{Conversation, Item, Status, ToolStatus};
+
+/// Day directories searched, newest first.
+const DAYS_SEARCHED: usize = 3;
+
+/// Bytes of a rollout's first line read to learn its directory.
+const MAX_META_BYTES: u64 = 1 << 20;
+
+pub(crate) struct Codex {
+    sessions: PathBuf,
+    cwd: PathBuf,
+    /// The last message pushed, so one reported twice shows once.
+    last: Option<Item>,
+    /// Set once a rollout is found. Codex does not say which rollout is
+    /// its own, so the share never moves to another one, which could be
+    /// another session in the same directory.
+    located: bool,
+}
+
+impl Codex {
+    pub(crate) fn new(cwd: PathBuf) -> Option<Self> {
+        let home = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")))?;
+        Some(Self {
+            sessions: home.join("sessions"),
+            cwd,
+            last: None,
+            located: false,
+        })
+    }
+
+    fn push(&mut self, item: Item, conversation: &mut Conversation) {
+        if self.last.as_ref() == Some(&item) {
+            return;
+        }
+        self.last = Some(item.clone());
+        conversation.push(item);
+    }
+}
+
+/// Subdirectories of `dir`, newest name first (names are zero-padded).
+fn children_desc(dir: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort_by(|a, b| b.cmp(a));
+    dirs
+}
+
+/// The working directory a rollout's first record names.
+fn rollout_cwd(path: &Path) -> Option<PathBuf> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    BufReader::new(file.take(MAX_META_BYTES))
+        .read_line(&mut line)
+        .ok()?;
+    let meta: Value = serde_json::from_str(&line).ok()?;
+    (meta["type"] == "session_meta").then_some(())?;
+    meta["payload"]["cwd"].as_str().map(PathBuf::from)
+}
+
+impl Format for Codex {
+    fn locate(&mut self) -> Option<PathBuf> {
+        if std::mem::replace(&mut self.located, true) {
+            return None;
+        }
+        let days = children_desc(&self.sessions)
+            .iter()
+            .flat_map(|year| children_desc(year))
+            .flat_map(|month| children_desc(&month))
+            .take(DAYS_SEARCHED)
+            .collect::<Vec<_>>();
+        days.iter()
+            .flat_map(|day| std::fs::read_dir(day).into_iter().flatten())
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("rollout-") && name.ends_with(".jsonl")
+            })
+            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .filter(|(_, path)| rollout_cwd(path).is_some_and(|cwd| cwd == self.cwd))
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, path)| path)
+    }
+
+    fn apply(&mut self, record: &Value, conversation: &mut Conversation) {
+        if record["type"] != "event_msg" {
+            return;
+        }
+        let payload = &record["payload"];
+        match payload["type"].as_str() {
+            Some("task_started") => conversation.status = Some(Status::Working),
+            Some("task_complete" | "turn_aborted") => conversation.status = Some(Status::Idle),
+            // Older Codex versions.
+            Some("user_message") => {
+                let text = payload["message"].as_str().unwrap_or_default().to_owned();
+                self.push(Item::Person(text), conversation);
+            },
+            Some("agent_message") => {
+                let text = payload["message"].as_str().unwrap_or_default().to_owned();
+                self.push(Item::Agent(text), conversation);
+            },
+            Some("exec_command_end") => {
+                let failed = payload["exit_code"].as_i64().is_some_and(|code| code != 0);
+                let item = command(&payload["command"], failed);
+                self.push(item, conversation);
+            },
+            Some("item_completed") => self.item(&payload["item"], conversation),
+            _ => {},
+        }
+    }
+}
+
+impl Codex {
+    fn item(&mut self, item: &Value, conversation: &mut Conversation) {
+        let pushed = match item["type"].as_str() {
+            Some("UserMessage") => Item::Person(content_text(&item["content"])),
+            Some("AgentMessage") => Item::Agent(content_text(&item["content"])),
+            Some("CommandExecution") => {
+                let failed = item["status"] == "failed"
+                    || item["exit_code"].as_i64().is_some_and(|code| code != 0);
+                command(&item["command"], failed)
+            },
+            // Reasoning stays private; other items are skipped.
+            _ => return,
+        };
+        self.push(pushed, conversation);
+    }
+}
+
+/// A finished shell command, shown without the `zsh -lc` wrapper.
+fn command(argv: &Value, failed: bool) -> Item {
+    let command = match argv.as_array().map(Vec::as_slice) {
+        Some([shell, flag, script])
+            if flag.as_str().is_some_and(|f| f.starts_with('-'))
+                && shell.as_str().is_some_and(|s| s.ends_with("sh")) =>
+        {
+            script.clone()
+        },
+        _ => argv.clone(),
+    };
+    Item::Tool {
+        id: None,
+        status: if failed {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Done
+        },
+        title: tool_title("shell", &serde_json::json!({ "command": command })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::replay;
+
+    const FIXTURE: &str = include_str!("fixtures/codex.jsonl");
+
+    #[test]
+    fn renders_a_codex_session() {
+        let mut codex = Codex {
+            sessions: PathBuf::from("/nonexistent"),
+            cwd: PathBuf::from("/repo"),
+            last: None,
+            located: false,
+        };
+        let text = replay(&mut codex, "Codex", FIXTURE).render();
+        let expected = "### Person\nfix the flaky test\n\n\
+            ### Codex\nLooking at the test first.\n\n\
+            - [done] shell: cargo test -p app flaky\n\
+            - [failed] shell: false\n\
+            ### Codex\nFixed: the test waited on a timer.\n\n\
+            ### Person\nthanks\n\n\
+            \n(agent is idle, waiting for a prompt)\n";
+        assert_eq!(text, expected);
+        assert!(!text.contains("private reasoning"));
+        assert!(!text.contains("AGENTS.md"));
+    }
+
+    #[test]
+    fn finds_the_newest_rollout_of_this_directory() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("tma-codex-{}", std::process::id()));
+        let day = root.join("2026/11/27");
+        std::fs::create_dir_all(&day)?;
+        std::fs::create_dir_all(root.join("2026/11/20"))?;
+        let meta = |cwd: &str| {
+            format!(r#"{{"type":"session_meta","payload":{{"id":"x","cwd":"{cwd}"}}}}"#) + "\n"
+        };
+        std::fs::write(day.join("rollout-a.jsonl"), meta("/repo"))?;
+        std::fs::write(day.join("rollout-b.jsonl"), meta("/other"))?;
+        std::fs::write(day.join("notes.txt"), meta("/repo"))?;
+        let mut codex = Codex {
+            sessions: root.clone(),
+            cwd: PathBuf::from("/repo"),
+            last: None,
+            located: false,
+        };
+        assert_eq!(codex.locate(), Some(day.join("rollout-a.jsonl")));
+        std::fs::write(day.join("rollout-c.jsonl"), meta("/repo"))?;
+        assert_eq!(codex.locate(), None, "a found rollout is kept");
+        std::fs::remove_dir_all(root)
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    use crate::transcript::replay;
+
+    /// Renders the newest Codex rollout of `TMA_CODEX_DIR` on this machine.
+    #[test]
+    #[ignore = "needs Codex sessions on this machine"]
+    fn renders_a_live_rollout() -> anyhow::Result<()> {
+        let dir = std::env::var("TMA_CODEX_DIR")?;
+        let mut codex = Codex::new(PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
+        let path = codex
+            .locate()
+            .ok_or_else(|| anyhow::anyhow!("no rollout"))?;
+        let text = replay(&mut codex, "Codex", &std::fs::read_to_string(path)?).render();
+        println!("{text}");
+        assert!(text.contains("### "));
+        Ok(())
+    }
+}

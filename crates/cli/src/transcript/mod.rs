@@ -1,0 +1,182 @@
+//! A harness's own session log as a share source: the JSONL transcripts
+//! Claude Code and Codex write while they run, followed live.
+//!
+//! Formats change between harness versions, so readers take what they
+//! recognise and skip every other record; nothing here fails on content.
+
+pub(crate) mod claude;
+pub(crate) mod codex;
+mod tail;
+
+use std::{path::PathBuf, time::Duration};
+
+use serde_json::Value;
+use tokio::sync::watch;
+
+use crate::conversation::Conversation;
+
+/// How often the transcript is read for new records.
+const POLL: Duration = Duration::from_millis(700);
+
+/// Polls between checks that the session still writes the same file
+/// (Claude Code starts a new one on `/clear`).
+const LOCATE_EVERY: u32 = 8;
+
+/// One harness's transcript format.
+pub(crate) trait Format: Send + 'static {
+    /// The transcript file this session writes now. Called again while
+    /// following; `None` then keeps the current file.
+    fn locate(&mut self) -> Option<PathBuf>;
+
+    /// Add what one record says to the conversation, if anything.
+    fn apply(&mut self, record: &Value, conversation: &mut Conversation);
+}
+
+/// A transcript being followed.
+pub(crate) struct Following {
+    pub(crate) path: PathBuf,
+    pub(crate) conversation: watch::Receiver<String>,
+}
+
+/// Follow the transcript `format` finds, or `None` when there is none.
+pub(crate) fn follow(mut format: impl Format, agent: &str) -> Option<Following> {
+    let path = format.locate()?;
+    let (updates, conversation) = watch::channel(String::new());
+    let agent = agent.to_owned();
+    let first = path.clone();
+    std::thread::spawn(move || run(format, &agent, first, &updates));
+    Some(Following { path, conversation })
+}
+
+/// Read new records until nobody listens any more.
+fn run(mut format: impl Format, agent: &str, mut path: PathBuf, updates: &watch::Sender<String>) {
+    let mut tail = tail::Tail::open(&path);
+    let mut conversation = Conversation::new(agent);
+    let mut polls = 0_u32;
+    while !updates.is_closed() {
+        polls = polls.wrapping_add(1);
+        if polls.is_multiple_of(LOCATE_EVERY)
+            && let Some(now) = format.locate()
+            && now != path
+        {
+            path = now;
+            tail = tail::Tail::open(&path);
+            conversation = Conversation::new(agent);
+        }
+        for record in tail.read() {
+            format.apply(&record, &mut conversation);
+        }
+        let text = conversation.render();
+        updates.send_if_modified(|current| {
+            let changed = *current != text;
+            if changed {
+                *current = text;
+            }
+            changed
+        });
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The text of a message's content: a string, or the `text` of each
+/// text block in an array (`text`, `input_text`, `output_text`, `Text`).
+pub(crate) fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| {
+                block["type"].as_str().is_some_and(|kind| {
+                    kind.eq_ignore_ascii_case("text") || kind.ends_with("_text")
+                })
+            })
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Characters of a tool's argument shown in its title.
+const MAX_TITLE_ARG: usize = 160;
+
+/// A tool call as one line: its name and its main argument, such as
+/// `Bash: cargo test` or `Read: src/main.rs`.
+pub(crate) fn tool_title(name: &str, input: &Value) -> String {
+    // Some harnesses pass arguments as a JSON string.
+    let parsed;
+    let input = match input.as_str().map(serde_json::from_str::<Value>) {
+        Some(Ok(value)) => {
+            parsed = value;
+            &parsed
+        },
+        _ => input,
+    };
+    let argument = [
+        "command",
+        "cmd",
+        "file_path",
+        "filePath",
+        "path",
+        "pattern",
+        "url",
+        "query",
+        "description",
+    ]
+    .iter()
+    .find_map(|key| match &input[*key] {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    });
+    match argument {
+        Some(argument) => {
+            let line = argument.lines().next().unwrap_or_default();
+            let mut short: String = line.chars().take(MAX_TITLE_ARG).collect();
+            if short.len() < argument.trim_end().len() {
+                short.push('…');
+            }
+            format!("{name}: {short}")
+        },
+        None => name.to_owned(),
+    }
+}
+
+/// Parse a fixture or log as JSONL records, skipping lines that are not
+/// JSON.
+#[cfg(test)]
+pub(crate) fn replay(format: &mut impl Format, agent: &str, jsonl: &str) -> Conversation {
+    let mut conversation = Conversation::new(agent);
+    for line in jsonl.lines() {
+        if let Ok(record) = serde_json::from_str::<Value>(line) {
+            format.apply(&record, &mut conversation);
+        }
+    }
+    conversation
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn content_text_takes_text_blocks_only() {
+        let content = json!([
+            { "type": "text", "text": "one" },
+            { "type": "thinking", "thinking": "private" },
+            { "type": "tool_use", "name": "Bash" },
+            { "type": "output_text", "text": "two" },
+        ]);
+        assert_eq!(content_text(&content), "one\ntwo");
+        assert_eq!(content_text(&json!("plain")), "plain");
+        assert_eq!(content_text(&json!(3)), "");
+    }
+}
