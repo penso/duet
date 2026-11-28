@@ -22,13 +22,14 @@ use crate::{
     channel,
     client_source::{self, Feed},
     elicit::Elicitation,
-    guests,
+    guests, harness,
     host::{self, Event},
     inbox::Inbox,
     invite,
     mcp_peer::{Client, Peer},
-    pane::Pane,
-    source::{Context, Kind, Source},
+    opencode::FormSurface,
+    sink::Sink,
+    source::{self, Context, Kind, Source},
     surface::{ChannelSurface, Supervisor, Surface},
 };
 
@@ -44,10 +45,8 @@ struct Active {
     kind: Kind,
     /// How guests read and write, for `share_status`.
     about: String,
-    /// Whether the client's own dialog asks the person about guest input.
-    elicits: bool,
-    /// Whether a `tma approve` pane can answer guests.
-    pane: bool,
+    /// Where the person sees and answers guest input, for the reply.
+    approvals: &'static str,
     inbox: Option<Inbox>,
     /// The conversation an inbox share shows, written with `share_post`.
     posts: String,
@@ -193,11 +192,11 @@ async fn call(
             };
             match create(relay, peer, feed, args).await {
                 Ok(share) => {
-                    let approvals = approvals(share.kind, share.elicits, share.pane);
                     let text = format!(
-                        "{}\nShared: {}.\n{approvals}\nGive the user this block to send.{}",
+                        "{}\nShared: {}.\n{}\nGive the user this block to send.{}",
                         invite::banner(&share.label, share.mode, share.ttl, &share.link),
                         share.about,
+                        share.approvals,
                         match (share.kind, share.inbox.is_some()) {
                             (Kind::Inbox, _) => {
                                 "\nGuests only see what you post: now call share_post with a \
@@ -312,7 +311,12 @@ async fn call(
 }
 
 /// Where the user sees and answers guest input, for the `share` reply.
-fn approvals(kind: Kind, elicits: bool, pane: bool) -> &'static str {
+fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'static str {
+    if !takes_input {
+        return "This opencode (1.x) cannot show guest input to the user, so guests can read what \
+                you post but not send. opencode 2, or opencode run in a tmux or Herdr pane, can \
+                take guest prompts.";
+    }
     if kind == Kind::SheprdChat {
         return "Guest prompts wait for the user's approval in Sheprd, on desktop and phone; a \
                 `tma approve` pane below this one answers mode requests.";
@@ -361,15 +365,27 @@ async fn create(
     let audit = link.audit.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
-    // The person is asked in the client's own dialog when it has one, then
-    // in a `tma approve` pane beside the agent when it runs in a pane (a
-    // Sheprd chat does too). With neither, guest input is refused.
+    // The person is asked in the harness's own dialog when it has one
+    // (opencode's session forms, else MCP elicitation), then in a
+    // `tma approve` pane beside the agent when it runs in a pane (a Sheprd
+    // chat does too). With none, or a source that cannot show input at
+    // all, guest input is refused.
     let mut surfaces: Vec<Arc<dyn Surface>> = Vec::new();
-    if client.elicitation_form {
-        surfaces.push(Arc::new(Elicitation::new(peer.clone())));
+    if source.takes_input {
+        if let Sink::Opencode(session) = &source.sink {
+            surfaces.push(Arc::new(FormSurface::new(session.clone()).await));
+        }
+        if client.elicitation_form {
+            surfaces.push(Arc::new(Elicitation::new(peer.clone())));
+        }
     }
-    let pane = match Pane::current().await {
-        Ok(found) => {
+    let elicits = surfaces.iter().any(|surface| surface.reach().asks);
+    let person_pane = match source.takes_input {
+        true => source::person_pane(harness::detect().as_ref()).await,
+        false => None,
+    };
+    let pane = match person_pane {
+        Some(found) => {
             let (questions_tx, questions_rx) = mpsc::channel(16);
             let (notes_tx, notes_rx) = mpsc::channel(16);
             let live = Arc::new(AtomicBool::new(false));
@@ -393,7 +409,7 @@ async fn create(
             surfaces.push(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)));
             true
         },
-        Err(_) => false,
+        None => false,
     };
     source.start_feed(events_tx.clone());
     let supervisor = Supervisor::new(surfaces);
@@ -407,8 +423,7 @@ async fn create(
         label: source.label.clone(),
         kind: source.kind,
         about: source.describe(),
-        elicits: client.elicitation_form,
-        pane,
+        approvals: approvals(source.kind, source.takes_input, elicits, pane),
         inbox: source.inbox(),
         posts: String::new(),
         mode,
@@ -451,6 +466,13 @@ fn error_result(text: String) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_1_shares_say_guests_cannot_send() {
+        let text = approvals(Kind::Inbox, false, true, true);
+        assert!(text.contains("guests can read what you post but not send"));
+        assert!(approvals(Kind::Transcript, true, true, false).contains("as a tma question"));
+    }
 
     #[test]
     fn share_takes_a_transport() -> anyhow::Result<()> {

@@ -158,7 +158,8 @@ says how guests read and write:
 | tmux or Herdr pane | the pane's screen | typed into the pane (approvals in a `tma approve` pane below) |
 | Claude Code, any terminal | its live transcript | its session, through tma's channel when loaded; else the inbox |
 | Codex, any terminal | its live transcript | the inbox |
-| opencode, any terminal | its session, through opencode's local server | queued into the session |
+| opencode 2, any terminal | its session, through opencode's local server | queued into the session (asked in opencode's own dialog) |
+| opencode 1 | what the agent posts with `share_post` | none: guests can read but not send |
 | anything else | what the agent posts with `share_post` | the inbox |
 
 Transcripts show prompts, answers, and tool calls, never the agent's
@@ -184,8 +185,10 @@ To try it without installing: `pi -e crates/cli/assets/pi/tma.ts`.
 
 **You always see what guests send, before your agent does.** tma asks in
 your harness itself when it supports MCP elicitation forms (a dialog:
-"guest Bob (codex, g2) via tma asks: ..."), else in the `tma approve` pane
-it opens below in tmux or Herdr. Where it can do neither, guests can read
+"guest Bob (codex, g2) via tma asks: ..."; in opencode 2, a form in the
+shared session, in place of the prompt box, where Enter lets it through
+and Esc refuses), else in the `tma approve` pane it opens below in tmux or
+Herdr. Where it can do neither, guests can read
 but not send. The inbox only holds prompts you approved, for harnesses that
 cannot take them directly.
 
