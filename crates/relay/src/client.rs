@@ -16,6 +16,21 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    /// A guest that reached the host through an end-to-end tunnel: the
+    /// host never learns its address, only the relay does.
+    pub(crate) const TUNNEL: Self = Self {
+        ip: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+
+    /// How the audit log names where a guest came from.
+    pub(crate) fn describe(self) -> String {
+        if self.ip.is_unspecified() {
+            "end-to-end tunnel".to_owned()
+        } else {
+            self.ip.to_string()
+        }
+    }
+
     pub(crate) fn key(self) -> IpKey {
         IpKey::of(self.ip)
     }

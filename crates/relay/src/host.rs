@@ -13,9 +13,6 @@ use tma_protocol::wire::{HostMessage, MAX_FRAME_BYTES, RelayMessage, join_path};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-/// Messages from guests waiting to go out to the host.
-const TO_HOST_QUEUE: usize = 32;
-
 /// Audit entries waiting to go out to the host; more are dropped.
 const AUDIT_QUEUE: usize = 64;
 
@@ -30,7 +27,7 @@ use crate::{
     guard,
     guest::Guests,
     limits::{Bucket, Slot},
-    session::{Session, dims, lock},
+    session::{Applied, Session, TO_HOST_QUEUE, lock},
     token::{TokenHash, random_hex},
 };
 
@@ -189,44 +186,20 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
                 lock(&session).touch();
             }
             match message {
-                Some(Ok(Message::Binary(bytes))) => {
-                    let mut guard = lock(&session);
-                    guard.screen.process(&bytes);
-                    guard.changes.bump(Change::Screen);
-                },
+                Some(Ok(Message::Binary(bytes))) => lock(&session).output(&bytes),
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
-                    Ok(HostMessage::Resize { size }) => {
-                        let (rows, cols) = dims(size);
-                        let mut guard = lock(&session);
-                        guard.screen.screen_mut().set_size(rows, cols);
-                        guard.changes.bump(Change::Size);
-                    },
-                    Ok(HostMessage::SetMode { mode }) => {
-                        let mut guard = lock(&session);
-                        guard.mode = mode;
-                        guard.changes.bump(Change::Mode);
-                    },
-                    Ok(HostMessage::Conversation { text }) => {
-                        let mut guard = lock(&session);
-                        guard.set_conversation(text);
-                        guard.changes.bump(Change::Conversation);
-                    },
-                    Ok(HostMessage::Done {
-                        request_id,
-                        outcome,
-                    }) => lock(&session).resolve(request_id, outcome),
-                    Ok(HostMessage::ListGuests) => {
-                        let guests = lock(&session).guests.list();
-                        if !send(&mut socket, &RelayMessage::Guests { guests }).await {
-                            break;
+                    Ok(message) => {
+                        let applied = lock(&session).apply(message);
+                        match applied {
+                            Applied::Continue => {},
+                            Applied::Reply(reply) => {
+                                if !send(&mut socket, &reply).await {
+                                    break;
+                                }
+                            },
+                            Applied::End => break,
                         }
                     },
-                    Ok(HostMessage::Kick { guest }) => {
-                        let removed = lock(&session).guests.remove(&guest);
-                        debug!(%session_id, %guest, removed, "guest kicked");
-                    },
-                    Ok(HostMessage::Lock { locked }) => lock(&session).guests.locked = locked,
-                    Ok(HostMessage::Open { .. }) => break,
                     // A newer host's message: ignore it rather than end the share.
                     Err(error) => debug!(%session_id, %error, "unknown host message"),
                 },
