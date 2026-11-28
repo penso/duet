@@ -79,7 +79,7 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
 1. `tma install` registers `tma mcp` (stdio) in each installed harness:
    Claude Code, Codex, opencode, Gemini CLI. Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
-   `share_post`, plus a `/tma` slash command per harness.
+   `share_wait`, `share_post`, plus a `/tma` slash command per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
    `tma install` must not auto-allow it.
@@ -164,7 +164,9 @@ check only refuses early, so a malicious relay cannot type into the host.
 | Tool              | Role  | Notes                                    |
 |-------------------|-------|------------------------------------------|
 | `session_info`    | any   | Role, expiry, what is allowed            |
-| `read_screen`     | any   | Rendered text grid + cursor (vt100)      |
+| `read_screen`     | any   | Rendered text grid + cursor + seq        |
+| `read_conversation` | any | Conversation text + seq                  |
+| `wait_for_change` | any   | Long-poll: returns when seq moves        |
 | `read_scrollback` | any   | Last N lines                             |
 | `send_message`    | any   | Side chat to the supervisor, not typed   |
 | `request_mode`    | any   | Ask the supervisor for a higher mode     |
@@ -173,6 +175,24 @@ check only refuses early, so a malicious relay cannot type into the host.
 | `interrupt`       | mode  | Escape; always critical                  |
 
 `tma_protocol::Mode::decide` holds this policy.
+
+### Waiting for changes
+
+Each relay session keeps a change sequence (`crates/relay/src/changes.rs`,
+a `tokio::sync::watch`), bumped on every screen output, resize,
+conversation update, mode change, guest note, and when the session ends.
+`read_screen` and `read_conversation` report it as `seq`.
+`wait_for_change { since?, timeout_secs? }` answers at once if the sequence
+differs from `since` (omitted: wait for the next change), else when it
+moves or after the timeout (default 30 s, max 60 s), with the new `seq` and
+what changed. A burst of output settles for 150 ms first, so a redraw is
+one wake. At most 8 guests wait per session; more are refused, not queued.
+`session_info`, the MCP instructions, and the invite page tell guests to
+wait instead of sleeping.
+
+On the host side, `tma mcp`'s `share_wait` waits (same limits) for guest
+messages in an inbox share. The stdio server handles one call at a time,
+so other `share_*` calls wait until it returns.
 
 ## Host MCP (`tma mcp`)
 
@@ -226,7 +246,7 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 3. **M2** input tools, approval overlay, live mode switching (done).
 4. **M3** `tma mcp` + `tma install`: share from an existing session in a
    tmux or Herdr pane (done); harness transcripts for plain terminals next.
-5. **M4** revoke, audit log, `wait_for_change`, scrollback.
+5. **M4** revoke, audit log, scrollback; `wait_for_change` (done).
 6. **M5** ACP mode.
 7. **M6** `tma join` and a web viewer for humans; approve from the phone.
 

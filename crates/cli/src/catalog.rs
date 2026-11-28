@@ -63,6 +63,25 @@ pub(crate) fn tools() -> Value {
             "inputSchema": no_args,
         },
         {
+            "name": "share_wait",
+            "description": "Wait for guest messages instead of sleeping and checking share_inbox: \
+                returns them as soon as one arrives, or after the timeout. Other tma tools wait \
+                until it returns.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "description": "How long to wait, default 30.",
+                    },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true },
+        },
+        {
             "name": "share_post",
             "description": "Show guests what you are doing, when the share cannot show this \
                 session directly: a short plain-text update.",
@@ -139,10 +158,7 @@ mod tests {
         let text = prompt["messages"][0]["content"]["text"]
             .as_str()
             .unwrap_or_default();
-        assert!(
-            text.starts_with("`/tma share auto`, with"),
-            "{text}"
-        );
+        assert!(text.starts_with("`/tma share auto`, with"), "{text}");
         assert!(super::prompt("nope", &json!({})).is_none());
     }
 
@@ -161,9 +177,13 @@ mod tests {
             "share_stop",
             "share_inbox",
             "share_post",
+            "share_wait",
         ] {
             assert!(names.contains(&name), "{name}");
-            assert!(command_body("x").contains(&format!("`{name}`")) || name == "share_post");
+            assert!(
+                command_body("x").contains(&format!("`{name}`"))
+                    || matches!(name, "share_post" | "share_wait")
+            );
         }
     }
 }

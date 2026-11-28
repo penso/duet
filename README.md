@@ -120,7 +120,9 @@ sequenceDiagram
     G->>R: GET link
     R-->>G: instructions for its harness
     G->>R: MCP: read_screen
-    R-->>G: the screen, as text
+    R-->>G: the screen, as text, with its seq
+    G->>R: MCP: wait_for_change(since: seq)
+    R-->>G: as soon as the screen changes
     G->>R: MCP: send_prompt("run the tests")
     R->>H: guest input
     Note over H: checked against your mode, approved by you if needed
@@ -133,12 +135,21 @@ Guest tools:
 | Tool | Does |
 |---|---|
 | `session_info` | What is shared, your mode, when access ends |
-| `read_screen` | The host's screen as text, with cursor and size |
+| `read_screen` | The host's screen as text, with cursor, size, and `seq` |
+| `read_conversation` | The conversation, for sessions shared from a chat |
+| `wait_for_change` | Wait until the session changes past `since`, instead of polling |
 | `send_prompt` | Type a one-line prompt and press Enter |
 | `send_keys` | Press keys, for menus and dialogs |
 | `interrupt` | Stop the host agent's turn |
 | `request_mode` | Ask the host for more rights |
 | `send_message` | A note to the human, never typed |
+
+Guests follow a session by reading it, then calling `wait_for_change` with
+the `seq` they read: it answers as soon as the screen, the conversation, or
+the mode changes (or the host leaves), or after `timeout_secs` (default 30,
+at most 60). A few guests can wait on a session at once; more are refused.
+An agent sharing from a plain terminal can likewise call `share_wait` to
+wait for its guests' messages instead of checking `share_inbox`.
 
 ## Permission modes
 

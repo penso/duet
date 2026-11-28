@@ -45,7 +45,9 @@ impl Kind {
         match self {
             Self::SheprdChat => "this Sheprd chat's conversation",
             Self::Pane => "this terminal pane's screen",
-            Self::Inbox => "what you post with share_post; guests' messages arrive in share_inbox",
+            Self::Inbox => {
+                "what you post with share_post; guests' messages arrive in share_inbox; wait for them with share_wait"
+            },
         }
     }
 }

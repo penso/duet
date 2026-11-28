@@ -18,6 +18,7 @@ const TO_HOST_QUEUE: usize = 32;
 
 use crate::{
     AppState,
+    changes::Change,
     session::{Session, dims, lock},
     token::{TokenHash, random_hex},
 };
@@ -99,15 +100,27 @@ async fn run(state: AppState, mut socket: WebSocket) {
                 message = socket.recv() => message,
             };
             match message {
-                Some(Ok(Message::Binary(bytes))) => lock(&session).screen.process(&bytes),
+                Some(Ok(Message::Binary(bytes))) => {
+                    let mut guard = lock(&session);
+                    guard.screen.process(&bytes);
+                    guard.changes.bump(Change::Screen);
+                },
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(HostMessage::Resize { size }) => {
                         let (rows, cols) = dims(size);
-                        lock(&session).screen.screen_mut().set_size(rows, cols);
+                        let mut guard = lock(&session);
+                        guard.screen.screen_mut().set_size(rows, cols);
+                        guard.changes.bump(Change::Size);
                     },
-                    Ok(HostMessage::SetMode { mode }) => lock(&session).mode = mode,
+                    Ok(HostMessage::SetMode { mode }) => {
+                        let mut guard = lock(&session);
+                        guard.mode = mode;
+                        guard.changes.bump(Change::Mode);
+                    },
                     Ok(HostMessage::Conversation { text }) => {
-                        lock(&session).set_conversation(text);
+                        let mut guard = lock(&session);
+                        guard.set_conversation(text);
+                        guard.changes.bump(Change::Conversation);
                     },
                     Ok(HostMessage::Done {
                         request_id,
@@ -121,5 +134,7 @@ async fn run(state: AppState, mut socket: WebSocket) {
         }
     }
     state.sessions.remove(&session_id);
+    // Wake guests waiting on it: nothing will change again.
+    lock(&session).changes.bump(Change::Ended);
     debug!(%session_id, "session closed");
 }

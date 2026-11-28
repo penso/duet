@@ -4,6 +4,7 @@
 //! reach each session through its own MCP endpoint, which exists only while
 //! the session lives and requires the session's bearer token.
 
+mod changes;
 mod guest;
 mod host;
 mod invite;
