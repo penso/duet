@@ -564,7 +564,7 @@ sequenceDiagram
     P-->>T: yes (a tick on every page)
     T->>T: open a read-only share for it alone
     T->>S: briefing (stdin, or a short prompt + briefing share)
-    S->>T: reads the share (locked once it joined)
+    S->>T: reads the share (the only guest it admits)
     S-->>T: answer (output, or send_message on the share)
     T->>T: stop the share(s)
     T-->>A: the answer, labelled untrusted

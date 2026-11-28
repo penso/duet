@@ -261,7 +261,8 @@ leaves, your harness shows you the whole question, who gets it, what of
 your session it may read and for how long, and which files go, over as
 many dialogs as it takes (each starts on the refusal; approving takes a
 tick on every one). On a yes, tma opens a **read-only** share of your
-session for the specialist alone, closed to anyone else once it joins:
+session for the specialist alone, closed to anyone else in the same step
+that admits it:
 it can read, never type, and cannot ask for more. A command specialist
 gets the question on stdin, `{mcp_config}` in its arguments (an MCP
 config for `tma join --mcp` on that share; the link itself stays off
