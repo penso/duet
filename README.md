@@ -279,7 +279,10 @@ Guest tools:
 Guests can review the code your agent works on, read-only: the code tools
 read the git repository of the directory the share started in.
 `tma share --code off|ask|on`, the `share` tool's `code` argument, and
-`/tma share code:off` set it; the default is `ask`: the first time each
+`/tma share code:off` set it; the default is `ask`. Only `tma share --code
+on`, your own command line, lets guests read unasked: an agent's `share`
+can ask for `off` or `ask`, and `on` from it counts as `ask`, so a prompt
+injection cannot open your code. With `ask`, the first time each
 guest reads code you are asked ("guest Bob (codex, g2) wants to read this
 repo's code"), and your answer holds for that guest until the share ends.
 Join notes say which access a guest has.

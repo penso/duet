@@ -7,6 +7,7 @@
 //! a program the repository configures.
 
 use std::{
+    ffi::{OsStr, OsString},
     fmt::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
@@ -81,7 +82,7 @@ impl Repo {
             .map_or_else(|| "repo".into(), |name| name.to_string_lossy().into_owned())
     }
 
-    async fn git(&self, args: &[&str]) -> Result<Output, ReadError> {
+    async fn git<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Output, ReadError> {
         git_in(&self.root, args).await
     }
 
@@ -211,23 +212,20 @@ impl Repo {
         let mut names = vec!["diff", "--name-only", "-z", "--no-renames"];
         names.extend(&revs);
         let changed = self.git(&names).await?;
-        let left_out: Vec<String> = changed
-            .bytes
-            .split(|byte| *byte == 0)
-            .filter_map(|path| std::str::from_utf8(path).ok())
-            .filter(|path| !path.is_empty() && !paths::shareable(path))
-            .map(|path| format!(":(exclude,literal){path}"))
-            .collect();
-        let mut args = vec![
+        let left_out = left_out(&changed.bytes)?;
+        let mut args: Vec<OsString> = [
             "diff",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
             "--no-renames",
-        ];
-        args.extend(&revs);
-        args.extend(["--", "."]);
-        args.extend(left_out.iter().map(String::as_str));
+        ]
+        .iter()
+        .chain(&revs)
+        .chain(&["--", "."])
+        .map(OsString::from)
+        .collect();
+        args.extend(left_out.iter().cloned());
         let diff = self.git(&args).await?;
         let mut text = String::from_utf8_lossy(&diff.bytes).into_owned();
         if diff.cut {
@@ -313,12 +311,45 @@ impl Repo {
     }
 }
 
+/// Exclude pathspecs for every changed path a guest may not see: secret
+/// looking ones, `.git`, and names that are not UTF-8, which the secret
+/// check cannot read as written. Built from git's raw bytes, so the
+/// exclusion names exactly the file git listed.
+fn left_out(names: &[u8]) -> Result<Vec<OsString>, ReadError> {
+    names
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter(|path| std::str::from_utf8(path).map_or(true, |path| !paths::shareable(path)))
+        .map(|path| {
+            let mut spec = b":(exclude,literal)".to_vec();
+            spec.extend_from_slice(path);
+            raw_os_string(spec)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+fn raw_os_string(bytes: Vec<u8>) -> Result<OsString, ReadError> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(bytes))
+}
+
+/// Without raw bytes for arguments, a name that is not UTF-8 cannot be
+/// excluded: refuse the whole diff rather than show it.
+#[cfg(not(unix))]
+fn raw_os_string(bytes: Vec<u8>) -> Result<OsString, ReadError> {
+    String::from_utf8(bytes)
+        .map(OsString::from)
+        .map_err(|_| other("a changed file's name is not UTF-8, so the diff is not shared"))
+}
+
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
 /// Run git in `dir`, reading at most [`MAX_GIT_OUTPUT`] of its output.
-async fn git_in(dir: &Path, args: &[&str]) -> Result<Output, ReadError> {
+async fn git_in<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Output, ReadError> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -447,6 +478,33 @@ fn numbered(path: &str, text: &str, start: Option<u64>, end: Option<u64>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diffs_exclude_secret_and_unreadable_names_by_their_bytes() -> Result<(), ReadError> {
+        let names = b"src/lib.rs\0.env\0bad\xffname.rs\0deploy/tls.pem\0";
+        let left = left_out(names)?;
+        let shown: Vec<String> = left
+            .iter()
+            .map(|spec| spec.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ":(exclude,literal).env",
+                ":(exclude,literal)bad\u{fffd}name.rs",
+                ":(exclude,literal)deploy/tls.pem",
+            ]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                left[1].as_bytes().ends_with(b"bad\xffname.rs"),
+                "raw bytes kept"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn pages_cut_at_line_ends_and_say_where_to_go_on() {

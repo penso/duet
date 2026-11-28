@@ -468,7 +468,10 @@ Guests can review the host's actual changes, read-only, under the
 nothing is read from anywhere but the host's own disk, by the host.
 
 - **Setting**: `code: off | ask | on` per share (`tma share --code`, the
-  `share` tool's `code`, `/tma share code:<value>`), default `ask`. The
+  `share` tool's `code`, `/tma share code:<value>`), default `ask`. An
+  agent's `share` (`tma mcp`) takes `off` or `ask` only: the model chose
+  the arguments, so `on` from it counts as `ask` and the person still
+  approves each guest. Only `tma share --code on` skips the question. The
   host sends it as `HostMessage::SetCode` right after opening; the relay
   offers the code tools only once it is not `off`. A session that never
   says (an older host) is `off` on the relay, so it is never sent a call

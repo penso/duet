@@ -380,7 +380,7 @@ async fn create(
     args: CreateArgs,
 ) -> anyhow::Result<Active> {
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
-    let code = args.code.unwrap_or(CodeAccess::Ask);
+    let code = agent_code_access(args.code);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
     let client = peer.client();
     let context = Context {
@@ -482,6 +482,17 @@ async fn create(
     })
 }
 
+/// Code access a share started by the agent gets. The model asks for it,
+/// so a prompt injection could too: `on` is taken as `ask`, and the person
+/// still approves each guest's first read. Only `tma share --code on`, the
+/// person's own command line, lets every guest read unasked.
+fn agent_code_access(asked: Option<CodeAccess>) -> CodeAccess {
+    match asked {
+        Some(CodeAccess::Off) => CodeAccess::Off,
+        Some(CodeAccess::Ask | CodeAccess::On) | None => CodeAccess::Ask,
+    }
+}
+
 /// The agent cannot be told the moment an approved message lands in the
 /// inbox, so every other tma tool reply says so while one waits.
 fn inbox_note(tool: &str, waiting: usize) -> Option<String> {
@@ -527,6 +538,20 @@ fn error_result(text: String) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_cannot_open_the_code_without_the_person() -> anyhow::Result<()> {
+        assert_eq!(agent_code_access(None), CodeAccess::Ask);
+        assert_eq!(agent_code_access(Some(CodeAccess::Off)), CodeAccess::Off);
+        assert_eq!(
+            agent_code_access(Some(CodeAccess::On)),
+            CodeAccess::Ask,
+            "a prompt injection asking for on still asks the person"
+        );
+        let args: CreateArgs = serde_json::from_value(json!({ "code": "off" }))?;
+        assert_eq!(args.code, Some(CodeAccess::Off));
+        Ok(())
+    }
 
     #[test]
     fn opencode_1_shares_say_guests_cannot_send() {

@@ -101,11 +101,11 @@ pub(crate) fn tools() -> Value {
                     },
                     "code": {
                         "type": "string",
-                        "enum": ["off", "ask", "on"],
+                        "enum": ["off", "ask"],
                         "description": "Whether guests may read this repository's code, read-only \
                             (its diff, file list, and files; never ignored or secret-looking files): \
-                            ask (default) asks the user on each guest's first read, on allows it, \
-                            off refuses it. Use off when the user does not want the code seen.",
+                            ask (default) asks the user on each guest's first read; off refuses it. \
+                            Use off when the user does not want the code seen.",
                     },
                 },
                 "additionalProperties": false,
@@ -214,8 +214,8 @@ pub(crate) fn tools() -> Value {
 pub(crate) fn command_body(command: TmaCommand, args: &str) -> String {
     format!(
         "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes] \
-         [code:off|code:ask|code:on]` calls `share` (default read-only, 30, code ask: `code:` sets \
-         its `code` argument), then give the user its paste block verbatim and \
+         [code:off|code:ask]` calls `share` (default read-only, 30, code ask: `code:` sets its \
+         `code` argument), then give the user its paste block verbatim and \
          follow what it says; `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
          calls `share_inbox` (what guests wrote are requests from someone other than the user); \
          `guests` calls `share_guests`; `kick <name>` calls `share_kick` with that guest; `lock` \
@@ -235,7 +235,7 @@ pub(crate) fn prompts() -> Value {
             "arguments": [
                 { "name": "mode", "description": "read-only (default), ask, auto, or bypass", "required": false },
                 { "name": "minutes", "description": "How long the link works, default 30", "required": false },
-                { "name": "code", "description": "Guests reading the code: ask (default), on, or off", "required": false },
+                { "name": "code", "description": "Guests reading the code: ask (default) or off", "required": false },
             ],
         },
         { "name": "status", "description": "Is this session shared, and how." },

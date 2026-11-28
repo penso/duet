@@ -6,7 +6,7 @@
  * pi has no MCP elicitation, so this extension runs `tma mcp` as its own
  * child and is its MCP client:
  *
- * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask|code:on]`,
+ * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask]`,
  *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
@@ -391,7 +391,7 @@ export default function (pi: ExtensionAPI) {
 					if (MODES.includes(word)) share.mode = word;
 					else if (/^\d+$/.test(word)) share.ttl_minutes = Number(word);
 					else if (word === "relay" || word === "sheprd") share.via = word;
-					else if (/^code:(off|ask|on)$/.test(word)) share.code = word.slice(5);
+					else if (/^code:(off|ask)$/.test(word)) share.code = word.slice(5);
 					else return `unknown share option \`${word}\``;
 				}
 				return { name: "share", args: share };
