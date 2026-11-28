@@ -3,8 +3,8 @@
 //!
 //! The session is found from `<config>/sessions/<pid>.json`, which Claude
 //! Code keeps for each running process (and rewrites on `/clear`), then
-//! from `CLAUDE_CODE_SESSION_ID`, then as the newest transcript of the
-//! working directory.
+//! from `CLAUDE_CODE_SESSION_ID`. Without either, nothing is guessed and
+//! the share falls back to the inbox.
 
 use std::path::{Path, PathBuf};
 
@@ -71,16 +71,6 @@ fn safe_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
-fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
-        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
-        .max_by_key(|(modified, _)| *modified)
-        .map(|(_, path)| path)
-}
-
 impl Format for Claude {
     fn locate(&mut self) -> Option<PathBuf> {
         let projects = self.config.join("projects");
@@ -92,21 +82,14 @@ impl Format for Claude {
             return (safe_id(&id) && path.is_file()).then_some(path);
         }
         self.located = true;
-        let (id, cwd) = self
-            .live_session()
-            .or_else(|| {
-                let id = std::env::var("CLAUDE_CODE_SESSION_ID").ok()?;
-                Some((id, self.cwd.clone()))
-            })
-            .unwrap_or_else(|| (String::new(), self.cwd.clone()));
-        let dir = projects.join(slug(&cwd));
-        if safe_id(&id) {
-            let path = dir.join(format!("{id}.jsonl"));
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-        newest_jsonl(&dir)
+        // Only a session tied to this process: guessing (say, the newest
+        // transcript of the directory) could share another session.
+        let (id, cwd) = self.live_session().or_else(|| {
+            let id = std::env::var("CLAUDE_CODE_SESSION_ID").ok()?;
+            Some((id, self.cwd.clone()))
+        })?;
+        let path = projects.join(slug(&cwd)).join(format!("{id}.jsonl"));
+        (safe_id(&id) && path.is_file()).then_some(path)
     }
 
     fn apply(&mut self, record: &Value, conversation: &mut Conversation) {
@@ -245,6 +228,15 @@ mod tests {
         std::fs::remove_file(root.join("sessions").join("42.json"))?;
         std::fs::write(project.join("newer.jsonl"), "{}\n")?;
         assert_eq!(claude.locate(), None);
+        // Nor does a new share: the directory's transcripts are not guessed
+        // from (any CLAUDE_CODE_SESSION_ID here names no file in it).
+        let mut fresh = Claude {
+            config: root.clone(),
+            pid: 42,
+            cwd: PathBuf::from("/work/app"),
+            located: false,
+        };
+        assert_eq!(fresh.locate(), None);
         std::fs::remove_dir_all(root)
     }
 }

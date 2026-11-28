@@ -93,8 +93,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
      (prompts, answers, tool calls; no reasoning). Works in any terminal:
      - Claude Code: `<CLAUDE_CONFIG_DIR or ~/.claude>/projects/<cwd slug>/
        <session>.jsonl`, the session read from `sessions/<pid>.json`
-       (re-checked, so `/clear` is followed), else `CLAUDE_CODE_SESSION_ID`,
-       else the newest transcript of the directory.
+       (re-checked, so `/clear` is followed), else `CLAUDE_CODE_SESSION_ID`;
+       never guessed from the directory, so with neither the inbox is used.
      - Codex: the newest `<CODEX_HOME or ~/.codex>/sessions/YYYY/MM/DD/
        rollout-*.jsonl` of the last three days whose `session_meta` names
        this directory.
