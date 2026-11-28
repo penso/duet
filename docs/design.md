@@ -294,6 +294,7 @@ the first that can ask that question whole (`Surface::can_ask`, which is
 | `tma approve` pane | while connected | while connected | `tma mcp` in tmux or Herdr |
 | opencode session form (`opencode/form.rs`) | no | if opencode's server takes forms | `tma mcp` in opencode 2 |
 | MCP elicitation (`elicit.rs`) | no | if the client declared form elicitation and does not answer by itself | `tma mcp` in any harness |
+| Host page (`page.rs`) | while open and visible | while open and visible | relay shares (see [Web pages](#web-pages)) |
 
 The elicitation surface sends `elicitation/create` with the whole question
 ("guest Bob (codex, g2) via tma asks: <prompt>", escaped like the approval
@@ -437,6 +438,55 @@ which the extension starts at `session_start` and ends at
   tool approval of its own, so the extension asks before the model's
   `share` runs; the other tools only read or reduce access. `/tma ...` is
   the person's own command and calls the tools directly.
+
+## Web pages
+
+The relay serves two pages for people (`crates/relay/src/web`), both
+static HTML with one script and one stylesheet from `/static/`, under
+`Content-Security-Policy: default-src 'none'; script-src 'self';
+style-src 'self'; connect-src 'self'; ...; frame-ancestors 'none'`, plus
+`nosniff`, `no-referrer`, `X-Frame-Options: DENY`, and `no-store`. Live
+state arrives as one JSON event per change over server-sent events
+(settled 200 ms, at least every 10 s), and the script puts it in the page
+with `textContent` only; colors are `#rrggbb` the relay computed from the
+cell's color and are checked again before use. The only text written into
+the HTML (the label, the agent instructions) is escaped.
+
+- **Viewer**, at the join link: `GET` answers HTML only when `Accept`
+  names `text/html` and neither `text/markdown` nor `text/plain` (browsers
+  do; agents get the markdown, as before; `Vary: Accept`). Its stream
+  (`<link>/events`) joins as a guest named `web viewer`: the host is told,
+  lists it, and can kick it, which ends the stream; a locked share refuses
+  new viewers. It never types.
+- **Host page**, at `/h/<session>/<host token>`, asked for by the host in
+  `HostMessage::Open { host_page: true }` and returned in
+  `RelayMessage::Opened { host_path }` (older hosts and relays: none). The
+  host token is 128 bits, separate from the guest token, stored hashed,
+  compared in constant time, never logged; a guest token (or anything
+  else) answers 404 there, authentication before the body is read. It ends
+  with the share, or for good when the page posts `revoke`. `tma share`
+  prints it on its own stderr, before the agent starts and outside the
+  shared PTY; `tma mcp` never puts it in a tool reply (guests may read the
+  agent's conversation or screen) but writes it to a fresh owner-only file
+  in a private directory and names that file. Posts take
+  JSON only, so a cross-site form cannot send them.
+
+The host page is a surface (`crates/cli/src/page.rs`): the host sends it
+`PageAsk { id, who, text }` (the whole request, escaped like the approval
+bar), `PageForget`, and `PageNote { text, confirm }`; the relay returns
+`PageAnswer { id, allow }` (only for a question still on the page),
+`PageSeen { id }`, `PageCommand` (set mode, kick, lock: the host applies
+them as its own keys, bypass with its ten-minute lease), and
+`PagePresence { open }`. The page closes its stream while hidden, so
+"open" means in front of someone; at most 4 pages per session. While open,
+it is asked before every other surface, since the person went there to
+answer; hidden, the next surface asks. An answer within 0.6 s of the
+question is ignored, and the page arms its buttons after 0.6 s too. A
+delivery note counts as shown only when a visible page confirms it drew it
+(3 s). The page is served by the relay, so a malicious relay could answer
+in the person's place: the host page extends to approvals the trust the
+person already gives that relay with the session. End-to-end shares have
+no host page.
 
 ## Guest MCP tools
 
@@ -649,8 +699,8 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 5. **M4** `wait_for_change`, audit log, and relay limits (done); revoke and
    scrollback next.
 6. **M5** ACP mode.
-7. **M6** `tma join` (done) and a web viewer for humans; approve from the
-   phone.
+7. **M6** `tma join`, a web viewer for humans, and approving from the
+   phone (done).
 8. **E2E** shares over Sheprd's relays (done).
 
 ## Packaging and checks

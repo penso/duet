@@ -21,7 +21,7 @@ use crate::{
     invite,
     overlay::{KeyAction, Overlay},
     sink::Sink,
-    surface::{ChannelSurface, Supervisor},
+    surface::{ChannelSurface, Supervisor, Surface},
 };
 
 pub(crate) struct ShareArgs {
@@ -54,6 +54,9 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         "{}",
         invite::banner(&label, args.mode, args.ttl, &join_link)
     );
+    if let Some(host_link) = &link.host_link {
+        eprint!("{}", invite::host_page(host_link));
+    }
     if interactive {
         eprint!(
             "Ctrl-] m changes the guests' mode while sharing.\r\nPress Enter to start {label} (Ctrl-C to cancel) "
@@ -121,7 +124,13 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         notes_tx,
         Arc::new(AtomicBool::new(interactive)),
     );
-    let supervisor = Supervisor::new(vec![Arc::new(overlay_surface)]);
+    // The host page asks first while open: the person went there to answer.
+    let surfaces = link
+        .page_surface()
+        .into_iter()
+        .chain([Arc::new(overlay_surface) as Arc<dyn Surface>])
+        .collect();
+    let supervisor = Supervisor::new(surfaces);
     let mut link_task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),

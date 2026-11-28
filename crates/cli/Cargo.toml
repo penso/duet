@@ -44,5 +44,7 @@ vt100              = { workspace = true }
 [dev-dependencies]
 axum         = { workspace = true }
 reqwest      = { workspace = true }
+# Paused time, for timeouts in tests.
+tokio        = { workspace = true, features = ["test-util"] }
 # A real relay on loopback, for the end-to-end tests only.
 sheprd-relay = { workspace = true, features = ["server"] }

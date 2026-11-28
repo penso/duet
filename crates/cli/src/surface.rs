@@ -15,6 +15,8 @@
 //! - `elicit::Elicitation`, the harness's own dialog through MCP
 //!   `elicitation/create`: asks; its notes go out as `notifications/message`,
 //!   which clients may only log, so it does not count as showing;
+//! - `page::Page`, the private host page the relay serves: shows and asks
+//!   while open and in front of someone, and is asked first then;
 //! - Sheprd chats ask the person themselves for every guest prompt, as part
 //!   of delivering it (`guests::to_sheprd`), so they are a sink, not a
 //!   surface here.

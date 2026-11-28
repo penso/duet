@@ -53,6 +53,10 @@ struct Active {
     mode: Mode,
     ttl: Duration,
     link: String,
+    /// An owner-only file holding the private host page's link. The link
+    /// itself never goes in a tool reply: guests may read this agent's
+    /// conversation or screen.
+    host_link_file: Option<std::path::PathBuf>,
     audit: AuditLog,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -220,7 +224,7 @@ async fn call(
             match create(relay, peer, feed, args).await {
                 Ok(share) => {
                     let text = format!(
-                        "{}\nShared: {}.\n{}\nGive the user this block to send.{}",
+                        "{}\nShared: {}.\n{}\nGive the user this block to send.{}{}",
                         invite::banner(&share.label, share.mode, share.ttl, &share.link),
                         share.about,
                         share.approvals,
@@ -235,6 +239,7 @@ async fn call(
                             },
                             _ => "",
                         },
+                        host_link_note(&share),
                     );
                     *active = Some(share);
                     ok(text)
@@ -244,8 +249,12 @@ async fn call(
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}) at {}\nHow it works: {}.",
-                share.label, share.mode, share.link, share.about,
+                "Shared as {} ({}) at {}\nHow it works: {}.{}",
+                share.label,
+                share.mode,
+                share.link,
+                share.about,
+                host_link_note(share),
             ),
             None => "Not shared.".into(),
         }),
@@ -390,6 +399,10 @@ async fn create(
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
     let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();
+    let host_link_file = match &link.host_link {
+        Some(host_link) => Some(invite::save_host_page(host_link)?),
+        None => None,
+    };
     let audit = link.audit.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
@@ -400,6 +413,9 @@ async fn create(
     // all, guest input is refused.
     let mut surfaces: Vec<Arc<dyn Surface>> = Vec::new();
     if source.takes_input {
+        // The host page asks first while open: the person went there to
+        // answer.
+        surfaces.extend(link.page_surface());
         if let Sink::Opencode(session) = &source.sink {
             surfaces.push(Arc::new(FormSurface::new(session.clone()).await));
         }
@@ -462,10 +478,27 @@ async fn create(
         mode,
         ttl,
         link: join_link,
+        host_link_file,
         audit,
         events: events_tx,
         task,
     })
+}
+
+/// The private host page, for the user only: told apart from the paste
+/// block, which goes to guests.
+fn host_link_note(share: &Active) -> String {
+    share
+        .host_link_file
+        .as_deref()
+        .map_or_else(String::new, |path| {
+            format!(
+                "\n\nThe user's private host page (watch and approve guests from any browser or \
+                 phone) is in {}: tell the user to open that file themselves. Never read it, \
+                 print it, or pass it on: guests may see this conversation.",
+                path.display()
+            )
+        })
 }
 
 /// The agent cannot be told the moment an approved message lands in the

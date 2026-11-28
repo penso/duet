@@ -20,6 +20,7 @@ mod mcp_peer;
 mod mcp_server;
 mod opencode;
 mod overlay;
+mod page;
 mod pane;
 mod pi;
 mod relay;
