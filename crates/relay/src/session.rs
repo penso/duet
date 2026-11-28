@@ -13,7 +13,7 @@ use tma_protocol::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{changes::Changes, token::TokenHash};
+use crate::{changes::Changes, guest::Guests, token::TokenHash};
 
 /// Lines of history kept per session for scrollback.
 const SCROLLBACK_LINES: usize = 1_000;
@@ -41,6 +41,7 @@ pub(crate) struct Session {
     pub(crate) conversation: String,
     /// What guests wait on with `wait_for_change`.
     pub(crate) changes: Changes,
+    pub(crate) guests: Guests,
     to_host: mpsc::Sender<RelayMessage>,
     pending: HashMap<u64, oneshot::Sender<Outcome>>,
     next_request: u64,
@@ -68,6 +69,7 @@ impl Session {
             view,
             conversation: String::new(),
             changes: Changes::default(),
+            guests: Guests::default(),
             screen: {
                 let (rows, cols) = dims(size);
                 vt100::Parser::new(rows, cols, SCROLLBACK_LINES)

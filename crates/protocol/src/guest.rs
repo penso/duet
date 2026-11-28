@@ -1,0 +1,106 @@
+//! Who a guest is: the identity the relay gives each MCP connection.
+//!
+//! Names come from guests, so they are untrusted labels: the relay cleans
+//! them when they are set, and the host cleans them again before showing
+//! or forwarding them, because the relay is untrusted too.
+
+use serde::{Deserialize, Serialize};
+
+/// The longest guest name, in bytes: it fits Sheprd's guest labels.
+pub const MAX_NAME_BYTES: usize = 32;
+
+/// Shown when a guest gives no usable name.
+pub const UNNAMED: &str = "guest";
+
+/// A guest as the host sees it on each request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    /// Relay-assigned, unique within a session, such as `g2`. Not a secret.
+    pub id: String,
+    /// The name the guest set, or else its MCP client's name.
+    pub name: String,
+    /// The MCP client the guest connected with, such as `claude-code`.
+    #[serde(default)]
+    pub client: String,
+}
+
+/// A guest in the host's guest list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestStatus {
+    #[serde(flatten)]
+    pub guest: Guest,
+    /// Seconds since the guest joined.
+    pub joined_secs: u64,
+    /// Seconds since the guest's last request.
+    pub idle_secs: u64,
+}
+
+impl Guest {
+    /// The guest, cleaned for display: the relay could have sent anything.
+    #[must_use]
+    pub fn cleaned(&self) -> Self {
+        Self {
+            id: clean_name(&self.id),
+            name: clean_name(&self.name),
+            client: clean_name(&self.client),
+        }
+    }
+}
+
+/// A short, single-line name: letters, digits, spaces, and `-_.`, at most
+/// [`MAX_NAME_BYTES`], or [`UNNAMED`] when nothing usable is left. No
+/// quotes, markup, control, or invisible characters survive, so a name can
+/// be shown to the supervisor, quoted to an agent, or passed to Sheprd.
+#[must_use]
+pub fn clean_name(name: &str) -> String {
+    let mut out = String::new();
+    let kept = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'));
+    for c in kept {
+        if out.len() + c.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        UNNAMED.to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_short_and_plain() {
+        assert_eq!(clean_name("Alex"), "Alex");
+        assert_eq!(clean_name("  Zoë Ünal "), "Zoë Ünal");
+        assert_eq!(clean_name("x\"<b>`\n\u{202e}y"), "xby");
+        assert_eq!(clean_name("\u{200b}"), UNNAMED);
+        assert_eq!(clean_name(""), UNNAMED);
+        let long = clean_name(&"é".repeat(40));
+        assert!(long.len() <= MAX_NAME_BYTES, "{long}");
+        assert_eq!(long.chars().count(), 16);
+    }
+
+    #[test]
+    fn status_flattens_the_guest() -> Result<(), serde_json::Error> {
+        let status = GuestStatus {
+            guest: Guest {
+                id: "g1".into(),
+                name: "Alex".into(),
+                client: "codex".into(),
+            },
+            joined_secs: 5,
+            idle_secs: 1,
+        };
+        let json = serde_json::to_value(&status)?;
+        assert_eq!(json["name"], "Alex");
+        assert_eq!(serde_json::from_value::<GuestStatus>(json)?, status);
+        Ok(())
+    }
+}

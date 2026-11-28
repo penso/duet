@@ -25,6 +25,12 @@ pub(crate) enum ToolStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
     Person(String),
+    /// A guest's prompt the person allowed, named as its relaying tool
+    /// names it (`Alex (g1) via tma`): never shown as the person's.
+    Guest {
+        name: String,
+        text: String,
+    },
     Agent(String),
     Tool {
         /// The harness's id for the call, to update its status later.
@@ -63,7 +69,10 @@ impl Conversation {
 
     pub(crate) fn push(&mut self, item: Item) {
         let empty = match &item {
-            Item::Person(text) | Item::Agent(text) | Item::Notice(text) => text.trim().is_empty(),
+            Item::Person(text)
+            | Item::Agent(text)
+            | Item::Notice(text)
+            | Item::Guest { text, .. } => text.trim().is_empty(),
             Item::Tool { title, .. } => title.trim().is_empty(),
         };
         if empty {
@@ -110,6 +119,9 @@ pub(crate) fn render<'a>(
     for item in items.rev().take(MAX_ITEMS) {
         let block = match item {
             Item::Person(text) => format!("### Person\n{}\n\n", clean(text)),
+            Item::Guest { name, text } => {
+                format!("### Guest {}\n{}\n\n", clean(name), clean(text))
+            },
             Item::Agent(text) => format!("### {agent}\n{}\n\n", clean(text)),
             Item::Tool { status, title, .. } => {
                 let status = match status {

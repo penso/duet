@@ -11,7 +11,7 @@ use tma_protocol::{
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-type Error = Box<dyn std::error::Error>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 async fn start_relay() -> Result<String, Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -20,36 +20,92 @@ async fn start_relay() -> Result<String, Error> {
     Ok(format!("127.0.0.1:{}", addr.port()))
 }
 
-async fn rpc(
-    client: &reqwest::Client,
-    url: &str,
-    method: &str,
-    params: Value,
-) -> Result<Value, Error> {
-    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let response = client
-        .post(url)
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(response.json().await?)
+/// A guest's MCP connection: the link, plus its own token once joined.
+#[derive(Clone)]
+struct Guest {
+    client: reqwest::Client,
+    url: String,
+    token: Option<String>,
 }
 
-async fn call(
-    client: &reqwest::Client,
-    url: &str,
-    name: &str,
-    arguments: Value,
-) -> Result<Value, Error> {
-    let reply = rpc(
-        client,
-        url,
-        "tools/call",
-        json!({ "name": name, "arguments": arguments }),
-    )
-    .await?;
-    Ok(reply["result"].clone())
+impl Guest {
+    async fn join(url: &str, client_name: &str) -> Result<Self, Error> {
+        let mut guest = Self {
+            client: reqwest::Client::new(),
+            url: url.to_owned(),
+            token: None,
+        };
+        let init = guest
+            .post(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "clientInfo": { "name": client_name, "version": "1" },
+                }),
+            )
+            .await?;
+        let token = init
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body: Value = init.json().await?;
+        assert_eq!(body["result"]["serverInfo"]["name"], "tma", "{body}");
+        guest.token = Some(token.ok_or("no Mcp-Session-Id")?);
+        Ok(guest)
+    }
+
+    async fn post(&self, method: &str, params: Value) -> Result<reqwest::Response, Error> {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let mut request = self.client.post(&self.url).json(&body);
+        if let Some(token) = &self.token {
+            request = request.header("mcp-session-id", token);
+        }
+        Ok(request.send().await?)
+    }
+
+    async fn rpc(&self, method: &str, params: Value) -> Result<Value, Error> {
+        Ok(self
+            .post(method, params)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    async fn call(&self, name: &str, arguments: Value) -> Result<Value, Error> {
+        let reply = self
+            .rpc(
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
+            .await?;
+        Ok(reply["result"].clone())
+    }
+}
+
+async fn send(host: &mut Host, message: &HostMessage) -> Result<(), Error> {
+    host.send(Message::Text(serde_json::to_string(message)?.into()))
+        .await?;
+    Ok(())
+}
+
+/// The next control message the host gets.
+async fn next(host: &mut Host) -> Result<RelayMessage, Error> {
+    let Some(Ok(Message::Text(text))) = host.next().await else {
+        return Err("host got nothing".into());
+    };
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// The next message that is not a guest joining, leaving, or renaming.
+async fn next_request(host: &mut Host) -> Result<RelayMessage, Error> {
+    loop {
+        match next(host).await? {
+            RelayMessage::GuestChanged { .. } => {},
+            other => return Ok(other),
+        }
+    }
 }
 
 async fn open_session(addr: &str, mode: Mode) -> Result<(Host, String), Error> {
@@ -79,27 +135,29 @@ type Host =
 async fn guest_input_waits_for_the_host() -> Result<(), Error> {
     let addr = start_relay().await?;
     let (mut host, mcp_url) = open_session(&addr, Mode::Auto).await?;
-    let client = reqwest::Client::new();
-    let guest = tokio::spawn({
-        let client = client.clone();
-        let mcp_url = mcp_url.clone();
+    let guest = Guest::join(&mcp_url, "claude-code").await?;
+    let named = guest.call("set_name", json!({ "name": "Alex" })).await?;
+    assert!(named.to_string().contains("`Alex`"), "{named}");
+    let pending = tokio::spawn({
+        let guest = guest.clone();
         async move {
-            call(
-                &client,
-                &mcp_url,
-                "send_keys",
-                json!({ "keys": ["1", "enter"] }),
-            )
-            .await
-            .map_err(|e| e.to_string())
+            guest
+                .call("send_keys", json!({ "keys": ["1", "enter"] }))
+                .await
+                .map_err(|e| e.to_string())
         }
     });
-    let Some(Ok(Message::Text(text))) = host.next().await else {
-        return Err("host got nothing".into());
+    let message = next_request(&mut host).await?;
+    let RelayMessage::Input {
+        request_id,
+        input,
+        guest: Some(who),
+    } = message
+    else {
+        return Err(format!("unexpected {message:?}").into());
     };
-    let RelayMessage::Input { request_id, input } = serde_json::from_str(&text)? else {
-        return Err(format!("unexpected {text}").into());
-    };
+    assert_eq!((who.id.as_str(), who.name.as_str()), ("g1", "Alex"));
+    assert_eq!(who.client, "claude-code");
     assert_eq!(
         input,
         Input::Keys {
@@ -110,13 +168,12 @@ async fn guest_input_waits_for_the_host() -> Result<(), Error> {
         request_id,
         outcome: Outcome::Denied,
     };
-    host.send(Message::Text(serde_json::to_string(&done)?.into()))
-        .await?;
-    let result = guest.await??;
+    send(&mut host, &done).await?;
+    let result = pending.await??;
     assert_eq!(result["isError"], true, "{result}");
     assert!(result.to_string().contains("denied"), "{result}");
 
-    let bad = call(&client, &mcp_url, "send_keys", json!({ "keys": ["hello"] })).await;
+    let bad = guest.call("send_keys", json!({ "keys": ["hello"] })).await;
     assert!(
         bad.is_ok(),
         "an unknown key is a JSON-RPC error, not a transport one"
@@ -124,8 +181,10 @@ async fn guest_input_waits_for_the_host() -> Result<(), Error> {
     Ok(())
 }
 
-async fn screen_text(client: &reqwest::Client, url: &str) -> Result<String, Error> {
-    let reply = rpc(client, url, "tools/call", json!({ "name": "read_screen" })).await?;
+async fn screen_text(guest: &Guest) -> Result<String, Error> {
+    let reply = guest
+        .rpc("tools/call", json!({ "name": "read_screen" }))
+        .await?;
     let text = reply["result"]["content"][0]["text"]
         .as_str()
         .ok_or("no text")?;
@@ -167,24 +226,17 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
     let mcp_url = format!("http://{addr}{join_path}{MCP_SUFFIX}");
     assert!(page.contains(&format!("claude mcp add --transport http tma {mcp_url}")));
 
-    let init = rpc(
-        &client,
-        &mcp_url,
-        "initialize",
-        json!({ "protocolVersion": "2025-06-18" }),
-    )
-    .await?;
-    assert_eq!(init["result"]["serverInfo"]["name"], "tma");
-    let tools = rpc(&client, &mcp_url, "tools/list", json!({})).await?;
-    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(9));
+    let guest = Guest::join(&mcp_url, "codex").await?;
+    let tools = guest.rpc("tools/list", json!({})).await?;
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(10));
 
-    let refused = call(&client, &mcp_url, "send_prompt", json!({ "text": "hi" })).await?;
+    let refused = guest.call("send_prompt", json!({ "text": "hi" })).await?;
     assert_eq!(refused["isError"], true, "{refused}");
     assert!(refused.to_string().contains("read-only"), "{refused}");
 
     let mut text = String::new();
     for _ in 0..50 {
-        text = screen_text(&client, &mcp_url).await?;
+        text = screen_text(&guest).await?;
         if text.contains("hello world") {
             break;
         }
@@ -224,20 +276,16 @@ fn tool_json(result: &Value) -> Result<Value, Error> {
 async fn wait_for_change_wakes_on_host_output_and_times_out() -> Result<(), Error> {
     let addr = start_relay().await?;
     let (mut host, mcp_url) = open_session(&addr, Mode::ReadOnly).await?;
-    let client = reqwest::Client::new();
+    let guest = Guest::join(&mcp_url, "claude-code").await?;
 
-    let screen = screen_text(&client, &mcp_url).await?;
+    let screen = screen_text(&guest).await?;
     assert!(screen.contains(", seq 0\n"), "{screen}");
 
     // Nothing happens: the wait ends cleanly at its timeout.
     let started = std::time::Instant::now();
-    let idle = call(
-        &client,
-        &mcp_url,
-        "wait_for_change",
-        json!({ "since": 0, "timeout_secs": 1 }),
-    )
-    .await?;
+    let idle = guest
+        .call("wait_for_change", json!({ "since": 0, "timeout_secs": 1 }))
+        .await?;
     assert_eq!(idle["isError"], false, "{idle}");
     let idle = tool_json(&idle)?;
     assert_eq!(idle["timed_out"], true, "{idle}");
@@ -246,17 +294,12 @@ async fn wait_for_change_wakes_on_host_output_and_times_out() -> Result<(), Erro
 
     // A waiting guest wakes as soon as the host prints.
     let waiting = tokio::spawn({
-        let client = client.clone();
-        let mcp_url = mcp_url.clone();
+        let guest = guest.clone();
         async move {
-            call(
-                &client,
-                &mcp_url,
-                "wait_for_change",
-                json!({ "since": 0, "timeout_secs": 30 }),
-            )
-            .await
-            .map_err(|e| e.to_string())
+            guest
+                .call("wait_for_change", json!({ "since": 0, "timeout_secs": 30 }))
+                .await
+                .map_err(|e| e.to_string())
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -269,34 +312,127 @@ async fn wait_for_change_wakes_on_host_output_and_times_out() -> Result<(), Erro
     assert_eq!(woke["changed"], json!(["screen"]), "{woke}");
     let seq = woke["seq"].as_u64().ok_or("no seq")?;
     assert!(seq >= 1);
-    let screen = screen_text(&client, &mcp_url).await?;
+    let screen = screen_text(&guest).await?;
     assert!(screen.contains(&format!(", seq {seq}\n")), "{screen}");
 
     // Behind already: answers at once.
-    let behind = call(&client, &mcp_url, "wait_for_change", json!({ "since": 0 })).await?;
+    let behind = guest.call("wait_for_change", json!({ "since": 0 })).await?;
     assert_eq!(tool_json(&behind)?["seq"], seq);
 
-    let bad = call(&client, &mcp_url, "wait_for_change", json!({ "since": -1 })).await;
+    let bad = guest.call("wait_for_change", json!({ "since": -1 })).await;
     assert!(bad.is_ok(), "bad arguments are a JSON-RPC error");
 
     // The host leaving wakes waiters too.
     let waiting = tokio::spawn({
-        let client = client.clone();
-        let mcp_url = mcp_url.clone();
+        let guest = guest.clone();
         async move {
-            call(
-                &client,
-                &mcp_url,
-                "wait_for_change",
-                json!({ "since": seq }),
-            )
-            .await
-            .map_err(|e| e.to_string())
+            guest
+                .call("wait_for_change", json!({ "since": seq }))
+                .await
+                .map_err(|e| e.to_string())
         }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     host.close(None).await?;
     let ended = tool_json(&waiting.await??)?;
     assert!(ended["changed"].to_string().contains("ended"), "{ended}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn requests_need_the_guest_token() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (_host, mcp_url) = open_session(&addr, Mode::ReadOnly).await?;
+    let mut guest = Guest::join(&mcp_url, "opencode").await?;
+    assert!(
+        guest
+            .call("session_info", json!({}))
+            .await?
+            .to_string()
+            .contains("g1")
+    );
+    let leaving = Guest::join(&mcp_url, "gemini").await?;
+    let token = leaving.token.clone().unwrap_or_default();
+    let left = leaving
+        .client
+        .delete(&mcp_url)
+        .header("mcp-session-id", token)
+        .send()
+        .await?
+        .status();
+    assert_eq!(left, reqwest::StatusCode::NO_CONTENT);
+    let status = leaving.post("tools/list", json!({})).await?.status();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::NOT_FOUND,
+        "a guest that left is gone"
+    );
+
+    guest.token = None;
+    let status = guest.post("tools/list", json!({})).await?.status();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    guest.token = Some("0".repeat(32));
+    let status = guest.post("tools/list", json!({})).await?.status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn kicked_guests_lose_access_and_locked_shares_take_no_one() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (mut host, mcp_url) = open_session(&addr, Mode::ReadOnly).await?;
+    let alex = Guest::join(&mcp_url, "claude-code").await?;
+    let bo = Guest::join(&mcp_url, "codex").await?;
+    alex.call("set_name", json!({ "name": "Alex" })).await?;
+
+    send(&mut host, &HostMessage::ListGuests).await?;
+    let RelayMessage::Guests { guests } = next_request(&mut host).await? else {
+        return Err("no guest list".into());
+    };
+    let names: Vec<_> = guests.iter().map(|g| g.guest.name.as_str()).collect();
+    assert_eq!(names, ["Alex", "codex"]);
+
+    send(&mut host, &HostMessage::Kick { guest: "g1".into() }).await?;
+    let mut status = reqwest::StatusCode::OK;
+    for _ in 0..50 {
+        status = alex.post("tools/list", json!({})).await?.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        status,
+        reqwest::StatusCode::NOT_FOUND,
+        "kicked token still works"
+    );
+    assert!(bo.rpc("tools/list", json!({})).await.is_ok(), "others stay");
+
+    send(&mut host, &HostMessage::Lock { locked: true }).await?;
+    let mut refused = Value::Null;
+    for _ in 0..50 {
+        let init = alex
+            .post("initialize", json!({ "protocolVersion": "2025-06-18" }))
+            .await?;
+        refused = init.json().await?;
+        if refused["error"].is_object() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        refused.to_string().contains("closed to new guests"),
+        "{refused}"
+    );
+    let page = alex
+        .client
+        .get(mcp_url.trim_end_matches(MCP_SUFFIX))
+        .send()
+        .await?;
+    assert_eq!(page.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(
+        bo.rpc("tools/list", json!({})).await.is_ok(),
+        "locking keeps guests"
+    );
     Ok(())
 }

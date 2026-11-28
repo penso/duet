@@ -24,7 +24,7 @@ clap         = { version = "4.6.10", features = ["derive", "env"] }
 serde        = { version = "1.0.229", features = ["derive"] }
 serde_json   = "1.0.154"
 # The chat socket protocol of Sheprd, for its chat adapter.
-sheprd-chat-protocol = { git = "https://github.com/sheprd-labs/sheprd", rev = "ed222bddf8a78e224342488948531e3377bc8f26" }
+sheprd-chat-protocol = { git = "https://github.com/sheprd-labs/sheprd", rev = "48b135259cff73276f67bd0a8bf16dcd3bd11503" }
 thiserror    = "2.0.21"
 axum               = { version = "0.8.9", features = ["ws"] }
 crossterm          = "0.29.0"

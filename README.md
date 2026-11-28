@@ -136,6 +136,12 @@ claude --dangerously-load-development-channels server:tma
 
 Without a relay running, `share` starts one on this machine.
 
+Every guest has a name (its MCP client's, or one it sets), shown on each
+approval and note. `/tma guests` lists who is connected, `/tma kick <name>`
+removes one guest while the share goes on, and `/tma lock` closes the link
+to new guests. In a Sheprd chat, guest prompts go through Sheprd's own
+guest approval, on desktop and phone, instead of tma's approve pane.
+
 ## How it works
 
 ```mermaid
@@ -172,6 +178,7 @@ Guest tools:
 | `interrupt` | Stop the host agent's turn |
 | `request_mode` | Ask the host for more rights |
 | `send_message` | A note to the human, never typed |
+| `set_name` | Tell the host who you are |
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
@@ -198,7 +205,7 @@ The approval bar sits on your terminal's bottom rows while your agent keeps
 running:
 
 ```text
-tma > guest wants to send prompt "/compact" | y once | n deny | r end share
+tma > guest Alex (codex, g2) wants to send prompt "/compact" | y once | n deny | r end share
 ```
 
 ## Security
@@ -216,7 +223,8 @@ tma exposes a live terminal, so it is built to fail closed:
   pane closed), input that needs approval is refused.
 - **Links are secrets with a short life.** 128-bit tokens, stored hashed,
   30 minute default, 24 hour cap. Wrong, expired, and unknown links all
-  look the same.
+  look the same. Each guest then gets its own token, so kicking one ends
+  only theirs.
 - **Guest content is untrusted.** Screen text can try to prompt-inject the
   guest agent, and guest text the host; tma tells both sides so.
 
@@ -238,7 +246,8 @@ and opencode as guests:
 - [ ] A public relay
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
-- [ ] `tma join` and a web viewer for humans; revoking a single guest
+- [x] Named guests: list, kick one, lock the link to newcomers
+- [ ] `tma join` and a web viewer for humans
 
 ## Architecture
 
