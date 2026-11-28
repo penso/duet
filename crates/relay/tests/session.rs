@@ -176,7 +176,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
     .await?;
     assert_eq!(init["result"]["serverInfo"]["name"], "tma");
     let tools = rpc(&client, &mcp_url, "tools/list", json!({})).await?;
-    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(8));
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(9));
 
     let refused = call(&client, &mcp_url, "send_prompt", json!({ "text": "hi" })).await?;
     assert_eq!(refused["isError"], true, "{refused}");
@@ -212,5 +212,91 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(gone, "session outlived its host");
+    Ok(())
+}
+
+fn tool_json(result: &Value) -> Result<Value, Error> {
+    let text = result["content"][0]["text"].as_str().ok_or("no text")?;
+    Ok(serde_json::from_str(text)?)
+}
+
+#[tokio::test]
+async fn wait_for_change_wakes_on_host_output_and_times_out() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (mut host, mcp_url) = open_session(&addr, Mode::ReadOnly).await?;
+    let client = reqwest::Client::new();
+
+    let screen = screen_text(&client, &mcp_url).await?;
+    assert!(screen.contains(", seq 0\n"), "{screen}");
+
+    // Nothing happens: the wait ends cleanly at its timeout.
+    let started = std::time::Instant::now();
+    let idle = call(
+        &client,
+        &mcp_url,
+        "wait_for_change",
+        json!({ "since": 0, "timeout_secs": 1 }),
+    )
+    .await?;
+    assert_eq!(idle["isError"], false, "{idle}");
+    let idle = tool_json(&idle)?;
+    assert_eq!(idle["timed_out"], true, "{idle}");
+    assert_eq!(idle["seq"], 0, "{idle}");
+    assert!(started.elapsed() >= Duration::from_millis(900));
+
+    // A waiting guest wakes as soon as the host prints.
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        async move {
+            call(
+                &client,
+                &mcp_url,
+                "wait_for_change",
+                json!({ "since": 0, "timeout_secs": 30 }),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    host.send(Message::Binary(b"hello\r\n".to_vec().into()))
+        .await?;
+    let woke = tool_json(&waiting.await??)?;
+    assert!(started.elapsed() < Duration::from_secs(5), "did not wake");
+    assert_eq!(woke["timed_out"], false, "{woke}");
+    assert_eq!(woke["changed"], json!(["screen"]), "{woke}");
+    let seq = woke["seq"].as_u64().ok_or("no seq")?;
+    assert!(seq >= 1);
+    let screen = screen_text(&client, &mcp_url).await?;
+    assert!(screen.contains(&format!(", seq {seq}\n")), "{screen}");
+
+    // Behind already: answers at once.
+    let behind = call(&client, &mcp_url, "wait_for_change", json!({ "since": 0 })).await?;
+    assert_eq!(tool_json(&behind)?["seq"], seq);
+
+    let bad = call(&client, &mcp_url, "wait_for_change", json!({ "since": -1 })).await;
+    assert!(bad.is_ok(), "bad arguments are a JSON-RPC error");
+
+    // The host leaving wakes waiters too.
+    let waiting = tokio::spawn({
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        async move {
+            call(
+                &client,
+                &mcp_url,
+                "wait_for_change",
+                json!({ "since": seq }),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    host.close(None).await?;
+    let ended = tool_json(&waiting.await??)?;
+    assert!(ended["changed"].to_string().contains("ended"), "{ended}");
     Ok(())
 }

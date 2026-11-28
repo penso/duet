@@ -10,6 +10,7 @@ use tma_protocol::{
 };
 
 use crate::{
+    changes::{Change, DEFAULT_WAIT, MAX_WAIT},
     guest::summary,
     mcp::INVALID_PARAMS,
     session::{SharedSession, lock},
@@ -43,6 +44,13 @@ struct TextArgs {
 #[serde(deny_unknown_fields)]
 struct KeysArgs {
     keys: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitArgs {
+    since: Option<u64>,
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -84,14 +92,27 @@ pub(crate) fn list() -> Value {
         },
         {
             "name": "read_screen",
-            "description": "The host terminal's current screen as text, with its size and cursor position.",
+            "description": "The host terminal's current screen as text, with its size, cursor position, and change sequence (seq). To follow along, call wait_for_change with that seq instead of sleeping and reading again.",
             "inputSchema": no_args,
             "annotations": { "readOnlyHint": true },
         },
         {
             "name": "read_conversation",
-            "description": "The host agent's conversation so far as text: prompts, answers, and tool calls. For sessions shared from a chat rather than a terminal.",
+            "description": "The host agent's conversation so far as text: prompts, answers, and tool calls, after a seq line. For sessions shared from a chat rather than a terminal. To follow along, call wait_for_change with that seq instead of sleeping and reading again.",
             "inputSchema": no_args,
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "wait_for_change",
+            "description": "Wait until the session changes, instead of sleeping and polling: returns as soon as the change sequence moves past `since`, or after the timeout. Answers the new seq and what changed (screen, size, conversation, mode, guest_note, ended); then read again and call this with the new seq.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since": { "type": "integer", "minimum": 0, "description": "The seq you last saw, from read_screen, read_conversation, or a previous wait. Omit to wait for the next change from now." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT.as_secs(), "description": "How long to wait, default 30, at most 60." },
+                },
+                "additionalProperties": false,
+            },
             "annotations": { "readOnlyHint": true },
         },
         {
@@ -155,6 +176,13 @@ pub(crate) async fn call(session: &SharedSession, params: Value) -> Result<Value
             args::<NoArgs>(name, call.arguments)?;
             Ok(read_conversation(session))
         },
+        "wait_for_change" => {
+            let WaitArgs {
+                since,
+                timeout_secs,
+            } = args(name, call.arguments)?;
+            Ok(wait_for_change(session, since, timeout_secs).await)
+        },
         "send_prompt" => {
             let TextArgs { text } = args(name, call.arguments)?;
             if text.chars().count() > MAX_TEXT {
@@ -187,15 +215,52 @@ pub(crate) async fn call(session: &SharedSession, params: Value) -> Result<Value
         "send_message" => {
             let TextArgs { text } = args(name, call.arguments)?;
             let text: String = text.chars().take(MAX_TEXT).collect();
-            Ok(
-                match lock(session).notify(RelayMessage::GuestNote { text }) {
-                    Ok(()) => ok("Shown to the supervisor.".into()),
-                    Err(_) => error("The host is busy; try again shortly.".into()),
+            let guard = lock(session);
+            Ok(match guard.notify(RelayMessage::GuestNote { text }) {
+                Ok(()) => {
+                    guard.changes.bump(Change::GuestNote);
+                    ok("Shown to the supervisor.".into())
                 },
-            )
+                Err(_) => error("The host is busy; try again shortly.".into()),
+            })
         },
         other => Err((INVALID_PARAMS, format!("unknown tool `{other}`"))),
     }
+}
+
+async fn wait_for_change(
+    session: &SharedSession,
+    since: Option<u64>,
+    timeout_secs: Option<u64>,
+) -> Value {
+    let timeout = timeout_secs
+        .map_or(DEFAULT_WAIT, Duration::from_secs)
+        .clamp(Duration::from_secs(1), MAX_WAIT);
+    let (waiter, since) = {
+        let guard = lock(session);
+        let since = since.unwrap_or_else(|| guard.changes.seq());
+        (guard.changes.waiter(), since)
+    };
+    let Ok(waiter) = waiter else {
+        return error(
+            "Too many guests are already waiting on this session; read it, then try again.".into(),
+        );
+    };
+    let report = waiter.wait(since, timeout).await;
+    let next = if report.changed.contains(&Change::Ended) {
+        "The session ended."
+    } else if report.timed_out {
+        "Nothing changed; call wait_for_change again with the same since."
+    } else {
+        "Read the session again, then call wait_for_change with since set to seq."
+    };
+    ok(json!({
+        "seq": report.seq,
+        "changed": report.changed,
+        "timed_out": report.timed_out,
+        "next": next,
+    })
+    .to_string())
 }
 
 async fn send_input(session: &SharedSession, input: Input) -> Value {
@@ -279,6 +344,8 @@ fn session_info(session: &SharedSession) -> String {
         "shared": info.label,
         "view": view,
         "read_with": read_with,
+        "wait_with": "wait_for_change: call it with the seq you last read instead of sleeping between reads",
+        "seq": lock(session).changes.seq(),
         "mode": info.mode,
         "you_can": can,
         "expires_in_secs": info.expires_in.as_secs(),
@@ -290,8 +357,14 @@ fn session_info(session: &SharedSession) -> String {
 fn read_conversation(session: &SharedSession) -> Value {
     let guard = lock(session);
     match guard.view {
-        View::Conversation if guard.conversation.is_empty() => ok("(nothing yet)".into()),
-        View::Conversation => ok(guard.conversation.clone()),
+        View::Conversation => {
+            let text = if guard.conversation.is_empty() {
+                "(nothing yet)"
+            } else {
+                &guard.conversation
+            };
+            ok(format!("seq {}\n---\n{text}", guard.changes.seq()))
+        },
         View::Screen => error("This session shares a terminal screen: use read_screen.".into()),
     }
 }
@@ -302,7 +375,8 @@ fn read_screen(session: &SharedSession) -> String {
     let (rows, cols) = screen.size();
     let (row, col) = screen.cursor_position();
     format!(
-        "size {cols}x{rows}, cursor row {row} col {col}\n---\n{}",
+        "size {cols}x{rows}, cursor row {row} col {col}, seq {}\n---\n{}",
+        guard.changes.seq(),
         screen.contents()
     )
 }
