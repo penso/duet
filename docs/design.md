@@ -618,8 +618,10 @@ person for the guest.
 - **Neutralised markup** (`tma_protocol::injection::defuse`, as Sheprd
   defuses its notes): inside the guest's text, `<` or `</` before
   `tma-guest-prompt`, `tma-untrusted`, `channel` (Claude Code's channel
-  wrapper), `sheprd`, or `system`, in any case and with spaces or `/`
-  between, becomes `&lt;`, and `[tma` becomes `(tma`. So the text cannot
+  wrapper), `sheprd`, or `system`, in any case and with whitespace (line
+  breaks too) or `/` between, becomes `&lt;`, and `[tma` becomes `(tma`.
+  Hidden characters (zero-width, format, direction, Unicode tags) are
+  removed first, so none can split a marker or hide it from the check. So the text cannot
   close its frame or open a forged one. Nothing else changes; the person
   approved the text as written, and the frame plus this rewrite is all
   that is added.
