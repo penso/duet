@@ -14,6 +14,7 @@ use tokio::{
 
 use crate::{
     approve,
+    audit::AuditLog,
     catalog::{self, MAX_TTL_MINUTES},
     channel, guests,
     host::{self, Event, Supervisor},
@@ -43,6 +44,7 @@ struct Active {
     mode: Mode,
     ttl: Duration,
     link: String,
+    audit: AuditLog,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
 }
@@ -224,6 +226,10 @@ async fn call(relay: &str, context: &Context, active: &mut Option<Active>, param
                 ok("No guest messages yet; call share_wait again to keep waiting.".into())
             }
         },
+        "share_audit" => match active.as_ref() {
+            Some(share) => ok(share.audit.report()),
+            None => ok("Not shared.".into()),
+        },
         "share_post" => {
             let Some(share) = active.as_mut().filter(|share| share.kind == Kind::Inbox) else {
                 return error_result(
@@ -296,6 +302,7 @@ async fn create(relay: &str, context: &Context, args: CreateArgs) -> anyhow::Res
     let source = Source::detect(context).await?;
     let link = host::open(relay, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();
+    let audit = link.audit.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
     let (notes_tx, notes_rx) = mpsc::channel(16);
@@ -346,6 +353,7 @@ async fn create(relay: &str, context: &Context, args: CreateArgs) -> anyhow::Res
         mode,
         ttl,
         link: join_link,
+        audit,
         events: events_tx,
         task,
     })

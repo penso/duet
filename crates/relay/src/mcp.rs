@@ -9,19 +9,21 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tma_protocol::{
     guest::Guest,
-    wire::{GuestChange, RelayMessage},
+    wire::{CallOutcome, GuestChange, GuestTool, RelayMessage},
 };
 
 use crate::{
     AppState,
+    client::Client,
     guest::{JoinError, authenticate, summary},
+    metrics::Refusal,
     session::{SharedSession, lock},
     tools,
 };
@@ -52,6 +54,7 @@ pub(crate) async fn no_stream() -> StatusCode {
 
 pub(crate) async fn handle(
     State(state): State<AppState>,
+    client: Client,
     Path((session_id, token)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
@@ -61,6 +64,8 @@ pub(crate) async fn handle(
         Ok(session) => session,
         Err(status) => return status.into_response(),
     };
+    // Any guest request keeps the session from going idle.
+    lock(&session).touch();
     let request: Request = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(error) => {
@@ -72,7 +77,7 @@ pub(crate) async fn handle(
         let Some(id) = request.id else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        return join(&session, id, &request.params);
+        return join(&state, &session, client, id, &request.params);
     }
     let guest = match guest_of(&session, &headers) {
         Ok(guest) => guest,
@@ -82,13 +87,27 @@ pub(crate) async fn handle(
     let Some(id) = request.id else {
         return StatusCode::ACCEPTED.into_response();
     };
+    let tool_call = request.method == "tools/call";
+    let tool = serde_json::from_value::<GuestTool>(request.params["name"].clone()).ok();
     let outcome = match request.method.as_str() {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools::list() })),
         "tools/call" => tools::call(&session, &guest, request.params).await,
         other => Err((METHOD_NOT_FOUND, format!("unknown method `{other}`"))),
     };
-    reply(id, outcome)
+    let audited = match &outcome {
+        Ok(result) if result["isError"] == true => CallOutcome::Error,
+        Ok(_) => CallOutcome::Ok,
+        Err(_) => CallOutcome::Invalid,
+    };
+    let reply = reply_text(id, outcome);
+    if tool_call {
+        let sizes = (body.len(), reply.len());
+        lock(&session)
+            .audit
+            .call(&guest, client, tool, audited, sizes);
+    }
+    ([(header::CONTENT_TYPE, "application/json")], reply).into_response()
 }
 
 /// A guest ends its own session.
@@ -129,16 +148,32 @@ fn guest_of(session: &SharedSession, headers: &HeaderMap) -> Result<Guest, Statu
         .ok_or(StatusCode::NOT_FOUND)
 }
 
-fn join(session: &SharedSession, id: Value, params: &Value) -> Response {
+fn join(
+    state: &AppState,
+    session: &SharedSession,
+    from: Client,
+    id: Value,
+    params: &Value,
+) -> Response {
     let client = params["clientInfo"]["name"].as_str().unwrap_or_default();
     let joined = {
         let mut guard = lock(session);
         let joined = guard.guests.join(client);
-        if let Ok((guest, _)) = &joined {
-            let _ = guard.notify(RelayMessage::GuestChanged {
-                guest: guest.clone(),
-                change: GuestChange::Joined,
-            });
+        match &joined {
+            Ok((guest, _)) => {
+                guard.audit.joined(guest, from);
+                let _ = guard.notify(RelayMessage::GuestChanged {
+                    guest: guest.clone(),
+                    change: GuestChange::Joined,
+                });
+            },
+            Err(error @ (JoinError::Locked | JoinError::Full)) => {
+                if *error == JoinError::Full {
+                    state.metrics.refused(Refusal::TooManyGuests);
+                }
+                guard.audit.turned_away(from);
+            },
+            Err(JoinError::Token) => {},
         }
         joined
     };
@@ -162,13 +197,21 @@ fn join(session: &SharedSession, id: Value, params: &Value) -> Response {
 }
 
 fn reply(id: Value, outcome: Result<Value, (i64, String)>) -> Response {
-    let body = match outcome {
+    Json(reply_body(id, outcome)).into_response()
+}
+
+fn reply_body(id: Value, outcome: Result<Value, (i64, String)>) -> Value {
+    match outcome {
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err((code, message)) => {
             json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
         },
-    };
-    Json(body).into_response()
+    }
+}
+
+/// The reply as sent, so the audit log can record its size.
+fn reply_text(id: Value, outcome: Result<Value, (i64, String)>) -> String {
+    reply_body(id, outcome).to_string()
 }
 
 fn initialize(session: &SharedSession, guest: &Guest, params: &Value) -> Value {

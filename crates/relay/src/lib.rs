@@ -5,59 +5,73 @@
 //! the session lives and requires the session's bearer token, then each
 //! guest's own token (`Mcp-Session-Id`).
 
+mod audit;
 mod changes;
+mod client;
+mod guard;
 mod guest;
 mod host;
 mod invite;
+mod limits;
 mod mcp;
+mod metrics;
 mod session;
 mod token;
 mod tools;
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
+    middleware,
     routing::{delete, get, post},
 };
 use tma_protocol::wire::HOST_PATH;
 use tokio::net::TcpListener;
 
+pub use limits::Limits;
 pub use mcp::PROTOCOL_VERSION;
 use session::Sessions;
 
-/// Relay limits.
-#[derive(Clone, Debug)]
+/// How a relay runs.
+#[derive(Clone, Debug, Default)]
 pub struct Config {
-    pub max_sessions: usize,
     /// Base URL guests reach the relay at, such as `https://tma.example`.
     /// Without it, invite pages build links from the request's `Host`.
     pub public_url: Option<String>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            max_sessions: 1_000,
-            public_url: None,
-        }
-    }
+    /// A header a trusted reverse proxy sets to the client's address, such
+    /// as `x-forwarded-for` or `fly-client-ip`. Without it, limits and the
+    /// audit log use the TCP peer address. Only set it when every request
+    /// comes through that proxy: otherwise clients can forge it.
+    pub client_ip_header: Option<String>,
+    pub limits: Limits,
 }
 
 #[derive(Clone)]
 struct AppState {
     sessions: Arc<Sessions>,
     config: Arc<Config>,
+    guards: Arc<guard::Guards>,
+    metrics: Arc<metrics::Metrics>,
 }
 
-/// The relay's HTTP routes.
-pub fn router(config: Config) -> Router {
-    let state = AppState {
-        sessions: Arc::default(),
-        config: Arc::new(config),
-    };
-    Router::new()
-        .route(HOST_PATH, get(host::upgrade))
+impl AppState {
+    fn new(config: Config) -> Self {
+        Self {
+            sessions: Arc::default(),
+            guards: Arc::new(guard::Guards::new(&config.limits)),
+            config: Arc::new(config),
+            metrics: Arc::default(),
+        }
+    }
+}
+
+/// The relay's public routes. Serve them with the peer address attached
+/// (`into_make_service_with_connect_info::<SocketAddr>`), as [`serve`]
+/// does: without it, every request is refused.
+fn router(state: AppState) -> Router {
+    let guests = Router::new()
         .route("/j/{session_id}/{token}", get(invite::page))
         .route(
             "/j/{session_id}/{token}/mcp",
@@ -65,10 +79,38 @@ pub fn router(config: Config) -> Router {
                 .get(mcp::no_stream)
                 .merge(delete(mcp::leave)),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard::guest_rate,
+        ));
+    Router::new()
+        .route(HOST_PATH, get(host::upgrade))
+        .route("/healthz", get(metrics::healthz))
+        .merge(guests)
+        .layer(DefaultBodyLimit::max(state.config.limits.max_body_bytes))
         .with_state(state)
 }
 
 /// Serve the relay on `listener` until the process stops.
 pub async fn serve(listener: TcpListener, config: Config) -> std::io::Result<()> {
-    axum::serve(listener, router(config)).await
+    serve_with_metrics(listener, None, config).await
+}
+
+/// Serve the relay on `listener`, and Prometheus metrics at `/metrics` on
+/// `metrics`, which should not be reachable from the internet.
+pub async fn serve_with_metrics(
+    listener: TcpListener,
+    metrics: Option<TcpListener>,
+    config: Config,
+) -> std::io::Result<()> {
+    let state = AppState::new(config);
+    if let Some(metrics) = metrics {
+        let routes = Router::new()
+            .route("/metrics", get(metrics::metrics))
+            .route("/healthz", get(metrics::healthz))
+            .with_state(state.clone());
+        tokio::spawn(async move { axum::serve(metrics, routes).await });
+    }
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app).await
 }

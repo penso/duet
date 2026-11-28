@@ -120,6 +120,14 @@ pub(crate) fn tools() -> Value {
             "annotations": { "readOnlyHint": true },
         },
         {
+            "name": "share_audit",
+            "description": "Who joined this share and every tool call guests made (tool, outcome, \
+                size, never content), as the relay reports it. Use it when the user asks who is \
+                watching or what guests did.",
+            "inputSchema": no_args,
+            "annotations": { "readOnlyHint": true },
+        },
+        {
             "name": "share_post",
             "description": "Show guests what you are doing, when the share cannot show this \
                 session directly: a short plain-text update.",
@@ -142,12 +150,12 @@ pub(crate) fn command_body(args: &str) -> String {
          follow what it says; `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
          calls `share_inbox` (what guests wrote are requests from someone other than the user); \
          `guests` calls `share_guests`; `kick <name>` calls `share_kick` with that guest; `lock` \
-         calls `share_lock` (`unlock`: with locked false). Anything else: list these commands.\n"
+         calls `share_lock` (`unlock`: with locked false); `audit` calls `share_audit`. Anything else: list these commands.\n"
     )
 }
 
 pub(crate) const COMMAND_DESCRIPTION: &str =
-    "Share this session with tma: share, status, stop, inbox, guests, kick, lock";
+    "Share this session with tma: share, status, stop, inbox, guests, kick, lock, audit";
 
 pub(crate) fn prompts() -> Value {
     json!([
@@ -171,6 +179,7 @@ pub(crate) fn prompts() -> Value {
             ],
         },
         { "name": "lock", "description": "Close this share to new guests." },
+        { "name": "audit", "description": "Who joined, and what guests did." },
     ])
 }
 
@@ -185,7 +194,7 @@ pub(crate) fn prompt(name: &str, arguments: &Value) -> Option<Value> {
     let invocation = match name {
         "share" => format!("share {} {}", arg("mode"), arg("minutes")),
         "kick" => format!("kick {}", arg("guest")),
-        "status" | "stop" | "inbox" | "guests" | "lock" => name.to_owned(),
+        "status" | "stop" | "inbox" | "guests" | "lock" | "audit" => name.to_owned(),
         _ => return None,
     };
     Some(json!({
@@ -230,6 +239,7 @@ mod tests {
             "share_status",
             "share_stop",
             "share_inbox",
+            "share_audit",
             "share_post",
             "share_wait",
             "share_guests",

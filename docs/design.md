@@ -24,8 +24,31 @@ with temporary credentials, while a human supervises and approves writes.
 
 ## Relay
 
-Both public and self-hosted, like tmate: `share` defaults to a public relay,
-`--relay URL` or config picks another, and `tma relay` runs your own.
+Both public and self-hosted, like tmate. A host picks its relay with
+`--relay URL`, then `TMA_RELAY`, then `relay` in `~/.config/tma/config.toml`,
+and otherwise uses one on this machine, started on demand. `tma relay` runs
+your own; [deploy.md](deploy.md) covers running one in public (TLS proxy,
+`--public-url`, Docker, fly.io, systemd).
+
+A public relay protects itself with limits, all flags with defaults:
+sessions per address and opens per minute, guest requests per address per
+minute (checked before the link, so refusals reveal nothing), guests per
+session (`--max-guests`, the cap of the guest list below), request size, host output bandwidth (excess is read
+later, not dropped), and an idle timeout. Refusals are `429` with
+`Retry-After`. `/healthz` is public; Prometheus `/metrics` is served on a
+separate, private address and never names a session.
+
+### Audit log
+
+The relay is the only side that sees guest reads, so it records the audit:
+per session, who joined or was turned away, and every tool call with its
+outcome and sizes, never its content or a token. Entries name the guest
+(id, name, client) and the address it called from. Each entry goes to the relay's log
+(`tma_relay::audit`) and to the host as `RelayMessage::Audit` with a
+sequence number, so dropped entries show as a gap. The host keeps the last
+500 and shows them through `share_audit`; turned-away guests appear as
+supervisor notes, next to the join notes `GuestChanged` already gives. Hosts that predate the message ignore it. A dishonest relay could
+omit entries, but it cannot type: the host still decides every input.
 
 ## Flow
 
@@ -79,7 +102,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
 1. `tma install` registers `tma mcp` (stdio) in each installed harness:
    Claude Code, Codex, opencode, Gemini CLI. Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
-   `share_wait`, `share_post`, plus a `/tma` slash command per harness.
+   `share_wait`, `share_post`, `share_audit`, plus a `/tma` slash command
+   per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
    `tma install` must not auto-allow it.
@@ -312,7 +336,8 @@ injection could make the agent leak its own terminal.
   input is approved by a human unless the guest is in `bypass`.
 - Output is untrusted in both directions: host output can prompt-inject the
   guest agent, and guest input can steer the host agent. `session_info` says so.
-- Audit log of every guest read and write, visible to the supervisor.
+- Audit log of every guest read and write, visible to the supervisor
+  (see [Audit log](#audit-log)).
 - The relay sees plaintext in v1 (as with tmate) because it serves the MCP.
   End-to-end option: the guest runs `tma join --mcp <invite>` as a local stdio
   MCP that decrypts, and the relay only forwards ciphertext.
@@ -335,7 +360,8 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 3. **M2** input tools, approval overlay, live mode switching (done).
 4. **M3** `tma mcp` + `tma install`: share from an existing session in a
    tmux or Herdr pane (done); harness transcripts for plain terminals (done).
-5. **M4** revoke, audit log, scrollback; `wait_for_change` (done).
+5. **M4** `wait_for_change`, audit log, and relay limits (done); revoke and
+   scrollback next.
 6. **M5** ACP mode.
 7. **M6** `tma join` and a web viewer for humans; approve from the phone.
 
@@ -365,5 +391,5 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 ## Open questions
 
 1. End-to-end encryption in v1 or later?
-2. Public relay: who runs it, and abuse limits (session caps, bandwidth)?
+2. Public relay: who runs it? (Abuse limits are in place; see Relay.)
 3. Should guests see each other, and can the host share to several at once?

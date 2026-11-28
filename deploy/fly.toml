@@ -1,0 +1,48 @@
+# fly.io config for a public tma relay. From the repository root:
+#
+#   fly launch --no-deploy --copy-config -c deploy/fly.toml   # pick an app name
+#   fly deploy -c deploy/fly.toml --dockerfile Dockerfile
+#   fly scale count 1 -c deploy/fly.toml
+#
+# Sessions live in one relay's memory, so run exactly one machine: with two,
+# a guest can land on a machine that has never heard of the session.
+
+app = "tma-relay"
+primary_region = "cdg"
+
+[env]
+  # The public URL of the app; change it with the app name.
+  TMA_PUBLIC_URL = "https://tma-relay.fly.dev"
+  # Fly's proxy sets this header; clients cannot reach the app around it.
+  TMA_CLIENT_IP_HEADER = "fly-client-ip"
+  # Reachable on Fly's private network only, for its metrics scraper.
+  TMA_METRICS_LISTEN = "0.0.0.0:9091"
+  RUST_LOG = "tma_relay=info"
+
+[http_service]
+  internal_port = 7878
+  force_https = true
+  # Stopping the machine would end every live session.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 800
+    hard_limit = 1000
+
+  [[http_service.checks]]
+    grace_period = "5s"
+    interval = "15s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "2s"
+
+[metrics]
+  port = 9091
+  path = "/metrics"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

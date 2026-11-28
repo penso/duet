@@ -1,0 +1,57 @@
+# systemd unit for a tma relay behind a TLS proxy on the same host (see
+# deploy/Caddyfile and docs/deploy.md).
+#
+#   sudo install -m 0755 target/release/tma /usr/local/bin/tma
+#   sudo cp deploy/tma-relay.service /etc/systemd/system/
+#   sudo systemctl edit tma-relay   # set TMA_PUBLIC_URL to your domain
+#   sudo systemctl enable --now tma-relay
+
+[Unit]
+Description=tma relay
+Documentation=https://github.com/penso/tma/blob/main/docs/deploy.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/tma relay
+# Loopback only: the proxy is the way in, so its header can be trusted.
+Environment=TMA_LISTEN=127.0.0.1:7878
+Environment=TMA_PUBLIC_URL=https://tma.example.com
+Environment=TMA_CLIENT_IP_HEADER=x-forwarded-for
+Environment=TMA_METRICS_LISTEN=127.0.0.1:9091
+Environment=RUST_LOG=tma_relay=info
+Restart=on-failure
+RestartSec=2
+
+# The relay needs no files, no privileges, and only TCP.
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+LimitNOFILE=65536
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

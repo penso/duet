@@ -1,0 +1,12 @@
+# Caddy in front of a tma relay: TLS from Let's Encrypt, WebSockets and
+# all, with the relay on 127.0.0.1:7878 (deploy/tma-relay.service).
+#
+# Caddy replaces any X-Forwarded-For a client sends with the address it
+# saw, so the relay can trust it (--client-ip-header x-forwarded-for).
+#
+# Leave access logs off: join links carry their secret in the path, and a
+# log line would keep it. If you need logs, drop the URI from them.
+
+tma.example.com {
+	reverse_proxy 127.0.0.1:7878
+}

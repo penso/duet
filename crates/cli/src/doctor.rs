@@ -33,7 +33,9 @@ async fn relay_status(relay: &str) -> String {
         Err(_) if host::starts_on_demand(relay) => {
             "not running; `tma share` and `tma mcp` start one here when needed".into()
         },
-        Err(error) => format!("UNREACHABLE ({error:#}); pick another with --relay or TMA_RELAY"),
+        Err(error) => format!(
+            "UNREACHABLE ({error:#}); pick another with --relay, TMA_RELAY, or ~/.config/tma/config.toml"
+        ),
     }
 }
 

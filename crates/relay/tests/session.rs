@@ -90,12 +90,18 @@ async fn send(host: &mut Host, message: &HostMessage) -> Result<(), Error> {
     Ok(())
 }
 
-/// The next control message the host gets.
+/// The next control message the host gets, past audit entries (see
+/// `tests/limits.rs` for those).
 async fn next(host: &mut Host) -> Result<RelayMessage, Error> {
-    let Some(Ok(Message::Text(text))) = host.next().await else {
-        return Err("host got nothing".into());
-    };
-    Ok(serde_json::from_str(&text)?)
+    loop {
+        let Some(Ok(Message::Text(text))) = host.next().await else {
+            return Err("host got nothing".into());
+        };
+        match serde_json::from_str(&text)? {
+            RelayMessage::Audit { .. } => {},
+            other => return Ok(other),
+        }
+    }
 }
 
 /// The next message that is not a guest joining, leaving, or renaming.

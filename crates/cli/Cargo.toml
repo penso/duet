@@ -18,6 +18,7 @@ getrandom          = { workspace = true }
 hex                = { workspace = true }
 portable-pty       = { workspace = true }
 reqwest            = { workspace = true, features = ["query"] }
+rustls             = { workspace = true }
 secrecy            = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
@@ -26,6 +27,7 @@ tma-protocol       = { workspace = true }
 tma-relay          = { workspace = true }
 tokio              = { workspace = true }
 tokio-tungstenite  = { workspace = true }
+toml               = { workspace = true }
 tracing-subscriber = { workspace = true }
 vt100              = { workspace = true }
 
