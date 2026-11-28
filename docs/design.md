@@ -308,8 +308,10 @@ less a margin, 20 to 100 columns, 60 when unknown), and a question that
 still needs more than four rows is not asked there (`can_ask` is false):
 the next surface that can ask takes it, the `tma approve` pane in tmux or
 Herdr, and with none it is refused. The person never approves a part. At 100 columns that is about 400 characters,
-more than the review limit. Accept is a yes unless
-`allow` is false; decline and cancel are a no; no answer within 110 s (under
+more than the review limit. The `allow` box starts unticked, as pi's
+dialog starts on "No, refuse": a stray Enter or Accept alone refuses, and
+letting a guest through takes a tick, then Accept. Only an accept with
+`allow` true is a yes; any other accept, decline, and cancel are a no; no answer within 110 s (under
 the relay's two minutes) or an error means nobody was there. Notes go out as
 `notifications/message` (level `notice`, logger `tma`, following
 `logging/setLevel`); clients may only log those, so this surface never
@@ -335,8 +337,9 @@ they already are:
 - **opencode 2** (`opencode/form.rs`): a form in the shared session,
   through opencode's local server (`POST /api/session/<id>/form`). The
   TUI shows it in place of the prompt box: the whole question as its
-  title, then "Let it through to your agent?" with Yes selected, so Enter
-  is the approval; No or Esc (`cancelled`) refuse. tma polls the form's
+  title, then "Let it through to your agent?" with No selected, so a
+  stray Enter refuses and approving takes choosing Yes; Esc
+  (`cancelled`) refuses too. Only an answer of `allow: true` is a yes. tma polls the form's
   state and deletes the form when the guest stops waiting (110 s, like
   elicitation), so no stale question is left behind. opencode 2 also
   declares form elicitation and shows it as the same dialog; the session
