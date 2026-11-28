@@ -3,8 +3,15 @@
 //!
 //! Reads go through `git` itself, so they see exactly what the host's own
 //! tools see: `.gitignore` and other excludes, worktrees, the index.
-//! External diff drivers and text conversion are off, so a read never runs
-//! a program the repository configures.
+//!
+//! Paths with a `filter` attribute (git-crypt, LFS, any clean/smudge
+//! driver) are never read, listed, or diffed: their working tree copy may be
+//! the decrypted form of a file the repository keeps encrypted, and diffing
+//! one would run the driver's clean command. Every git call names
+//! [`UNFILTERED`] as its pathspec, so git skips them before running
+//! anything; external diff drivers, text conversion, and `core.fsmonitor`
+//! are off as well. With those, a read runs no program the repository
+//! configures.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -33,6 +40,10 @@ const PAGE_ENTRIES: usize = 1_000;
 
 /// New files named under a diff, at most.
 const MAX_NEW_FILES: usize = 200;
+
+/// The pathspec every read is limited to: paths whose `filter` attribute
+/// is unspecified (git's `attr` magic, since 2.13).
+const UNFILTERED: &str = ":(attr:!filter)";
 
 /// Room a page keeps for its header.
 const HEADER_ROOM: usize = 512;
@@ -96,6 +107,8 @@ impl Repo {
                 "--cached",
                 "--others",
                 "--exclude-standard",
+                "--",
+                UNFILTERED,
             ])
             .await?;
         let mut files: Vec<String> = out
@@ -137,7 +150,7 @@ impl Repo {
             format!(" under {under}")
         };
         let mut out = format!(
-            "{} files{place} (secret-looking and ignored files left out); entries {}-{}",
+            "{} files{place} (secret-looking, filtered, and ignored files left out); entries {}-{}",
             matching.len(),
             start + usize::from(end > start),
             end,
@@ -162,6 +175,9 @@ impl Repo {
         }
         if tma_protocol::code::is_secret_path(&path) {
             return Err(Refused::Secret(path).into());
+        }
+        if self.filtered(&path).await? {
+            return Err(Refused::Filtered(path).into());
         }
         if self.files().await?.binary_search(&path).is_err() {
             return Err(Refused::NotListed(path).into());
@@ -211,6 +227,7 @@ impl Repo {
         revs.extend(to);
         let mut names = vec!["diff", "--name-only", "-z", "--no-renames"];
         names.extend(&revs);
+        names.extend(["--", UNFILTERED]);
         let changed = self.git(&names).await?;
         let left_out = left_out(&changed.bytes)?;
         let mut args: Vec<OsString> = [
@@ -222,7 +239,7 @@ impl Repo {
         ]
         .iter()
         .chain(&revs)
-        .chain(&["--", "."])
+        .chain(&["--", UNFILTERED])
         .map(OsString::from)
         .collect();
         args.extend(left_out.iter().cloned());
@@ -265,10 +282,27 @@ impl Repo {
         Ok(page(&header, &text, offset))
     }
 
+    /// Whether `path` has a `filter` attribute, set, unset, or valued.
+    async fn filtered(&self, path: &str) -> Result<bool, ReadError> {
+        let out = self
+            .git(&["check-attr", "-z", "filter", "--", path])
+            .await?;
+        // `<path> NUL filter NUL <value> NUL`.
+        let value = out.bytes.split(|byte| *byte == 0).nth(2);
+        Ok(value != Some(b"unspecified".as_slice()))
+    }
+
     /// Untracked files git would add, shareable ones only.
     async fn new_files(&self) -> Result<Vec<String>, ReadError> {
         let out = self
-            .git(&["ls-files", "-z", "--others", "--exclude-standard"])
+            .git(&[
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+                "--",
+                UNFILTERED,
+            ])
             .await?;
         Ok(out
             .bytes

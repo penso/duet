@@ -57,6 +57,16 @@ fn fixture(name: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     git(&root, &["init", "-q", "-b", "main"])?;
     write("src/lib.rs", "fn one() {}\n")?;
     write(".gitignore", "target/\n")?;
+    // A git-crypt style file: encrypted in git, plaintext on disk. Its
+    // clean command leaves a mark if anything runs it.
+    write(
+        ".gitattributes",
+        "config/prod.yml filter=crypt diff=crypt\n",
+    )?;
+    write("config/prod.yml", "password: hunter2\n")?;
+    let mark = root.join("FILTER-RAN");
+    let clean = format!("touch '{}'; cat", mark.display());
+    git(&root, &["config", "filter.crypt.clean", &clean])?;
     write(".env", "TOKEN=first\n")?;
     write("deploy/server.pem", "-----BEGIN-----\n")?;
     git(&root, &["add", "-A"])?;
@@ -71,6 +81,8 @@ fn fixture(name: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     )?;
     write(".env", "TOKEN=working-secret\n")?;
     write("src/new.rs", "fn new() {}\n")?;
+    write("config/prod.yml", "password: changed-secret\n")?;
+    let _ = std::fs::remove_file(&mark);
     write("target/out.txt", "build output\n")?;
     write("big.txt", &"x".repeat(repo::MAX_FILE as usize + 1))?;
     std::fs::write(root.join("blob.bin"), [0_u8, 1, 2, 0])?;
@@ -102,6 +114,10 @@ async fn lists_shareable_files_only() -> TestResult {
         assert!(!files.contains(&hidden.to_owned()), "{hidden}: {files:?}");
     }
     assert!(files.iter().all(|path| !path.starts_with(".git/")));
+    assert!(
+        !files.contains(&"config/prod.yml".to_owned()),
+        "filtered: {files:?}"
+    );
     let under = repo.list(Some("src/"), 0).await?;
     assert!(under.starts_with("2 files under src"), "{under}");
     assert!(repo.list(Some("../.."), 0).await.is_err());
@@ -140,6 +156,7 @@ async fn reads_refuse_escapes_secrets_and_ignored_files() -> TestResult {
     refused("target/out.txt", "not a file git tracks").await?;
     refused("missing.rs", "not a file git tracks").await?;
     refused("big.txt", "too large").await?;
+    refused("config/prod.yml", "git filter").await?;
     refused("blob.bin", "binary").await?;
     #[cfg(unix)]
     {
@@ -173,14 +190,19 @@ async fn diffs_show_changes_without_secrets() -> TestResult {
     assert!(branch.contains("+fn branch_change"), "{branch}");
     assert!(!branch.contains("working_change"), "{branch}");
     let all = repo.diff(DiffScope::All, 0).await?;
+    assert!(
+        !fixture.root.join("FILTER-RAN").exists(),
+        "a read ran the repository's clean filter"
+    );
     assert!(all.contains("+fn branch_change") && all.contains("+fn working_change"));
     for diff in [&working, &branch, &all] {
-        assert!(
-            !diff.contains("secret") || !diff.contains("TOKEN"),
-            "{diff}"
-        );
+        assert!(!diff.contains("TOKEN="), "{diff}");
         assert!(!diff.contains(".env"), "{diff}");
         assert!(!diff.contains("target/out.txt"), "{diff}");
+        assert!(
+            !diff.contains("prod.yml") && !diff.contains("changed-secret"),
+            "{diff}"
+        );
         assert!(diff.contains("end of diff"), "{diff}");
     }
     Ok(())
@@ -323,4 +345,18 @@ async fn nobody_there_is_not_remembered_and_off_never_asks() -> TestResult {
     assert!(revoked.await?.end_share);
     assert_eq!(code.answers().get("g3"), Some(&false));
     Ok(())
+}
+
+#[tokio::test]
+async fn the_host_serves_a_bounded_number_of_reads_at_once() {
+    let code = Code::new(CodeAccess::On, &std::env::temp_dir()).await;
+    let held: Vec<_> = std::iter::from_fn(|| code.slot()).take(100).collect();
+    assert_eq!(
+        held.len(),
+        MAX_READS,
+        "more reads than the cap were let through"
+    );
+    assert!(code.slot().is_none());
+    drop(held);
+    assert!(code.slot().is_some(), "slots come back when reads finish");
 }

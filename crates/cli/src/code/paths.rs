@@ -16,6 +16,11 @@ pub(crate) enum Refused {
     Secret(String),
     #[error("`{0}` is not a file git tracks or would add (it may be ignored, or not exist)")]
     NotListed(String),
+    #[error(
+        "`{0}` has a git filter (such as git-crypt or LFS): its working copy may be a \
+         decrypted secret, so it is never shared"
+    )]
+    Filtered(String),
     #[error("`{0}` is or goes through a symbolic link, which is never followed")]
     Symlink(String),
     #[error("`{0}` is outside the repository")]

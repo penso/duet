@@ -175,6 +175,8 @@ fn is_secret_name(name: &str) -> bool {
         ".ssh",
         ".gnupg",
         ".aws",
+        ".kube",
+        "kubeconfig",
     ];
     const EXTENSIONS: &[&str] = &[
         ".pem",
@@ -191,12 +193,31 @@ fn is_secret_name(name: &str) -> bool {
         ".age",
         ".kdbx",
         ".ovpn",
+        ".ppk",
+        ".tfstate",
+        ".tfstate.backup",
+        ".tfvars",
     ];
     const WORDS: &[&str] = &["key", "secret", "credential", "password", "passwd"];
     name.starts_with(".env")
         || EXACT.contains(&name.as_str())
         || EXTENSIONS.iter().any(|ext| name.ends_with(ext))
         || WORDS.iter().any(|word| name.contains(word))
+        || (name.contains("token") && !is_source(&name))
+}
+
+/// Whether a name is source code or docs, by extension: `token.rs` or
+/// `tokenizer.py` is code about tokens, while `token.json`, `.vault-token`,
+/// or `gh_token` holds one.
+fn is_source(name: &str) -> bool {
+    const SOURCE: &[&str] = &[
+        "rs", "go", "py", "rb", "js", "mjs", "cjs", "ts", "tsx", "jsx", "java", "kt", "kts",
+        "scala", "swift", "m", "mm", "c", "h", "cc", "cpp", "hpp", "cs", "fs", "php", "lua", "ex",
+        "exs", "erl", "hs", "ml", "clj", "dart", "zig", "nim", "vue", "svelte", "md", "rst",
+        "html", "css", "scss",
+    ];
+    name.rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && SOURCE.contains(&ext))
 }
 
 #[cfg(test)]
@@ -230,10 +251,29 @@ mod tests {
             "id_ed25519",
             "a\\secrets\\b.txt",
             "db/password.txt",
+            "token.json",
+            "deploy/token.txt",
+            ".vault-token",
+            "home/gh_token",
+            "auth/TOKEN",
+            "infra/terraform.tfstate",
+            "infra/terraform.tfstate.backup",
+            "infra/prod.tfvars",
+            "ops/kubeconfig",
+            "home/.kube/config",
+            "putty/server.ppk",
         ] {
             assert!(is_secret_path(path), "{path}");
         }
-        for path in ["src/main.rs", "README.md", "docs/design.md", "Cargo.toml"] {
+        for path in [
+            "src/main.rs",
+            "README.md",
+            "docs/design.md",
+            "Cargo.toml",
+            "crates/relay/src/token.rs",
+            "src/tokenizer.py",
+            "docs/tokens.md",
+        ] {
             assert!(!is_secret_path(path), "{path}");
         }
     }

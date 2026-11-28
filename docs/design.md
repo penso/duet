@@ -488,17 +488,26 @@ nothing is read from anywhere but the host's own disk, by the host.
   `HostMessage::CodeResult { request_id, result }` (text, or a refusal
   for the guest). With `--via sheprd` the same session code runs in the
   host's process, so both transports share one path. At most 8 reads wait
-  per session, each for two minutes.
+  per session on the relay, each for two minutes, and the host serves at
+  most 8 at once itself (each runs git), refusing more at once rather than
+  trusting the relay's limit.
 - **Scope**, checked on the host (`crates/cli/src/code/`): the git root
   (`git rev-parse --show-toplevel`) of the directory the share started
   in. Paths are relative, without `..`, `.`, empty parts, backslashes, or
   NUL; `.git` is refused anywhere in a path. A file must be one git lists
   (`ls-files --cached --others --exclude-standard`), so ignored files are
   never read; every component is checked not to be a symbolic link, and
-  the resolved path must stay under the root. Secret-looking paths
+  the resolved path must stay under the root. Paths with a git `filter`
+  attribute (set, unset, or valued: git-crypt, LFS, any clean/smudge
+  driver) are never read, listed, or diffed: the working copy of a
+  git-crypt file is its plaintext. Every git call is limited to the
+  pathspec `:(attr:!filter)`, so git skips them before running any
+  driver; `read_file` names the reason. Secret-looking paths
   (`tma_protocol::code::is_secret_path`: `.env*`, key and certificate
-  extensions, names holding `key`, `secret`, `credential`, or `password`,
-  `.ssh`, `.aws`, `.netrc`, ...) are refused with a clear message, left
+  extensions, `*.tfstate`, `*.tfvars`, `*.ppk`, names holding `key`,
+  `secret`, `credential`, or `password`, names holding `token` unless
+  they are source or docs (`token.rs` is code, `token.json` a token),
+  `.ssh`, `.aws`, `.kube`, `kubeconfig`, `.netrc`, ...) are refused with a clear message, left
   out of listings, and excluded from diffs by pathspec (the diff header
   counts them). The match is on names only, never content: a secret
   in an ordinarily named file is read like any other, which the README
@@ -512,7 +521,9 @@ nothing is read from anywhere but the host's own disk, by the host.
   pages 1,000 paths. `read_file { path, start_line, end_line }` reads
   UTF-8 text up to 4 MiB, numbered, a page at a time. Git runs with a
   10 s limit, `core.fsmonitor` off, no optional locks, and `GIT_DIR`-style
-  variables removed.
+  variables removed. With filtered paths skipped and external diff and
+  text conversion off, a read runs no program the repository configures
+  (hooks never run for these commands).
 - **Audit**: code calls are audited like any tool, with the path a
   `read_file` or `list_files` named (`AuditEvent::Call::path`, at most
   256 characters), never what was read.

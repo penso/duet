@@ -31,7 +31,7 @@ use tokio_tungstenite::{
 
 use crate::{
     audit::AuditLog,
-    code::{Code, SharedCode},
+    code::{self, Code, SharedCode},
     conn::Conn,
     e2e,
     guests::{self, Kicked},
@@ -505,9 +505,19 @@ impl Link {
                 call,
                 guest,
             } => {
+                let Some(slot) = self.code.slot() else {
+                    let result = CodeResult::Error {
+                        message: code::BUSY.to_owned(),
+                    };
+                    return self
+                        .conn
+                        .send(&HostMessage::CodeResult { request_id, result })
+                        .await;
+                };
                 let (code, kicked) = (self.code.clone(), self.kicked.clone());
                 let (supervisor, events_tx) = (supervisor.clone(), events_tx.clone());
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let served = code.serve(&guest, call, &supervisor, &kicked).await;
                     let result = served.result;
                     let _ = events_tx

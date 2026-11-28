@@ -19,6 +19,7 @@ use tma_protocol::{
     code::{CodeAccess, CodeCall, CodeDecision, CodeResult},
     guest::Guest,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use self::repo::Repo;
 use crate::{
@@ -36,7 +37,16 @@ pub(crate) struct Code {
     answers: Mutex<HashMap<String, bool>>,
     /// One question at a time, so a guest's burst of reads asks once.
     asking: tokio::sync::Mutex<()>,
+    /// Reads served at once, whatever the relay lets through: each runs
+    /// git, so a relay that misbehaves must not fork without bound.
+    slots: Arc<Semaphore>,
 }
+
+/// Code reads served at once on the host.
+const MAX_READS: usize = 8;
+
+/// What a guest hears when the host is already serving [`MAX_READS`].
+pub(crate) const BUSY: &str = "The host has too many code reads in progress; try again shortly.";
 
 /// What serving a read did.
 pub(crate) struct Served {
@@ -57,6 +67,7 @@ impl Code {
             repo,
             answers: Mutex::default(),
             asking: tokio::sync::Mutex::default(),
+            slots: Arc::new(Semaphore::new(MAX_READS)),
         }
     }
 
@@ -68,6 +79,12 @@ impl Code {
         self.answers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A place to serve one read, or `None` when [`MAX_READS`] are being
+    /// served: the read is then refused with [`BUSY`], never queued.
+    pub(crate) fn slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().ok()
     }
 
     /// What the person is told when a guest joins.
