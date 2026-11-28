@@ -358,7 +358,9 @@ export default function (pi: ExtensionAPI) {
 	/** Call a tma tool, for the model (`fromModel`) or for `/tma`. */
 	async function run(ctx: ExtensionContext, name: string, args: Json, fromModel: boolean): Promise<ToolResult> {
 		ui = ctx;
-		if (name === "share" && fromModel && !shared) {
+		// Always ask: `shared` is only this extension's view, and a share can
+		// end without it knowing (the link expired, the relay closed it).
+		if (name === "share" && fromModel) {
 			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}`;
 			const allowed = await ask(
 				ctx,
