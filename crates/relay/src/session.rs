@@ -13,7 +13,7 @@ use tma_protocol::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{changes::Changes, guest::Guests, token::TokenHash};
+use crate::{audit::Audit, changes::Changes, guest::Guests, token::TokenHash};
 
 /// Lines of history kept per session for scrollback.
 const SCROLLBACK_LINES: usize = 1_000;
@@ -42,6 +42,10 @@ pub(crate) struct Session {
     /// What guests wait on with `wait_for_change`.
     pub(crate) changes: Changes,
     pub(crate) guests: Guests,
+    /// Its guests and what they did.
+    pub(crate) audit: Audit,
+    /// Last host message or guest call, for the idle timeout.
+    pub(crate) last_active: Instant,
     to_host: mpsc::Sender<RelayMessage>,
     pending: HashMap<u64, oneshot::Sender<Outcome>>,
     next_request: u64,
@@ -74,10 +78,16 @@ impl Session {
                 let (rows, cols) = dims(size);
                 vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
             },
+            audit: Audit::default(),
+            last_active: Instant::now(),
             to_host,
             pending: HashMap::new(),
             next_request: 0,
         }
+    }
+
+    pub(crate) fn touch(&mut self) {
+        self.last_active = Instant::now();
     }
 
     /// Send a request to the host; the receiver resolves with its answer.
@@ -190,6 +200,10 @@ impl Sessions {
 
     pub(crate) fn remove(&self, id: &str) {
         self.map().remove(id);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map().len()
     }
 }
 

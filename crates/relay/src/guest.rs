@@ -54,8 +54,8 @@ pub(crate) fn summary(session: &SharedSession) -> Summary {
     }
 }
 
-/// Guests connected at once, per session.
-const MAX_GUESTS: usize = 16;
+/// Guests connected at once, per session, unless the relay says otherwise.
+pub(crate) const MAX_GUESTS: usize = 16;
 
 /// A full session makes room by dropping a guest idle at least this long.
 const EVICT_IDLE: Duration = Duration::from_secs(5 * 60);
@@ -83,12 +83,19 @@ impl Entry {
 
 /// A session's guests. Each joins through the share's link and gets its
 /// own token, so the host can end one guest's access without the others'.
-#[derive(Default)]
 pub(crate) struct Guests {
     entries: Vec<Entry>,
     next_id: u32,
     /// Closed to new guests by the host.
     pub(crate) locked: bool,
+    /// Guests connected at once.
+    max: usize,
+}
+
+impl Default for Guests {
+    fn default() -> Self {
+        Self::with_max(MAX_GUESTS)
+    }
 }
 
 /// Why a guest could not join.
@@ -100,16 +107,25 @@ pub(crate) enum JoinError {
 }
 
 impl Guests {
+    pub(crate) fn with_max(max: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 0,
+            locked: false,
+            max,
+        }
+    }
+
     /// Admit a new guest connecting with MCP client `client`. Returns the
     /// guest and the token it must send on every later request.
     pub(crate) fn join(&mut self, client: &str) -> Result<(Guest, String), JoinError> {
         if self.locked {
             return Err(JoinError::Locked);
         }
-        if self.entries.len() >= MAX_GUESTS {
+        if self.entries.len() >= self.max {
             self.evict_idle();
         }
-        if self.entries.len() >= MAX_GUESTS {
+        if self.entries.len() >= self.max {
             return Err(JoinError::Full);
         }
         let token = random_hex(16).map_err(|_| JoinError::Token)?;

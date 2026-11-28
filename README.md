@@ -67,11 +67,17 @@ brew install penso/tap/tma   # coming with the first release
 checks the relay, which agents have tma installed, and what `tma mcp`
 would share from this terminal.
 
-Run a relay. There is no public relay yet, so start your own:
+tma starts a relay on this machine when none is running, which is enough
+for guests on the same machine. To share beyond it, run a relay in public
+([docs/deploy.md](docs/deploy.md): Docker, fly.io, or systemd behind Caddy)
+and point tma at it:
 
 ```bash
-tma relay --listen 127.0.0.1:7878
+tma relay --public-url https://tma.example.com   # on the server, behind TLS
+mkdir -p ~/.config/tma && echo 'relay = "https://tma.example.com"' > ~/.config/tma/config.toml
 ```
+
+`--relay URL` or `TMA_RELAY` override the config file for one command.
 
 Share an agent:
 
@@ -111,7 +117,8 @@ Then, in any agent, type `/tma share` (`/tma share auto 60` for a mode and
 minutes; in Codex, `/prompts:tma share`), or just say *"share this with
 Alex"*: the agent calls tma's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/tma status`,
-`/tma stop`, and `/tma inbox` do what they say.
+`/tma stop`, and `/tma inbox` do what they say; `/tma audit` shows who
+joined and every call guests made.
 
 tma finds what to share by itself, first match wins, and `/tma status`
 says how guests read and write:
@@ -225,6 +232,10 @@ tma exposes a live terminal, so it is built to fail closed:
   30 minute default, 24 hour cap. Wrong, expired, and unknown links all
   look the same. Each guest then gets its own token, so kicking one ends
   only theirs.
+- **Public relays are limited and audited.** Per-address rates and session
+  caps, guests per session, request size, host bandwidth, and an idle
+  timeout, with `429` and `Retry-After`. The host sees who joined, from
+  where, and every guest call (tool, outcome, size, never content).
 - **Guest content is untrusted.** Screen text can try to prompt-inject the
   guest agent, and guest text the host; tma tells both sides so.
 
@@ -243,7 +254,9 @@ and opencode as guests:
 - [x] Sheprd chats, tmux and Herdr panes, or any terminal (inbox fallback)
 - [x] Claude Code, Codex, and opencode transcripts in any terminal
 - [ ] End-to-end encrypted transport over Sheprd's relay
-- [ ] A public relay
+- [x] A relay ready for the internet: limits, audit log, metrics, and
+      Docker, fly.io, and systemd setups ([docs/deploy.md](docs/deploy.md))
+- [ ] A public relay run for everyone
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
 - [x] Named guests: list, kick one, lock the link to newcomers

@@ -1,6 +1,8 @@
 mod approve;
+mod audit;
 mod catalog;
 mod channel;
+mod config;
 mod conversation;
 mod doctor;
 mod guests;
@@ -13,6 +15,7 @@ mod mcp_server;
 mod opencode;
 mod overlay;
 mod pane;
+mod relay;
 mod share;
 mod sheprd;
 mod sink;
@@ -21,12 +24,9 @@ mod transcript;
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use clap::{Parser, Subcommand};
 use tma_protocol::Mode;
-use tokio::net::TcpListener;
-
-const DEFAULT_RELAY: &str = "http://127.0.0.1:7878";
 
 /// `tma --version`: the package version and the commit it was built from.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TMA_GIT_COMMIT"), ")");
@@ -50,9 +50,10 @@ enum Command {
         /// How long the link stays valid, in minutes.
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
-        /// Relay URL.
-        #[arg(long, env = "TMA_RELAY", default_value = DEFAULT_RELAY)]
-        relay: String,
+        /// Relay URL (default: `relay` in ~/.config/tma/config.toml, else a
+        /// relay on this machine, started on demand).
+        #[arg(long, env = "TMA_RELAY")]
+        relay: Option<String>,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
         #[arg(last = true, required = true)]
         agent: Vec<OsString>,
@@ -61,8 +62,9 @@ enum Command {
     Join { link: String },
     /// Serve the stdio MCP an agent uses to share its own session.
     Mcp {
-        #[arg(long, env = "TMA_RELAY", default_value = DEFAULT_RELAY)]
-        relay: String,
+        /// Relay URL, as for `share`.
+        #[arg(long, env = "TMA_RELAY")]
+        relay: Option<String>,
     },
     /// Register `tma mcp` in Claude Code, Codex, Gemini CLI, and opencode.
     Install {
@@ -79,8 +81,9 @@ enum Command {
     /// Check the relay, the harnesses tma is installed in, and what
     /// `tma mcp` would share from this terminal.
     Doctor {
-        #[arg(long, env = "TMA_RELAY", default_value = DEFAULT_RELAY)]
-        relay: String,
+        /// Relay URL, as for `share`.
+        #[arg(long, env = "TMA_RELAY")]
+        relay: Option<String>,
     },
     /// Answer guest requests for a share started by `tma mcp`.
     Approve {
@@ -88,13 +91,7 @@ enum Command {
         socket: PathBuf,
     },
     /// Run a relay.
-    Relay {
-        #[arg(long, default_value = "127.0.0.1:7878")]
-        listen: String,
-        /// Base URL guests use to reach this relay, for invite pages.
-        #[arg(long, env = "TMA_PUBLIC_URL")]
-        public_url: Option<String>,
-    },
+    Relay(relay::RelayArgs),
 }
 
 #[tokio::main]
@@ -108,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let ttl = Duration::from_secs(ttl_minutes.saturating_mul(60));
             let code = share::run(share::ShareArgs {
-                relay,
+                relay: config::relay(relay)?,
                 mode,
                 ttl,
                 agent,
@@ -117,27 +114,14 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(code)
         },
         Command::Join { .. } => bail!("join is not implemented yet"),
-        Command::Mcp { relay } => mcp_server::run(relay).await,
+        Command::Mcp { relay } => mcp_server::run(config::relay(relay)?).await,
         Command::Install {
             harnesses,
             relay,
             dry_run,
         } => install::run(&harnesses, relay.as_deref(), dry_run),
-        Command::Doctor { relay } => doctor::run(&relay).await,
+        Command::Doctor { relay } => doctor::run(&config::relay(relay)?).await,
         Command::Approve { socket } => approve::client(&socket).await,
-        Command::Relay { listen, public_url } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                .init();
-            let listener = TcpListener::bind(&listen)
-                .await
-                .with_context(|| format!("could not listen on {listen}"))?;
-            eprintln!("tma relay listening on http://{}", listener.local_addr()?);
-            let config = tma_relay::Config {
-                public_url,
-                ..tma_relay::Config::default()
-            };
-            Ok(tma_relay::serve(listener, config).await?)
-        },
+        Command::Relay(args) => relay::run(args).await,
     }
 }

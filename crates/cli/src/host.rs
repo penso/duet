@@ -25,6 +25,7 @@ use tokio_tungstenite::{
 };
 
 use crate::{
+    audit::AuditLog,
     guests::{self, Kicked},
     sink::Sink,
 };
@@ -86,6 +87,8 @@ pub(crate) struct Supervisor {
 pub(crate) struct Link {
     socket: Socket,
     pub(crate) join_link: String,
+    /// What guests did, as the relay reports it.
+    pub(crate) audit: AuditLog,
     mode: Mode,
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
@@ -131,6 +134,7 @@ pub(crate) async fn open(
     Ok(Link {
         socket,
         join_link: format!("{relay}{join_path}"),
+        audit: AuditLog::default(),
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
@@ -145,6 +149,10 @@ async fn connect(relay: &str) -> anyhow::Result<Socket> {
     let attempt = || tokio_tungstenite::connect_async_with_config(&ws_url, Some(config), false);
     match attempt().await {
         Ok((socket, _)) => return Ok(socket),
+        // The relay answered, and said no: a limit, most likely.
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            bail!("{}", refusal(&response))
+        },
         Err(error) if loopback_listen_address(relay).is_none() => {
             return Err(error).with_context(|| format!("could not reach the relay at {relay}"));
         },
@@ -179,6 +187,26 @@ pub(crate) async fn probe(relay: &str) -> anyhow::Result<()> {
 /// Whether a relay URL is one `tma share` and `tma mcp` start on demand.
 pub(crate) fn starts_on_demand(relay: &str) -> bool {
     loopback_listen_address(relay.trim_end_matches('/')).is_some()
+}
+
+/// What a relay that refused the connection said, safe to print.
+fn refusal(response: &tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>) -> String {
+    let body = response
+        .body()
+        .as_deref()
+        .map(|body| printable(String::from_utf8_lossy(body).trim(), 200))
+        .unwrap_or_default();
+    let retry = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|secs| format!(", retry in {secs} s"))
+        .unwrap_or_default();
+    format!(
+        "the relay refused the session ({}{retry}): {body}",
+        response.status()
+    )
 }
 
 /// `host:port` for an `http://` relay on this machine.
@@ -385,7 +413,17 @@ impl Link {
                     let _ = reply.send(guests);
                 }
             },
-            RelayMessage::Opened { .. } | RelayMessage::Error { .. } => {},
+            RelayMessage::Audit { entry } => {
+                if let Some(note) = self.audit.push(entry) {
+                    let _ = supervisor.notes.try_send(note);
+                }
+            },
+            RelayMessage::Error { message } => {
+                let _ = supervisor
+                    .notes
+                    .try_send(format!("relay says: {}", printable(&message, 200)));
+            },
+            RelayMessage::Opened { .. } => {},
         }
         Ok(())
     }
@@ -560,6 +598,22 @@ mod tests {
             "wss://tma.example/host"
         );
         assert!(websocket_url("tma.example").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refusals_show_status_and_retry() -> anyhow::Result<()> {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(429)
+            .header("retry-after", "20")
+            .body(Some(
+                b"too many sessions opened from your address\x1b[2J".to_vec(),
+            ))?;
+        assert_eq!(
+            refusal(&response),
+            "the relay refused the session (429 Too Many Requests, retry in 20 s): \
+             too many sessions opened from your address\\u{1b}[2J"
+        );
         Ok(())
     }
 

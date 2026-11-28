@@ -1,13 +1,13 @@
 //! The host WebSocket: opens a session and feeds its screen.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{
         State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use tma_protocol::wire::{HostMessage, MAX_FRAME_BYTES, RelayMessage, join_path};
 use tokio::sync::mpsc;
@@ -16,16 +16,36 @@ use tracing::debug;
 /// Messages from guests waiting to go out to the host.
 const TO_HOST_QUEUE: usize = 32;
 
+/// Audit entries waiting to go out to the host; more are dropped.
+const AUDIT_QUEUE: usize = 64;
+
+/// Seconds of host output a session may send in one burst.
+const BURST_SECS: u64 = 4;
+
 use crate::{
     AppState,
+    audit::Audit,
     changes::Change,
+    client::Client,
+    guard,
+    guest::Guests,
+    limits::{Bucket, Slot},
     session::{Session, dims, lock},
     token::{TokenHash, random_hex},
 };
 
-pub(crate) async fn upgrade(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+pub(crate) async fn upgrade(
+    State(state): State<AppState>,
+    client: Client,
+    ws: WebSocketUpgrade,
+) -> Response {
+    // Refuse before the upgrade, so the host sees a plain 429.
+    let slot = match guard::open_session(&state, client) {
+        Ok(slot) => slot,
+        Err(refusal) => return refusal.into_response(),
+    };
     ws.max_message_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| run(state, socket))
+        .on_upgrade(move |socket| run(state, socket, slot))
 }
 
 async fn send(socket: &mut WebSocket, message: &RelayMessage) -> bool {
@@ -45,7 +65,35 @@ async fn refuse(mut socket: WebSocket, message: impl Into<String>) {
     .await;
 }
 
-async fn run(state: AppState, mut socket: WebSocket) {
+/// Host output allowance: `rate` bytes a second, a few seconds of burst.
+struct Bandwidth {
+    bucket: Bucket,
+    rate: f64,
+    capacity: f64,
+}
+
+impl Bandwidth {
+    fn new(bytes_per_sec: u64) -> Self {
+        let rate = bytes_per_sec.max(1) as f64;
+        let capacity = rate * BURST_SECS as f64;
+        Self {
+            bucket: Bucket::full(capacity, Instant::now()),
+            rate,
+            capacity,
+        }
+    }
+
+    /// Spend `bytes`; returns when the host may be read again.
+    fn spend(&mut self, bytes: usize) -> Option<tokio::time::Instant> {
+        let now = Instant::now();
+        let wait = self
+            .bucket
+            .spend(now, bytes as f64, self.rate, self.capacity);
+        (!wait.is_zero()).then(|| (now + wait).into())
+    }
+}
+
+async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     let Some(Ok(Message::Text(first))) = socket.recv().await else {
         return;
     };
@@ -62,9 +110,11 @@ async fn run(state: AppState, mut socket: WebSocket) {
     let (Ok(session_id), Ok(guest_token)) = (random_hex(8), random_hex(16)) else {
         return refuse(socket, "relay could not generate a token").await;
     };
+    let limits = state.config.limits.clone();
     let ttl = Duration::from_secs(ttl_secs);
     let (to_host, mut from_guests) = mpsc::channel(TO_HOST_QUEUE);
-    let session = Session::new(
+    let (audit_tx, mut audit_rx) = mpsc::channel(AUDIT_QUEUE);
+    let mut session = Session::new(
         label,
         mode,
         ttl,
@@ -73,13 +123,16 @@ async fn run(state: AppState, mut socket: WebSocket) {
         TokenHash::of(&guest_token),
         to_host,
     );
+    session.audit = Audit::new(session_id.clone(), audit_tx);
+    session.guests = Guests::with_max(limits.max_guests);
     let expires_at = session.expires_at;
     let Ok(session) = state
         .sessions
-        .insert(session_id.clone(), session, state.config.max_sessions)
+        .insert(session_id.clone(), session, limits.max_sessions)
     else {
         return refuse(socket, "relay is full, try again later").await;
     };
+    state.metrics.session_opened();
     let opened = RelayMessage::Opened {
         join_path: join_path(&session_id, &guest_token),
         session_id: session_id.clone(),
@@ -88,17 +141,53 @@ async fn run(state: AppState, mut socket: WebSocket) {
         debug!(%session_id, ?mode, "session opened");
         let expiry = tokio::time::sleep_until(expires_at.into());
         tokio::pin!(expiry);
+        let mut bandwidth = Bandwidth::new(limits.host_bytes_per_sec);
+        // While set, the host is not read: TCP slows it down for us.
+        let mut throttled: Option<tokio::time::Instant> = None;
         loop {
+            let idle_at = lock(&session).last_active + limits.idle_timeout;
             let message = tokio::select! {
                 () = &mut expiry => break,
+                () = tokio::time::sleep_until(idle_at.into()) => {
+                    // Guest calls move `last_active` without waking us.
+                    if lock(&session).last_active + limits.idle_timeout > Instant::now() {
+                        continue;
+                    }
+                    state.metrics.session_idle_closed();
+                    let minutes = limits.idle_timeout.as_secs().div_ceil(60);
+                    let message = format!("session closed after {minutes} idle minutes");
+                    send(&mut socket, &RelayMessage::Error { message }).await;
+                    break;
+                },
+                () = tokio::time::sleep_until(throttled.unwrap_or_else(tokio::time::Instant::now)),
+                    if throttled.is_some() => {
+                    throttled = None;
+                    continue;
+                },
                 Some(outgoing) = from_guests.recv() => {
                     if send(&mut socket, &outgoing).await {
                         continue;
                     }
                     break;
                 },
-                message = socket.recv() => message,
+                Some(entry) = audit_rx.recv() => {
+                    if send(&mut socket, &entry).await {
+                        continue;
+                    }
+                    break;
+                },
+                message = socket.recv(), if throttled.is_none() => message,
             };
+            let len = match &message {
+                Some(Ok(Message::Binary(bytes))) => bytes.len(),
+                Some(Ok(Message::Text(text))) => text.len(),
+                _ => 0,
+            };
+            if len > 0 {
+                state.metrics.host_bytes(len);
+                throttled = bandwidth.spend(len);
+                lock(&session).touch();
+            }
             match message {
                 Some(Ok(Message::Binary(bytes))) => {
                     let mut guard = lock(&session);
@@ -149,5 +238,6 @@ async fn run(state: AppState, mut socket: WebSocket) {
     state.sessions.remove(&session_id);
     // Wake guests waiting on it: nothing will change again.
     lock(&session).changes.bump(Change::Ended);
+    drop(slot);
     debug!(%session_id, "session closed");
 }

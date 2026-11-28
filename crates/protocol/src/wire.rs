@@ -152,6 +152,11 @@ pub enum RelayMessage {
     Guests {
         guests: Vec<GuestStatus>,
     },
+    /// What a guest did, as the relay saw it: never what it read or typed.
+    /// Hosts that predate it ignore it.
+    Audit {
+        entry: AuditEntry,
+    },
 }
 
 /// What happened to a guest, for [`RelayMessage::GuestChanged`].
@@ -163,6 +168,64 @@ pub enum GuestChange {
     Renamed,
     /// It ended its MCP session.
     Left,
+}
+
+/// One line of a session's audit log, recorded by the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// Counts up from 1 per session; a gap means entries were dropped.
+    pub seq: u64,
+    /// Seconds since the session opened.
+    pub secs: u64,
+    /// Who: `None` for a guest that was turned away before it joined.
+    pub guest: Option<Guest>,
+    /// The guest's network address as the relay saw it.
+    pub from: String,
+    pub event: AuditEvent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuditEvent {
+    /// A guest joined (its MCP `initialize`).
+    Joined,
+    /// A new guest was refused: the share was full or locked.
+    TurnedAway,
+    /// A tool call: its name, outcome, and sizes in bytes, never content.
+    Call {
+        /// `None` for a tool the relay does not know.
+        tool: Option<GuestTool>,
+        outcome: CallOutcome,
+        request_bytes: u64,
+        response_bytes: u64,
+    },
+}
+
+/// The guest MCP tools, as named on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestTool {
+    SessionInfo,
+    ReadScreen,
+    ReadConversation,
+    WaitForChange,
+    SendPrompt,
+    SendKeys,
+    Interrupt,
+    RequestMode,
+    SendMessage,
+    SetName,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallOutcome {
+    /// The tool succeeded.
+    Ok,
+    /// The tool ran and reported an error: refused, denied, timed out...
+    Error,
+    /// Bad arguments or an unknown tool.
+    Invalid,
 }
 
 /// Path of a session's join link. `GET` returns instructions for humans
@@ -206,6 +269,33 @@ mod tests {
                 guest: None,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn audit_entries_round_trip() -> Result<(), serde_json::Error> {
+        let audit = RelayMessage::Audit {
+            entry: AuditEntry {
+                seq: 3,
+                secs: 12,
+                guest: Some(Guest {
+                    id: "g1".into(),
+                    name: "Alex".into(),
+                    client: "claude-code".into(),
+                }),
+                from: "203.0.113.7".into(),
+                event: AuditEvent::Call {
+                    tool: Some(GuestTool::ReadScreen),
+                    outcome: CallOutcome::Ok,
+                    request_bytes: 80,
+                    response_bytes: 2_000,
+                },
+            },
+        };
+        let json = serde_json::to_string(&audit)?;
+        assert!(json.contains("\"tool\":\"read_screen\""), "{json}");
+        assert!(json.contains("\"kind\":\"call\""), "{json}");
+        assert_eq!(serde_json::from_str::<RelayMessage>(&json)?, audit);
         Ok(())
     }
 }

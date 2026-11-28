@@ -1,0 +1,73 @@
+//! `~/.config/tma/config.toml`: defaults for flags left out.
+//!
+//! ```toml
+//! relay = "https://tma.example.com"
+//! ```
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::Deserialize;
+
+/// The relay used when neither `--relay` nor `TMA_RELAY` names one and the
+/// config file does not either: one on this machine, started on demand.
+pub(crate) const DEFAULT_RELAY: &str = "http://127.0.0.1:7878";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    relay: Option<String>,
+}
+
+/// `$XDG_CONFIG_HOME/tma/config.toml`, else `~/.config/tma/config.toml`.
+fn path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
+    Some(base.join("tma").join("config.toml"))
+}
+
+fn load(path: &Path) -> anyhow::Result<Config> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).with_context(|| format!("invalid {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+/// The relay to use: `chosen` (`--relay` or `TMA_RELAY`), then the config
+/// file's, then [`DEFAULT_RELAY`].
+pub(crate) fn relay(chosen: Option<String>) -> anyhow::Result<String> {
+    if let Some(relay) = chosen {
+        return Ok(relay);
+    }
+    let from_file = match path() {
+        Some(path) => load(&path)?.relay,
+        None => None,
+    };
+    Ok(from_file.unwrap_or_else(|| DEFAULT_RELAY.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_relay_and_rejects_typos() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("tma-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join("config.toml");
+        assert_eq!(load(&file)?.relay, None, "a missing file is no config");
+        std::fs::write(&file, "relay = \"https://tma.example.com\"\n")?;
+        assert_eq!(
+            load(&file)?.relay.as_deref(),
+            Some("https://tma.example.com")
+        );
+        std::fs::write(&file, "relya = \"https://tma.example.com\"\n")?;
+        assert!(load(&file).is_err());
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(relay(Some("http://x".into()))?, "http://x");
+        Ok(())
+    }
+}
