@@ -583,8 +583,12 @@ may take a while), recording the prompt in the same step. It sends the guest's u
 surface; reaching a cap is noted once. A cap on what the source cannot
 measure is refused when it is set (`share` fails, `tma share` of anything
 but Claude Code exits), so a share is never silently read-only. The cap is
-checked against what was counted so far: the one turn that crosses it
-runs to its end. Raising a cap lets a guest spend more, so `share_cap` is a tool
+checked against what was counted so far: the turn that crosses it runs to
+its end, and since a prompt is let through once the last one's turn has
+started (a terminal may queue it), at most one more turn after it. A
+Sheprd chat names the guest on its turn, so the wait ends when that turn
+shows. Pending prompts are bounded per guest (eight): a guest that floods
+loses track of its own, never another guest's. Raising a cap lets a guest spend more, so `share_cap` is a tool
 call the person approves in their harness, like `share`, and every change
 is noted on every surface. A guest that rejoins gets a new id and a new
 account: when one leaves at its cap, the note says so; lock the share to

@@ -316,7 +316,7 @@ fn meter_turns(transcript: &Transcript, meter: &mut Meter) {
         match &entry.kind {
             EntryKind::User {
                 guest: Some(guest), ..
-            } => meter.prompt_by(tma_guest_id(guest)),
+            } => meter.prompt_by(&format!("user-{}", entry.id.0), tma_guest_id(guest)),
             // A chat older than guest prompts got them framed, as text.
             EntryKind::User { text, .. } => {
                 meter.prompt_once(&format!("user-{}", entry.id.0), text)
@@ -472,7 +472,23 @@ mod tests {
             name: "Alex".into(),
             client: "codex".into(),
         };
-        ledger.delivered(Some(&alex), "add a test", crate::usage::Form::Untracked);
+        let capped = Cap {
+            tokens: Some(1_000_000),
+            cost_micros: None,
+        };
+        assert!(ledger.set_cap(None, capped).is_ok());
+        let add = tma_protocol::Input::Prompt {
+            text: "add a test".into(),
+        };
+        assert!(
+            ledger
+                .admit(Some(&alex), &add, crate::usage::Form::Named)
+                .is_ok()
+        );
+        assert!(
+            ledger.budget(Some(&alex)).1.waiting,
+            "until the chat shows it"
+        );
         ledger.delivered(Some(&alex), "and docs", crate::usage::Form::Framed);
         let turn = |input, output| {
             serde_json::from_value::<EntryKind>(serde_json::json!({
@@ -520,6 +536,7 @@ mod tests {
         let mut meter = Meter::new(&ledger);
         meter_turns(&transcript, &mut meter);
         meter_turns(&transcript, &mut meter);
+        assert!(!ledger.budget(Some(&alex)).1.waiting, "its turn was seen");
         assert_eq!(
             ledger.budget(Some(&alex)).1.tokens,
             Some(Tokens {

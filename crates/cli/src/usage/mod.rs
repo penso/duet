@@ -30,11 +30,16 @@ pub(crate) use meter::{Meter, micros};
 
 use crate::{guests::who, sink::GUEST_FRAME};
 
-/// Delivered prompts waiting to be seen in the source, oldest dropped.
-const MAX_PENDING: usize = 32;
+/// Delivered prompts waiting to be seen in the source, per guest: a
+/// guest past it loses track of its own oldest, never another's.
+const MAX_PENDING_PER_GUEST: usize = 8;
 
 /// How long a delivered prompt may take to show up in the source.
 const PENDING_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// How long a prompt relayed to a Sheprd chat may wait there: the person
+/// decides in Sheprd, which keeps it for 15 minutes.
+const NAMED_FOR: Duration = Duration::from_secs(20 * 60);
 
 /// Accounts kept; guests get new ids when they rejoin. The oldest is
 /// dropped past this, its usage with it: the relay holds at most 16
@@ -77,9 +82,10 @@ impl Measures {
 /// tma's frame is public.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
-    /// Starts no turn of its own (the inbox), or the source names the
-    /// guest itself (a Sheprd chat): nothing to match.
+    /// Starts no turn of its own (the inbox): nothing to match.
     Untracked,
+    /// The source names the guest on the turn itself (a Sheprd chat).
+    Named,
     /// Typed into a terminal exactly as the guest wrote it.
     Typed,
     /// Sent as a conversation message behind tma's frame
@@ -289,20 +295,25 @@ impl Ledger {
         if let Some(note) = refusal_note(&who(guest), usage.budget_for(input), &usage) {
             return Err((usage, note));
         }
-        drop(inner);
-        if let Input::Prompt { text } = input {
-            self.delivered(guest, text, form);
+        if let (Some(guest), Input::Prompt { text }) = (guest, input) {
+            inner.record(guest, text, form);
         }
+        drop(inner);
+        self.bump();
         Ok(())
     }
 
     /// Take back what [`Self::admit`] recorded: the delivery failed.
     pub(crate) fn withdraw(&self, guest: Option<&Guest>, input: &Input) {
-        let (Some(guest), Input::Prompt { .. }) = (guest, input) else {
+        let (Some(guest), Input::Prompt { text }) = (guest, input) else {
             return;
         };
         let mut inner = self.lock();
-        if let Some(index) = inner.pending.iter().rposition(|p| p.guest == guest.id) {
+        if let Some(index) = inner
+            .pending
+            .iter()
+            .rposition(|p| p.guest == guest.id && p.text == *text)
+        {
             inner.pending.remove(index);
         }
         if let Some(account) = inner.accounts.get_mut(&guest.id) {
@@ -313,30 +324,14 @@ impl Ledger {
         self.bump();
     }
 
-    /// A prompt of `guest`'s reached the agent, in `form`: a typed or
-    /// framed one starts a turn the source will show, which is then the
-    /// guest's; an untracked one is only counted.
+    /// A prompt of `guest`'s reached the agent, in `form`, with no cap
+    /// check: [`Self::admit`] without the check, for tests.
+    #[cfg(test)]
     pub(crate) fn delivered(&self, guest: Option<&Guest>, text: &str, form: Form) {
         let Some(guest) = guest else {
             return;
         };
-        let mut inner = self.lock();
-        inner.account(guest).prompts += 1;
-        if form != Form::Untracked {
-            if inner.pending.len() == MAX_PENDING
-                && let Some(dropped) = inner.pending.pop_front()
-            {
-                inner.lose(&dropped.guest);
-            }
-            inner.pending.push_back(Pending {
-                guest: guest.id.clone(),
-                text: text.to_owned(),
-                form,
-                at: Instant::now(),
-            });
-        }
-        inner.dirty.insert(guest.id.clone());
-        drop(inner);
+        self.lock().record(guest, text, form);
         self.bump();
     }
 
@@ -355,8 +350,18 @@ impl Ledger {
 
     /// A guest the source itself names (a Sheprd chat), if it has an
     /// account: one that sent prompts through this share.
+    /// It also takes the guest's oldest Sheprd delivery as seen: its
+    /// turn started.
     fn known(&self, id: &str) -> Option<String> {
-        self.lock().accounts.contains_key(id).then(|| id.to_owned())
+        let mut inner = self.lock();
+        if let Some(index) = inner
+            .pending
+            .iter()
+            .position(|pending| pending.guest == id && pending.form == Form::Named)
+        {
+            inner.pending.remove(index);
+        }
+        inner.accounts.contains_key(id).then(|| id.to_owned())
     }
 
     /// Charge what a turn of `guest`'s spent.
@@ -457,11 +462,38 @@ impl Inner {
         let (kept, expired): (VecDeque<Pending>, VecDeque<Pending>) =
             std::mem::take(&mut self.pending)
                 .into_iter()
-                .partition(|pending| now.duration_since(pending.at) < PENDING_FOR);
+                .partition(|pending| {
+                    let lasts = match pending.form {
+                        Form::Named => NAMED_FOR,
+                        _ => PENDING_FOR,
+                    };
+                    now.duration_since(pending.at) < lasts
+                });
         self.pending = kept;
         for pending in expired {
             self.lose(&pending.guest);
         }
+    }
+
+    /// Count a delivered prompt, and wait for its turn unless untracked.
+    fn record(&mut self, guest: &Guest, text: &str, form: Form) {
+        self.account(guest).prompts += 1;
+        if form != Form::Untracked {
+            let own: Vec<usize> = (0..self.pending.len())
+                .filter(|&index| self.pending[index].guest == guest.id)
+                .collect();
+            if own.len() >= MAX_PENDING_PER_GUEST {
+                self.pending.remove(own[0]);
+                self.lose(&guest.id);
+            }
+            self.pending.push_back(Pending {
+                guest: guest.id.clone(),
+                text: text.to_owned(),
+                form,
+                at: Instant::now(),
+            });
+        }
+        self.dirty.insert(guest.id.clone());
     }
 
     fn lose(&mut self, id: &str) {
@@ -561,7 +593,7 @@ fn is_turn_of(turn: &str, sent: &str, form: Form) -> bool {
         return false;
     }
     match form {
-        Form::Untracked => false,
+        Form::Untracked | Form::Named => false,
         Form::Typed => turn == sent,
         Form::Framed => {
             let turn = match turn.strip_prefix("<channel ") {

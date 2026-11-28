@@ -86,8 +86,15 @@ impl Meter {
 
     /// A user turn the source itself says is guest `id`'s (a Sheprd chat
     /// names its guests), or the person's with `None`.
-    pub(crate) fn prompt_by(&mut self, guest: Option<&str>) {
-        self.owner = guest.and_then(|id| self.ledger().and_then(|ledger| ledger.known(id)));
+    /// Each turn `id` is looked up once: the first look also counts the
+    /// guest's prompt as seen, so a guest under a cap may send the next.
+    pub(crate) fn prompt_by(&mut self, id: &str, guest: Option<&str>) {
+        if let Some((_, owner)) = self.owners.iter().find(|(seen, _)| seen == id) {
+            self.owner = owner.clone();
+            return;
+        }
+        self.owner = guest.and_then(|guest| self.ledger().and_then(|ledger| ledger.known(guest)));
+        remember(&mut self.owners, (id.to_owned(), self.owner.clone()));
     }
 
     /// The current turn spent `spent`. With an `id`, `spent` is that

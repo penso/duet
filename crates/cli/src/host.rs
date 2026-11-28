@@ -626,21 +626,21 @@ impl Route {
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for tma's supervisor.
         // An older chat answers `unsupported`, and tma's own approval runs.
-        if let (Sink::Sheprd(chat), Input::Prompt { .. }) = (&self.sink, &input)
-            && chat.takes_guests()
-            && let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger)
-        {
-            return self.refuse_for_cap(request_id, guest, usage, note).await;
-        }
         if let (Sink::Sheprd(chat), Input::Prompt { text }) = (&self.sink, &input)
             && chat.takes_guests()
-            && let Some(outcome) = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await
         {
-            // The chat names the guest on the turn itself: nothing to match.
-            if outcome == Outcome::Done {
-                self.ledger.delivered(guest.as_ref(), text, Form::Untracked);
+            // Checked and recorded at once, as below; the chat names the
+            // guest on the turn, which counts it as seen.
+            if let Err((usage, note)) = self.ledger.admit(guest.as_ref(), &input, Form::Named) {
+                return self.refuse_for_cap(request_id, guest, usage, note).await;
             }
-            return self.done(request_id, outcome).await;
+            let outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await;
+            if outcome != Some(Outcome::Done) {
+                self.ledger.withdraw(guest.as_ref(), &input);
+            }
+            if let Some(outcome) = outcome {
+                return self.done(request_id, outcome).await;
+            }
         }
         let asked = Asked {
             who: guests::who(guest.as_ref()),

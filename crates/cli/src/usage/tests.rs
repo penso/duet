@@ -264,15 +264,29 @@ fn a_delivery_never_seen_makes_its_guest_unknown() {
     ledger.set_measures(Measures::TOKENS);
     let alex = guest("g1", "Alex");
     let bo = guest("g2", "Bo");
-    // Alex's prompt never shows up as sent (a harness that rewrote it),
-    // and is pushed out by later deliveries.
+    // Bo floods: its own oldest go, never Alex's.
     ledger.delivered(Some(&alex), "/odd", Form::Typed);
-    for n in 0..MAX_PENDING {
+    for n in 0..=MAX_PENDING_PER_GUEST {
         ledger.delivered(Some(&bo), &format!("p{n}"), Form::Typed);
+    }
+    assert_eq!(ledger.budget(Some(&bo)).1.tokens, None, "Bo lost its own");
+    let usage = ledger.budget(Some(&alex)).1;
+    assert_eq!(usage.tokens.map(|t| t.total()), Some(0), "Alex untouched");
+    let lost: Vec<String> = ledger
+        .take_changes()
+        .into_iter()
+        .filter(|change| change.lost)
+        .map(|change| change.guest)
+        .collect();
+    assert_eq!(lost, ["g2"], "the supervisor hears it once");
+    // Alex's prompt never shows up as sent (a harness that rewrote it),
+    // and its own later ones push it out.
+    for n in 0..MAX_PENDING_PER_GUEST {
+        ledger.delivered(Some(&alex), &format!("a{n}"), Form::Typed);
     }
     let usage = ledger.budget(Some(&alex)).1;
     assert_eq!(usage.tokens, None, "uncounted turns make it unknown");
-    // The supervisor hears it once.
+    assert!(usage.describe().contains("tokens unknown"));
     let lost: Vec<String> = ledger
         .take_changes()
         .into_iter()
@@ -280,15 +294,6 @@ fn a_delivery_never_seen_makes_its_guest_unknown() {
         .map(|change| change.guest)
         .collect();
     assert_eq!(lost, ["g1"]);
-    ledger.delivered(Some(&alex), "again", Form::Typed);
-    // (pushing one of Bo's out, so Bo is unknown now too)
-    let again: Vec<(String, bool)> = ledger
-        .take_changes()
-        .into_iter()
-        .map(|change| (change.guest, change.lost))
-        .collect();
-    assert_eq!(again, [("g1".into(), false), ("g2".into(), true)]);
-    assert!(usage.describe().contains("tokens unknown"));
     // Under a cap, an unknown guest is refused.
     let capped = Cap {
         tokens: Some(1_000_000),
@@ -347,4 +352,23 @@ fn a_guest_typing_tmas_frame_neither_escapes_nor_bills_another() {
     assert!(!is_turn_of("go", "go", Form::Framed));
     assert!(!is_turn_of(&frame_guest_prompt("go"), "go", Form::Typed));
     assert!(!is_turn_of("go", "go", Form::Untracked));
+}
+
+#[test]
+fn a_failed_delivery_takes_back_only_itself() {
+    let ledger = Ledger::new(Cap::default());
+    ledger.set_measures(Measures::TOKENS);
+    let alex = guest("g1", "Alex");
+    let one = Input::Prompt { text: "one".into() };
+    let two = Input::Prompt { text: "two".into() };
+    // No cap: both may be in flight; the first fails.
+    assert!(ledger.admit(Some(&alex), &one, Form::Typed).is_ok());
+    assert!(ledger.admit(Some(&alex), &two, Form::Typed).is_ok());
+    ledger.withdraw(Some(&alex), &one);
+    let mut meter = Meter::new(&ledger);
+    meter.prompt("two");
+    meter.spend(None, spent(10, 1, None));
+    let usage = ledger.budget(Some(&alex)).1;
+    assert_eq!((usage.prompts, usage.waiting), (1, false));
+    assert_eq!(usage.tokens.map(|t| t.total()), Some(11));
 }
