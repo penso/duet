@@ -1,5 +1,5 @@
 //! What a handoff never carries: files that look like secrets by their
-//! name, or by what their changes add.
+//! name, or by a key on any line of their patch.
 //!
 //! This is a backstop, not a guarantee: ignored files are never read at
 //! all, and the person reviews the summary before anything is sent.
@@ -68,11 +68,11 @@ pub(crate) fn is_secret_path(path: &str) -> bool {
     NAMES.contains(&name.as_str()) || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
-/// Whether the lines a patch adds hold something that looks like a key.
-pub(crate) fn adds_secret(patch: &str) -> bool {
+/// Whether any line of a patch holds something that looks like a key:
+/// added, removed (an unpushed key the host deleted since), or context.
+pub(crate) fn holds_secret(patch: &str) -> bool {
     patch
         .lines()
-        .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
         .any(|line| MARKERS.iter().any(|marker| line.contains(marker)) || has_aws_key(line))
 }
 
@@ -120,11 +120,12 @@ mod tests {
     }
 
     #[test]
-    fn added_keys_are_found_removed_ones_are_not() {
-        assert!(adds_secret("+token = \"ghp_abcdef\"\n"));
-        assert!(adds_secret("+-----BEGIN OPENSSH PRIVATE KEY-----\n"));
-        assert!(adds_secret("+AWS_KEY=AKIAIOSFODNN7EXAMPLE\n"));
-        assert!(!adds_secret("-token = \"ghp_abcdef\"\n context ghp_x\n"));
-        assert!(!adds_secret("+let akia = AKIA_short;\n"));
+    fn keys_are_found_on_any_line() {
+        assert!(holds_secret("+token = \"ghp_abcdef\"\n"));
+        assert!(holds_secret("+-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+        assert!(holds_secret("+AWS_KEY=AKIAIOSFODNN7EXAMPLE\n"));
+        assert!(holds_secret("-token = \"ghp_abcdef\"\n"));
+        assert!(holds_secret(" context sk-ant-x\n"));
+        assert!(!holds_secret("+let akia = AKIA_short;\n fn main() {}\n"));
     }
 }

@@ -20,7 +20,7 @@ use tokio::{
     process::Command,
 };
 
-use super::secrets::{adds_secret, is_secret_path};
+use super::secrets::{holds_secret, is_secret_path};
 
 /// Most untracked files a handoff reads.
 const MAX_UNTRACKED: usize = 200;
@@ -198,13 +198,16 @@ pub(crate) async fn collect(dir: &Path) -> anyhow::Result<Option<GitState>> {
             }
             state.commits.truncate(MAX_COMMITS);
         }
-        if state.pushed.is_none() && !state.commits.is_empty() {
-            let range = [base.commit.as_str(), "HEAD"];
-            state.committed = diff(&git, &range, &mut state.withheld).await?;
-        }
     }
-    state.uncommitted = diff(&git, &["HEAD"], &mut state.withheld).await?;
-    untracked(&git, &mut state).await?;
+    let mut committed = Vec::new();
+    let unpushed = state.pushed.is_none() && !state.commits.is_empty();
+    if let Some(base) = state.base.as_ref().filter(|_| unpushed) {
+        committed = diff(&git, &[base.commit.as_str(), "HEAD"]).await?;
+    }
+    let mut uncommitted = diff(&git, &["HEAD"]).await?;
+    untracked(&git, &mut uncommitted, &mut state.withheld).await?;
+    let kept = keep(&[&committed, &uncommitted], &mut state.withheld);
+    [state.committed, state.uncommitted] = kept;
     state.withheld.truncate(MAX_WITHHELD);
     Ok(Some(state))
 }
@@ -263,8 +266,8 @@ async fn commits(git: &Git, base: &str) -> anyhow::Result<Vec<Commit>> {
         .collect())
 }
 
-/// `git diff <revs>` over tracked files, minus what must not leave.
-async fn diff(git: &Git, revs: &[&str], withheld: &mut Vec<String>) -> anyhow::Result<String> {
+/// `git diff <revs>` over tracked files, as git wrote it.
+async fn diff(git: &Git, revs: &[&str]) -> anyhow::Result<Vec<u8>> {
     let mut args = vec!["diff", "--ignore-submodules=all"];
     args.extend(DIFF);
     args.extend(revs);
@@ -278,11 +281,16 @@ async fn diff(git: &Git, revs: &[&str], withheld: &mut Vec<String>) -> anyhow::R
     if !ran.ok() {
         bail!("git diff failed: {}", ran.stderr);
     }
-    Ok(keep(&ran.stdout, withheld))
+    Ok(ran.stdout)
 }
 
-/// Untracked files that are not ignored, as new-file patches.
-async fn untracked(git: &Git, state: &mut GitState) -> anyhow::Result<()> {
+/// Untracked files that are not ignored, as new-file patches added to
+/// `patch`; those that cannot be read are named in `withheld`.
+async fn untracked(
+    git: &Git,
+    patch: &mut Vec<u8>,
+    withheld: &mut Vec<String>,
+) -> anyhow::Result<()> {
     let ran = git
         .run(
             &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -305,14 +313,14 @@ async fn untracked(git: &Git, state: &mut GitState) -> anyhow::Result<()> {
     }
     for path in paths {
         if is_secret_path(&path) {
-            state.withheld.push(path);
+            withheld.push(path);
             continue;
         }
         let meta = tokio::fs::symlink_metadata(git.dir.join(&path)).await;
         let readable =
             meta.is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_PATCH_BYTES as u64);
         if !readable {
-            state.withheld.push(path);
+            withheld.push(path);
             continue;
         }
         let mut args = vec!["diff", "--no-index"];
@@ -321,38 +329,42 @@ async fn untracked(git: &Git, state: &mut GitState) -> anyhow::Result<()> {
         let ran = git.run(&args, None, MAX_PATCH_BYTES * 2).await?;
         // `--no-index` answers 1 when the files differ, as a new one does.
         if ran.code != Some(1) {
-            state.withheld.push(path);
+            withheld.push(path);
             continue;
         }
-        state
-            .uncommitted
-            .push_str(&keep(&ran.stdout, &mut state.withheld));
+        patch.extend_from_slice(&ran.stdout);
     }
     Ok(())
 }
 
-/// The files of a patch that may leave, as text; the others are named in
-/// `withheld`: secret names, added keys, binary files, or bytes that are
-/// not UTF-8.
-fn keep(patch: &[u8], withheld: &mut Vec<String>) -> String {
-    let mut out = String::new();
-    for chunk in chunks(patch) {
-        let Ok(text) = std::str::from_utf8(chunk) else {
-            withheld.push(chunk_path(&String::from_utf8_lossy(chunk)));
-            continue;
-        };
-        let path = chunk_path(text);
+/// The patches minus every file that must not leave, decided per file
+/// across all of them: a file withheld from one is left out of every one,
+/// so what is kept still applies. The others are named in `withheld`:
+/// secret names, keys on any line (added, removed, or context), binary
+/// files, or bytes that are not UTF-8.
+fn keep<const N: usize>(patches: &[&[u8]; N], withheld: &mut Vec<String>) -> [String; N] {
+    for chunk in patches.iter().flat_map(|patch| chunks(patch)) {
+        let text = String::from_utf8_lossy(chunk);
+        let path = chunk_path(&text);
         // Binary content cannot be checked for keys, so it never leaves.
         let binary = text
             .lines()
             .any(|line| line == "GIT binary patch" || line.starts_with("Binary files "));
-        if binary || is_secret_path(&path) || adds_secret(text) {
+        let refused = std::str::from_utf8(chunk).is_err()
+            || binary
+            || is_secret_path(&path)
+            || holds_secret(&text);
+        if refused && !withheld.contains(&path) {
             withheld.push(path);
-            continue;
         }
-        out.push_str(text);
     }
-    out
+    patches.map(|patch| {
+        chunks(patch)
+            .into_iter()
+            .filter_map(|chunk| std::str::from_utf8(chunk).ok())
+            .filter(|text| !withheld.contains(&chunk_path(text)))
+            .collect()
+    })
 }
 
 /// A patch cut before each `diff --git` line.
@@ -385,28 +397,45 @@ fn chunk_path(chunk: &str) -> String {
 mod tests {
     use super::*;
 
+    fn kept(patch: &str, withheld: &mut Vec<String>) -> String {
+        let [kept] = keep(&[patch.as_bytes()], withheld);
+        kept
+    }
+
     #[test]
-    fn secret_files_and_added_keys_are_left_out_of_the_patch() {
+    fn secret_files_and_keys_are_left_out_of_the_patch() {
         let patch = "diff --git a/src/a.rs b/src/a.rs\n+fn a() {}\n\
                      diff --git a/.env b/.env\n+KEY=1\n\
                      diff --git a/src/b.rs b/src/b.rs\n+const T: &str = \"ghp_123\";\n\
                      diff --git a/src/c.rs b/src/c.rs\n-gone\n";
         let mut withheld = Vec::new();
-        let kept = keep(patch.as_bytes(), &mut withheld);
         assert_eq!(
-            kept,
+            kept(patch, &mut withheld),
             "diff --git a/src/a.rs b/src/a.rs\n+fn a() {}\ndiff --git a/src/c.rs b/src/c.rs\n-gone\n"
         );
         assert_eq!(withheld, [".env", "src/b.rs"]);
     }
 
     #[test]
-    fn binary_files_are_withheld_since_they_cannot_be_checked() {
-        let patch = "diff --git a/key.bin b/key.bin\nnew file mode 100644\nGIT binary patch\n\
-                     literal 4\nLcmZ?wbYuVk0IC37\n\nliteral 0\nHcmV?d00001\n\n";
+    fn a_file_withheld_from_one_patch_is_left_out_of_both() {
+        // Committed with a key, then the key removed: neither patch may
+        // carry it, and the uncommitted one alone would not apply.
+        let committed = "diff --git a/cfg.rs b/cfg.rs\n+KEY = \"sk-ant-1\";\n\
+                         diff --git a/a.rs b/a.rs\n+a\n";
+        let uncommitted = "diff --git a/cfg.rs b/cfg.rs\n@@ -1 +1 @@\n-KEY = \"sk-ant-1\";\n+KEY = env();\n\
+                           diff --git a/b.rs b/b.rs\n@@ -1,2 +1,2 @@\n token ghp_9\n-x\n+y\n";
         let mut withheld = Vec::new();
-        assert_eq!(keep(patch.as_bytes(), &mut withheld), "");
-        assert_eq!(withheld, ["key.bin"]);
+        let [committed, uncommitted] = keep(
+            &[committed.as_bytes(), uncommitted.as_bytes()],
+            &mut withheld,
+        );
+        assert_eq!(committed, "diff --git a/a.rs b/a.rs\n+a\n");
+        assert_eq!(uncommitted, "");
+        assert_eq!(
+            withheld,
+            ["cfg.rs", "b.rs"],
+            "a key on a context line counts too"
+        );
     }
 
     #[test]
@@ -414,8 +443,17 @@ mod tests {
         let mut patch = b"diff --git a/latin1.txt b/latin1.txt\n+caf".to_vec();
         patch.extend([0xe9, b'\n']);
         let mut withheld = Vec::new();
-        assert_eq!(keep(&patch, &mut withheld), "");
+        assert_eq!(keep(&[&patch], &mut withheld), [""]);
         assert_eq!(withheld, ["latin1.txt"]);
-        assert_eq!(keep(b"", &mut withheld), "");
+        assert_eq!(kept("", &mut withheld), "");
+    }
+
+    #[test]
+    fn binary_files_are_withheld_since_they_cannot_be_checked() {
+        let patch = "diff --git a/key.bin b/key.bin\nnew file mode 100644\nGIT binary patch\n\
+                     literal 4\nLcmZ?wbYuVk0IC37\n\nliteral 0\nHcmV?d00001\n\n";
+        let mut withheld = Vec::new();
+        assert_eq!(kept(patch, &mut withheld), "");
+        assert_eq!(withheld, ["key.bin"]);
     }
 }

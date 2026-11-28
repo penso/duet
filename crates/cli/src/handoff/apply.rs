@@ -68,7 +68,8 @@ pub(crate) async fn apply(
     {
         bail!("the handoff names a commit that is not a commit id");
     }
-    let status = git.run(&["status", "--porcelain"], None, 1 << 20).await?;
+    let porcelain = ["status", "--porcelain", "--untracked-files=normal"];
+    let status = git.run(&porcelain, None, 1 << 20).await?;
     if !status.ok() {
         bail!("git status failed: {}", status.stderr);
     }
@@ -123,10 +124,18 @@ pub(crate) async fn apply(
         Ok(()) => Ok(describe(state, &branch, commits)),
         Err(error) => {
             // The tree was clean, so nothing of the person's is lost.
-            let _ = git.must(&["reset", "-q", "--hard"], None).await;
-            let _ = git.must(&["checkout", "-q", &back], None).await;
-            let _ = git.must(&["branch", "-q", "-D", &branch], None).await;
-            Err(error.context("nothing was changed"))
+            let rollback = async {
+                git.must(&["reset", "-q", "--hard"], None).await?;
+                git.must(&["checkout", "-q", &back], None).await?;
+                git.must(&["branch", "-q", "-D", &branch], None).await
+            };
+            match rollback.await {
+                Ok(()) => Err(error.context("nothing was changed")),
+                Err(failed) => Err(error.context(format!(
+                    "putting things back failed too ({failed:#}): you may still be on branch \
+                     {branch}; check out {back} and delete it"
+                ))),
+            }
         },
     }
 }
@@ -140,8 +149,11 @@ async fn patch(git: &Git, state: &GitState, commits: bool) -> anyhow::Result<()>
         .await
         .context("the host's commits do not apply on their base")?;
         let message = commit_message(state);
-        git.must(&["commit", "-q", "-F", "-"], Some(message.as_bytes()))
-            .await?;
+        git.must(
+            &["commit", "-q", "--no-verify", "-F", "-"],
+            Some(message.as_bytes()),
+        )
+        .await?;
     }
     if !state.uncommitted.is_empty() {
         git.must(

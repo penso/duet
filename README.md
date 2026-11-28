@@ -235,7 +235,7 @@ your agent works on to a guest's agent, to continue on its own machine. tma
 builds a package: the share's conversation, the git branch with its commits
 not on the base and the uncommitted changes as patches, and the note. It
 never reads ignored files, leaves out files that look like secrets (`.env`,
-keys, files that add tokens, binary files), and refuses work over 256 KiB of patches
+keys, files whose changes touch a token, binary files), and refuses work over 256 KiB of patches
 rather than cut it (push the branch first: pushed commits are not carried).
 You see its summary in your harness's dialog or the `tma approve` pane and
 say yes before anything leaves. The guest calls `take_handoff`, saves the

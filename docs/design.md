@@ -533,11 +533,14 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   output bounded, every diff with `--binary --no-renames --no-ext-diff
   --no-textconv` and fixed prefixes whatever the user's config says.
   Ignored files are never read; files with secret names (`.env*` but
-  examples, keys, certificates, `.netrc`, ...), files whose added lines hold
-  key markers (private keys, GitHub, Slack, AWS, Anthropic tokens), files
+  examples, keys, certificates, `.netrc`, ...), files with a key marker on
+  any patch line, added, removed, or context (private keys, GitHub, Slack,
+  AWS, Anthropic tokens), files
   that are not UTF-8, binary files (their content cannot be checked),
   symlinks, and large files are left out and named as withheld. No
-  environment is ever read.
+  environment is ever read. Withholding is per file across both patches:
+  a file withheld from one is left out of the other too, so the rest still
+  applies.
 - **Visibility**: the person reviews the summary before it leaves, as a
   question on the share's surfaces (`Request::Handoff`): branch, commit
   count, files by name when they fit the surface (else counted), sizes,
@@ -568,7 +571,8 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   when they save text: a blank line inside a text hunk lost its space,
   which is put back and checked again.
 - **Applying** (`tma handoff apply <file> [--branch]`): refuses a dirty
-  tree (untracked files included) and an existing branch; checks out
+  tree (untracked files included, whatever `status.showUntrackedFiles`
+  says) and an existing branch; checks out
   `handoff/<branch>` at the host's head when this clone has it, else at the
   merge base, applying `committed` with `git apply --index` and committing
   it as one commit listing the host's; then `git apply` of `uncommitted`,
