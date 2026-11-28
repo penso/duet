@@ -1,0 +1,158 @@
+//! One end of the proxy: the client or the agent. tma writes there what
+//! it passes along, and its own requests, whose answers it keeps.
+//!
+//! tma's request ids are strings with a random prefix (`tma-<hex>-N`), so
+//! they cannot collide with the peers' own. Each side keeps the requests
+//! tma sent it: an answer is taken only from the side that was asked, so
+//! the agent can never answer a question tma asked the person.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, oneshot},
+};
+
+use super::state::id_key;
+
+/// Lines waiting for a slow peer. Bounded, so a stuck peer slows tma
+/// instead of growing memory.
+const QUEUE: usize = 1_024;
+
+type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
+#[derive(Clone)]
+pub(crate) struct Side {
+    /// `None` once tma is done writing to this peer.
+    lines: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    waiting: Waiting,
+    prefix: Arc<str>,
+    next: Arc<AtomicU64>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Side {
+    /// A side writing newline-delimited messages to `out` until it closes.
+    pub(crate) fn new(out: impl AsyncWrite + Unpin + Send + 'static, prefix: &str) -> Self {
+        let (lines, mut rx) = mpsc::channel::<String>(QUEUE);
+        tokio::spawn(async move {
+            let mut out = out;
+            while let Some(mut line) = rx.recv().await {
+                line.push('\n');
+                if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = out.shutdown().await;
+        });
+        Self {
+            lines: Arc::new(Mutex::new(Some(lines))),
+            waiting: Arc::default(),
+            prefix: prefix.into(),
+            next: Arc::default(),
+        }
+    }
+
+    /// Pass a line along as it came.
+    pub(crate) async fn send_line(&self, line: String) -> anyhow::Result<()> {
+        let lines = lock(&self.lines).clone().context("tma is done writing")?;
+        lines.send(line).await.context("the peer closed")
+    }
+
+    /// Write nothing more: the peer reads the end of its input once what
+    /// is queued is written.
+    pub(crate) fn finish(&self) {
+        lock(&self.lines).take();
+    }
+
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
+        let message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        self.send_line(message.to_string()).await
+    }
+
+    pub(crate) async fn respond(&self, id: &Value, result: Value) -> anyhow::Result<()> {
+        let message = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        self.send_line(message.to_string()).await
+    }
+
+    /// A fresh id for a request of tma's own.
+    pub(crate) fn next_id(&self) -> Value {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        Value::String(format!("{}-{n}", self.prefix))
+    }
+
+    /// Send a request with `id` and wait for its answer: the result, or an
+    /// error for a JSON-RPC error, a closed peer, or no answer in time.
+    pub(crate) async fn request(
+        &self,
+        id: Value,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        let key = id_key(&id);
+        let (tx, rx) = oneshot::channel();
+        lock(&self.waiting).insert(key.clone(), tx);
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(error) = self.send_line(message.to_string()).await {
+            lock(&self.waiting).remove(&key);
+            return Err(error);
+        }
+        let answer = tokio::time::timeout(timeout, rx).await;
+        lock(&self.waiting).remove(&key);
+        let response = match answer {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => bail!("the peer closed"),
+            Err(_) => bail!("no answer in time"),
+        };
+        if let Some(error) = response.get("error") {
+            bail!("the peer refused: {error}");
+        }
+        Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Take a response from this side if it answers a request of tma's;
+    /// it is then not passed along.
+    pub(crate) fn take_answer(&self, id: &Value, response: &Value) -> bool {
+        match lock(&self.waiting).remove(&id_key(id)) {
+            Some(waiter) => {
+                let _ = waiter.send(response.clone());
+                true
+            },
+            None => false,
+        }
+    }
+
+    /// Whether an id is one of tma's own on this side.
+    pub(crate) fn is_ours(&self, id: &Value) -> bool {
+        id.as_str().is_some_and(|id| {
+            id.starts_with(&*self.prefix) && id[self.prefix.len()..].starts_with('-')
+        })
+    }
+
+    /// The peer is gone: every waiting request fails.
+    pub(crate) fn close(&self) {
+        lock(&self.waiting).clear();
+    }
+}
+
+/// A random id prefix, so tma's ids never match a peer's.
+pub(crate) fn random_prefix() -> anyhow::Result<String> {
+    let mut random = [0_u8; 6];
+    getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
+    Ok(format!("tma-{}", hex::encode(random)))
+}

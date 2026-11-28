@@ -125,6 +125,47 @@ relay instead, and `TMA_VIA=sheprd` makes it the default, for `tma mcp`
 too. An agent sharing itself can ask for it with the `share` tool's
 `via: sheprd`.
 
+### Share an ACP session (Zed and others)
+
+Any [Agent Client Protocol](https://agentclientprotocol.com) client can run
+its agent through `tma acp`, which starts the real agent and passes every
+message through unchanged, while guests read the conversation and send
+prompts:
+
+```bash
+tma acp --mode ask -- claude-code-acp      # or `opencode acp`, `gemini --acp`, ...
+```
+
+In Zed, add it as a custom agent in `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "Claude Code (tma)": {
+      "type": "custom",
+      "command": "tma",
+      "args": ["acp", "--mode", "ask", "--", "claude-code-acp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Other clients take the same command wherever they name an agent's
+command, for example `sheprd-acp -- tma acp -- opencode acp`. Type
+`/tma` in the client for the link to send (tma answers it, the agent
+never sees it), and `/tma mode <mode>`, `/tma guests`, `/tma kick <name>`,
+`/tma lock`, `/tma unlock`, or `/tma stop` to control the share.
+
+Guests read the session the client used last: prompts, answers, and tool
+calls, never the agent's reasoning or the context a client adds to a
+prompt. A guest prompt you allow runs as a turn of that session, framed as
+a guest's, once the agent is idle, and your client shows it. You are asked
+in your client's own permission dialog, the one your agent uses before a
+tool runs, with "No, refuse" first: approving takes picking "Let it
+through". In tmux or Herdr a `tma approve` pane opens below too. The
+dialog can only ask, so `auto` asks for every guest prompt here.
+
 ### Join from a terminal
 
 `tma join <link>` watches any share live, read-only: a `tma+sheprd://`
@@ -352,7 +393,7 @@ and opencode as guests:
       Docker, fly.io, and systemd setups ([docs/deploy.md](docs/deploy.md))
 - [ ] A public relay run for everyone
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
-- [ ] Structured sharing over ACP instead of screen text
+- [x] Structured sharing of any ACP session (`tma acp`, Zed and others)
 - [x] Named guests: list, kick one, lock the link to newcomers
 - [ ] A web viewer for humans
 
@@ -362,7 +403,7 @@ and opencode as guests:
 |---|---|
 | [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
 | [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints, and the same session served in-process (`local`) for encrypted shares |
-| [`tma`](crates/cli) | The command: `share`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay` |
+| [`tma`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay` |
 
 [docs/design.md](docs/design.md) holds the design, decisions, and open
 questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.

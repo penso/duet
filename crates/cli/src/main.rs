@@ -1,3 +1,4 @@
+mod acp;
 mod approve;
 mod audit;
 mod catalog;
@@ -108,6 +109,24 @@ enum Command {
         #[arg(last = true, required = true)]
         agent: Vec<OsString>,
     },
+    /// Share an Agent Client Protocol session: run as the agent of an ACP
+    /// client (Zed, ...), start the real agent, and pass everything
+    /// through while guests read the conversation.
+    Acp {
+        /// Guest permission mode: read-only, ask, auto (asks only for
+        /// critical input), or bypass.
+        #[arg(long, default_value = "read-only")]
+        mode: Mode,
+        /// How long the link stays valid, in minutes.
+        #[arg(long, default_value_t = 30)]
+        ttl_minutes: u64,
+        #[command(flatten)]
+        route: Route,
+        /// The ACP agent command, such as `claude-code-acp` or
+        /// `opencode acp`.
+        #[arg(last = true, required = true)]
+        agent: Vec<OsString>,
+    },
     /// Watch a shared session live, or proxy it to an agent over MCP.
     Join {
         /// Serve the session's guest tools as a stdio MCP server, for
@@ -161,6 +180,22 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let ttl = Duration::from_secs(ttl_minutes.saturating_mul(60));
             let code = share::run(share::ShareArgs {
+                via: route.via(route.transport())?,
+                mode,
+                ttl,
+                agent,
+            })
+            .await?;
+            std::process::exit(code)
+        },
+        Command::Acp {
+            mode,
+            ttl_minutes,
+            route,
+            agent,
+        } => {
+            let ttl = Duration::from_secs(ttl_minutes.saturating_mul(60));
+            let code = acp::run(acp::AcpArgs {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,

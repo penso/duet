@@ -1,0 +1,84 @@
+//! `/tma`, typed in the ACP client: the person's own controls for the
+//! share, answered by the proxy itself and never sent to the agent. Only
+//! the client sends `session/prompt`, so only the person can use it;
+//! guests' prompts reach the agent, never this.
+
+use tma_protocol::Mode;
+use tokio::sync::mpsc;
+
+use super::proxy::Proxy;
+use crate::{guests, host::Event};
+
+pub(crate) const DESCRIPTION: &str =
+    "tma: the share's link and status; mode <mode>, guests, kick <name>, lock, unlock, stop";
+
+/// Where the share is.
+pub(crate) enum Share {
+    Starting,
+    Open {
+        banner: String,
+        about: String,
+        events: mpsc::Sender<Event>,
+    },
+    Failed(String),
+    Ended,
+}
+
+pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
+    let mut words = args.split_whitespace();
+    let verb = words.next().unwrap_or("");
+    let rest: Vec<&str> = words.collect();
+    let events = proxy.with_share(|share| match share {
+        Share::Open { events, .. } => Some(events.clone()),
+        _ => None,
+    });
+    let Some(events) = events.filter(|_| !verb.is_empty() && verb != "status") else {
+        return status(proxy);
+    };
+    let reply = match (verb, rest.as_slice()) {
+        ("mode", [mode]) => match mode.parse::<Mode>() {
+            Ok(mode) => events
+                .send(Event::SetMode(mode))
+                .await
+                .map(|()| format!("Guests are now in mode {mode}."))
+                .map_err(|_| "The share has ended.".to_owned()),
+            Err(_) => Err("Modes: read-only, ask, auto, bypass.".into()),
+        },
+        ("guests", []) => guests::list(&events)
+            .await
+            .map(|list| guests::describe_list(&list)),
+        ("kick", [name]) => guests::kick(&events, name).await,
+        ("lock", []) => guests::lock(&events, true)
+            .await
+            .map(|()| "The share is closed to new guests.".into()),
+        ("unlock", []) => guests::lock(&events, false)
+            .await
+            .map(|()| "The share is open to new guests again.".into()),
+        ("stop", []) => {
+            let _ = events.send(Event::Stop).await;
+            Ok("The share is stopped; the agent goes on unshared.".into())
+        },
+        _ => Err(format!("Unknown: /tma {args}. {DESCRIPTION}.")),
+    };
+    let text = reply.unwrap_or_else(|error| error);
+    format!("**tma** {text}")
+}
+
+fn status(proxy: &Proxy) -> String {
+    let share = proxy.with_share(|share| match share {
+        Share::Starting => "**tma** The share is starting.".to_owned(),
+        // A code block, so clients that render Markdown show the paste
+        // block as written.
+        Share::Open { banner, about, .. } => {
+            format!("**tma**\n\n```text\n{}\n```\n\n{about}", banner.trim())
+        },
+        Share::Failed(error) => format!("**tma** The share could not start: {error}"),
+        Share::Ended => "**tma** The share has ended; the agent goes on unshared.".to_owned(),
+    });
+    let notes = proxy.notes();
+    if notes.is_empty() {
+        return share;
+    }
+    let notes: Vec<String> = notes.iter().map(|note| format!("- {note}")).collect();
+    format!("{share}\n\nLately:\n{}", notes.join("\n"))
+}

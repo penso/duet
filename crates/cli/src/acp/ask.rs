@@ -1,0 +1,220 @@
+//! The ACP client's own permission dialog as a surface: tma asks the
+//! person with `session/request_permission`, as the agent asks before a
+//! tool runs, in the shared session.
+//!
+//! Every ACP client answers that request, so this surface asks whenever a
+//! session is shared. The question is a tool call of its own (`tma-...`),
+//! created first so any client can draw it, then marked done or failed
+//! once answered. "No, refuse" is the first option: approving takes
+//! picking "Let it through". Notes cannot be shown without writing into
+//! the conversation, so this surface never counts as showing: auto mode
+//! asks for every guest prompt here. Notes are kept for `/tma` instead.
+//!
+//! An answer faster than a person could give it (a client that approves
+//! everything by itself) is not taken: the question is asked once more,
+//! and a second fast answer stops this surface from asking.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use agent_client_protocol::v1::schema::{
+    CLIENT_METHOD_NAMES, ContentBlock, PermissionOption, PermissionOptionKind,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SessionNotification, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
+};
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+use tma_protocol::visibility::Reach;
+
+use super::proxy::Proxy;
+use crate::{
+    elicit::{ANSWER_TIMEOUT, HUMAN_DELAY},
+    host::Answer,
+    surface::{Asked, Request, Surface},
+};
+
+const ALLOW: &str = "tma-allow";
+const REFUSE: &str = "tma-refuse";
+
+/// How many times a question is asked before fast answers mean the client
+/// answers by itself.
+const ATTEMPTS: usize = 2;
+
+pub(crate) struct ClientDialog {
+    proxy: Proxy,
+    timeout: Duration,
+    human_delay: Duration,
+    automatic: Arc<AtomicBool>,
+}
+
+impl ClientDialog {
+    pub(crate) fn new(proxy: Proxy) -> Self {
+        Self {
+            proxy,
+            timeout: ANSWER_TIMEOUT,
+            human_delay: HUMAN_DELAY,
+            automatic: Arc::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(proxy: Proxy, timeout: Duration, human_delay: Duration) -> Self {
+        Self {
+            proxy,
+            timeout,
+            human_delay,
+            automatic: Arc::default(),
+        }
+    }
+}
+
+impl Surface for ClientDialog {
+    fn reach(&self) -> Reach {
+        Reach {
+            shows: false,
+            asks: self.proxy.shared_session().is_some() && !self.automatic.load(Ordering::Relaxed),
+        }
+    }
+
+    fn show(&self, text: &str) {
+        self.proxy.note(text);
+    }
+
+    fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
+        let (proxy, timeout, human_delay) = (self.proxy.clone(), self.timeout, self.human_delay);
+        let automatic = self.automatic.clone();
+        let message = asked.message();
+        let allow = match asked.request {
+            Request::Mode(_) => "Give the guest this mode",
+            Request::Input(_) => "Let it through to the agent",
+        };
+        Box::pin(async move {
+            let (Some(message), Some(session)) = (message, proxy.shared_session()) else {
+                return Answer::Unavailable;
+            };
+            for _ in 0..ATTEMPTS {
+                let started = Instant::now();
+                let answer = ask_once(&proxy, &session, &message, allow, timeout).await;
+                if started.elapsed() >= human_delay {
+                    return answer;
+                }
+            }
+            tracing::debug!(
+                "the ACP client answers tma's questions by itself; not asking it again"
+            );
+            automatic.store(true, Ordering::Relaxed);
+            Answer::Unavailable
+        })
+    }
+}
+
+async fn ask_once(
+    proxy: &Proxy,
+    session: &str,
+    message: &str,
+    allow: &str,
+    timeout: Duration,
+) -> Answer {
+    let client = proxy.client();
+    let id = client.next_id();
+    let call_id = id.as_str().unwrap_or("tma").to_owned();
+    let content: Vec<ToolCallContent> = vec![ContentBlock::from(
+        "From a guest of your shared session, not from you. Refuse unless you want your agent to \
+         act on it.",
+    )
+    .into()];
+    let call = ToolCall::new(call_id.clone(), message)
+        .kind(ToolKind::Other)
+        .status(ToolCallStatus::Pending)
+        .content(content.clone());
+    let shown = update(session, SessionUpdate::ToolCall(call));
+    let fields = ToolCallUpdateFields::new()
+        .title(message.to_owned())
+        .content(content);
+    let options = vec![
+        PermissionOption::new(REFUSE, "No, refuse", PermissionOptionKind::RejectOnce),
+        PermissionOption::new(ALLOW, allow, PermissionOptionKind::AllowOnce),
+    ];
+    let request = RequestPermissionRequest::new(
+        session.to_owned(),
+        ToolCallUpdate::new(call_id.clone(), fields),
+        options,
+    );
+    let (Some(shown), Ok(request)) = (shown, serde_json::to_value(request)) else {
+        return Answer::Unavailable;
+    };
+    if client
+        .notify(CLIENT_METHOD_NAMES.session_update, shown)
+        .await
+        .is_err()
+    {
+        return Answer::Unavailable;
+    }
+    let method = CLIENT_METHOD_NAMES.session_request_permission;
+    let reply = client.request(id, method, request, timeout).await;
+    let answer = match reply {
+        Ok(result) => answer(result),
+        Err(error) => {
+            tracing::debug!("no answer from the ACP client: {error}");
+            Answer::Unavailable
+        },
+    };
+    let (status, title) = match answer {
+        Answer::Once => (ToolCallStatus::Completed, "allowed"),
+        Answer::Unavailable => (ToolCallStatus::Failed, "not answered, refused"),
+        Answer::Deny | Answer::Revoke => (ToolCallStatus::Failed, "refused"),
+    };
+    let fields = ToolCallUpdateFields::new()
+        .status(status)
+        .title(format!("{message} ({title})"));
+    let done = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id, fields));
+    if let Some(done) = update(session, done) {
+        let _ = client
+            .notify(CLIENT_METHOD_NAMES.session_update, done)
+            .await;
+    }
+    answer
+}
+
+fn update(session: &str, update: SessionUpdate) -> Option<Value> {
+    serde_json::to_value(SessionNotification::new(session.to_owned(), update)).ok()
+}
+
+/// Only picking "Let it through" is a yes.
+fn answer(result: Value) -> Answer {
+    match serde_json::from_value::<RequestPermissionResponse>(result) {
+        Ok(response) => match response.outcome {
+            RequestPermissionOutcome::Selected(selected) if &*selected.option_id.0 == ALLOW => {
+                Answer::Once
+            },
+            _ => Answer::Deny,
+        },
+        Err(_) => Answer::Deny,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_the_allow_option_is_a_yes() {
+        let pick = |id: &str| json!({ "outcome": { "outcome": "selected", "optionId": id } });
+        assert_eq!(answer(pick(ALLOW)), Answer::Once);
+        assert_eq!(answer(pick(REFUSE)), Answer::Deny);
+        assert_eq!(answer(pick("allow")), Answer::Deny);
+        assert_eq!(
+            answer(json!({ "outcome": { "outcome": "cancelled" } })),
+            Answer::Deny
+        );
+        assert_eq!(answer(json!("yes")), Answer::Deny);
+    }
+}

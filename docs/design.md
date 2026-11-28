@@ -208,8 +208,9 @@ Critical input (`Input::is_critical`):
 - prompts starting with `/` (harness commands: modes, permissions, config)
   or `!` (shell in Claude Code), or containing escape sequences.
 
-In ACP mode this gets precise: a prompt is normal, answering
-`session/request_permission` or changing the session mode is critical.
+In ACP mode (`tma acp`) guests can only send prompts: answering the
+agent's `session/request_permission` or changing the session mode stays
+the client's, so the person's, and guests have no tool for either.
 
 Later: per-session rules like harness allow and deny lists (for example
 "allow `/compact`", "deny prompts mentioning `git push`").
@@ -294,6 +295,7 @@ the first that can ask that question whole (`Surface::can_ask`, which is
 | `tma approve` pane | while connected | while connected | `tma mcp` in tmux or Herdr |
 | opencode session form (`opencode/form.rs`) | no | if opencode's server takes forms | `tma mcp` in opencode 2 |
 | MCP elicitation (`elicit.rs`) | no | if the client declared form elicitation and does not answer by itself | `tma mcp` in any harness |
+| ACP permission dialog (`acp/ask.rs`) | no | once a session is shared, unless the client answers by itself | `tma acp` |
 
 The elicitation surface sends `elicitation/create` with the whole question
 ("guest Bob (codex, g2) via tma asks: <prompt>", escaped like the approval
@@ -543,15 +545,84 @@ in an env var, so it only works for an agent running under `tma`.
 `share` must still be confirmed by the human: otherwise a prompt
 injection could make the agent leak its own terminal.
 
-## PTY first, ACP next
+## PTY, conversations, and ACP
 
 - **PTY mode** (v1) works with every CLI agent and humans, exactly like tmate.
   But a screen is lossy for an agent: spinners, redraws, truncated output.
-- **ACP mode** (v2): `tma share --acp` proxies the Agent Client Protocol
+- **ACP mode**: `tma acp -- <agent>` proxies the Agent Client Protocol
   between a client and the agent. Guests see structured messages and tool
-  calls; "write" means sending a prompt or answering a permission request,
-  which maps directly onto ACP `session/request_permission`. Claude, Codex,
-  and Gemini all have ACP adapters, so this is the "standard for any agent".
+  calls. Claude, Codex, Gemini, and opencode all have ACP agents, so this
+  is the "standard for any agent". See [ACP sessions](#acp-sessions).
+
+## ACP sessions
+
+`tma acp [--mode M] [--ttl-minutes N] [--relay URL | --via sheprd] --
+<agent command>` (`crates/cli/src/acp/`) is what an ACP client (Zed,
+`sheprd-acp`, ...) starts as its agent. It starts the real agent and sits
+between them on stdio, newline-delimited JSON-RPC both ways:
+
+- **Pass-through.** Every line goes on as it came, byte for byte, JSON or
+  not; tma only reads it. The one change is in the agent's
+  `available_commands_update`, where `tma` is added to the list so clients
+  offer `/tma`.
+- **The shared session** is the one the client last created
+  (`session/new`), loaded (`session/load`, replayed as updates), or
+  prompted; at most 16 sessions' conversations are kept. Updates for a
+  session the client never used here are ignored.
+- **Guests read** the conversation rendered from `session/update` like
+  every other source (`conversation`): the person's prompt (from
+  `session/prompt` itself; `user_message_chunk` only outside a turn, when
+  a loaded session replays), agent message chunks joined, tool calls with
+  their status and title. Thoughts and plans stay out. A tagged text block
+  beside the person's words (Sheprd's `<sheprd ...>` note) is the client's
+  context, not the person's, and is left out. The status is working while
+  a turn runs in the shared session.
+- **Guest prompts** (`Sink::Acp`, prompts only) wait up to 30 s for the
+  shared session's running turn to end, then go to the agent as a
+  `session/prompt` framed as a guest's (`sink::frame_guest_prompt`). The
+  client first gets the same text as a `user_message_chunk`, so the
+  person's client shows the turn the agent got. The guest's call returns
+  once the prompt is sent; the turn's updates reach the client like any
+  other, and its answer is tma's, never passed to the client.
+- **tma's own requests** use string ids `tma-<random>-N`. A response is
+  taken only from the side tma asked, so the agent cannot answer a
+  question put to the person; responses with tma's prefix that nobody waits
+  for (late ones) are dropped, never passed across.
+- **Asking the person** (`acp/ask.rs`): every ACP client answers
+  `session/request_permission`, the dialog the agent uses before a tool
+  runs, so tma asks there, in the shared session. It first sends a
+  `tool_call` (`tma-...`, kind `other`, pending) whose title is the whole
+  question ("guest Bob (codex, g2) via tma asks: ...", escaped as
+  everywhere) and whose content says it comes from a guest, then the
+  request with two options, "No, refuse" (`reject_once`) first and "Let it
+  through to the agent" (`allow_once`). Only selecting the allow option is
+  a yes; any other option, `cancelled`, an error, or a malformed answer is
+  a no; no answer in 110 s is nobody there, and the card is marked
+  failed. Answers under 0.6 s follow the elicitation rule: asked once more,
+  then the client counts as answering by itself and is no longer asked.
+  ACP has no way to show a note outside the conversation, so this surface
+  never shows: auto mode asks for every guest prompt, and notes are kept
+  (the last 8) for `/tma`. In tmux or Herdr a `tma approve` pane opens
+  below as well, asked when the dialog cannot. A late answer delivers
+  nothing (ACP v1 cannot withdraw a request).
+- **`/tma`** typed in the client (the last text block of a
+  `session/prompt` starting with `/tma`) is answered by the proxy, never
+  sent to the agent: the paste block and how input is approved, recent
+  notes, and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
+  `stop`. Only the client sends `session/prompt`, so only the person can
+  use it.
+- **Lifetime.** The share opens at start, in the background: if it cannot
+  (no relay), the proxy goes on and `/tma` says why. The agent's stderr is
+  the client's; tma's banner goes there too. When the client closes
+  stdin, the agent's stdin closes and it has 5 s to exit before it is
+  killed; tma exits with the agent's code.
+
+Verified live on 2026-11-28 with `sheprd-acp -- tma acp --mode ask --
+opencode acp` (opencode 2.2.5): the guest read the person's turn without
+Sheprd's note, `sheprd-acp` drew the question as its own permission
+dialog with "No, refuse" selected (Enter refused; Down, Enter allowed),
+and the allowed prompt ran as a turn shown in the client. Zed is
+configured through `agent_servers` (README), not yet tested live.
 
 ## Security
 
@@ -633,11 +704,12 @@ sequenceDiagram
 | Crate          | Role                                         |
 |----------------|----------------------------------------------|
 | `tma-protocol` | Wire types and access policy                 |
-| `tma` (cli)    | `share`, `join`, `mcp`, `install`, `doctor`, `relay` |
+| `tma` (cli)    | `share`, `acp`, `join`, `mcp`, `install`, `doctor`, `relay` |
 | `tma-relay`    | axum, WSS for hosts, HTTP MCP, local session |
 
-Likely dependencies: `tokio`, `portable-pty`, `vt100`, `axum`, `rmcp` (official
-Rust MCP SDK), `agent-client-protocol` for v2.
+Dependencies include `tokio`, `portable-pty`, `vt100`, `axum`, and
+`agent-client-protocol` for the ACP message types (`tma acp` does its own
+line-level proxying rather than use the SDK's connection).
 
 ## Milestones
 
@@ -648,7 +720,7 @@ Rust MCP SDK), `agent-client-protocol` for v2.
    tmux or Herdr pane (done); harness transcripts for plain terminals (done).
 5. **M4** `wait_for_change`, audit log, and relay limits (done); revoke and
    scrollback next.
-6. **M5** ACP mode.
+6. **M5** ACP mode: `tma acp` (done).
 7. **M6** `tma join` (done) and a web viewer for humans; approve from the
    phone.
 8. **E2E** shares over Sheprd's relays (done).
