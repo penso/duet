@@ -519,9 +519,12 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     assert_eq!(guest.post("ping", json!({})).await?.status(), 404);
     let (locked, _) = host.call("share_lock", json!({})).await?;
     assert!(locked.contains("Closed to new guests"), "{locked}");
+    let refused = Guest::join(&link).await.err().map(|e| e.to_string());
     assert!(
-        Guest::join(&link).await.is_err(),
-        "a locked share took a guest"
+        refused
+            .as_deref()
+            .is_some_and(|e| e.contains("closed to new guests")),
+        "a locked share took a guest: {refused:?}"
     );
 
     let (again, _) = host.call("share", json!({})).await?;

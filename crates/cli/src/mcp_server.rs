@@ -268,7 +268,9 @@ async fn call(relay: &str, context: &Context, active: &mut Option<Active>, param
                 return ok("Not shared.".into());
             };
             let locked = params["arguments"]["locked"].as_bool().unwrap_or(true);
-            let _ = share.events.send(Event::Lock(locked)).await;
+            if let Err(message) = guests::lock(&share.events, locked).await {
+                return error_result(message);
+            }
             ok(if locked {
                 "Closed to new guests: the link no longer lets anyone new in. Guests already \
                  connected stay; share_kick removes one."
