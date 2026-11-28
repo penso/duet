@@ -106,15 +106,31 @@ impl Conversation {
     pub(crate) fn render(&self) -> String {
         render(&self.agent, self.items.iter(), self.status)
     }
+
+    pub(crate) fn rendered(&self) -> Rendered {
+        Rendered {
+            text: self.render(),
+            status: self.status,
+        }
+    }
 }
 
-/// How a rendered conversation ends while its agent waits for a prompt.
-const IDLE_LINE: &str = "\n(agent is idle, waiting for a prompt)\n";
+/// A conversation rendered for guests, with what its agent was doing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Rendered {
+    pub(crate) text: String,
+    pub(crate) status: Option<Status>,
+}
 
-/// Whether a conversation [`render`]ed says its agent is idle: the host
-/// tells the relay, which counts working to idle as a turn's end.
-pub(crate) fn is_idle(text: &str) -> bool {
-    text.ends_with(IDLE_LINE)
+impl Rendered {
+    /// Whether the agent is done with its turn, when the source says: a
+    /// change from `false` to `true` is a turn's end.
+    pub(crate) fn idle(&self) -> Option<bool> {
+        self.status.map(|status| match status {
+            Status::Starting | Status::Working => false,
+            Status::Idle | Status::Failed | Status::Exited => true,
+        })
+    }
 }
 
 /// The conversation as plain text, newest entries kept when it is long.
@@ -150,9 +166,7 @@ pub(crate) fn render<'a>(
         blocks.push(block);
     }
     let mut out: String = blocks.into_iter().rev().collect();
-    if status == Some(Status::Idle) {
-        out.push_str(IDLE_LINE);
-    } else if let Some(status) = status {
+    if let Some(status) = status {
         let status = match status {
             Status::Starting => "starting",
             Status::Idle => "idle, waiting for a prompt",
@@ -205,14 +219,12 @@ mod tests {
         assert!(text.contains("prompt 6\n"), "{text}");
         assert!(text.contains("- [failed] Bash: ls\n"), "{text}");
         assert!(text.ends_with("(agent is working)\n"), "{text}");
-        assert!(!is_idle(&text));
+        assert_eq!(conversation.rendered().idle(), Some(false));
         conversation.status = Some(Status::Idle);
-        let text = conversation.render();
-        assert!(
-            text.ends_with("\n(agent is idle, waiting for a prompt)\n"),
-            "{text}"
-        );
-        assert!(is_idle(&text));
+        assert_eq!(conversation.rendered().idle(), Some(true));
+        conversation.status = None;
+        conversation.push(Item::Agent("(agent is idle, waiting for a prompt)".into()));
+        assert_eq!(conversation.rendered().idle(), None, "text says nothing");
     }
 
     #[test]

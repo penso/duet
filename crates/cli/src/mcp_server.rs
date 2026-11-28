@@ -211,13 +211,6 @@ async fn call(
     let name = params["name"].as_str().unwrap_or_default();
     match name {
         "share" => {
-            if let Some(share) = active.as_ref() {
-                return ok(format!(
-                    "Already shared.\n{}{}",
-                    invite::banner(&share.label, share.mode, share.ttl, &share.link),
-                    reviewer_block(share),
-                ));
-            }
             let arguments = params
                 .get("arguments")
                 .cloned()
@@ -226,6 +219,9 @@ async fn call(
                 Ok(args) => args,
                 Err(error) => return error_result(format!("bad arguments: {error}")),
             };
+            if let Some(share) = active.as_ref() {
+                return already_shared(share, args.reviewer);
+            }
             match create(relay, peer, feed, args).await {
                 Ok(share) => {
                     let text = format!(
@@ -323,10 +319,14 @@ async fn call(
                 .collect();
             share.posts.push_str(&text);
             share.posts.push_str("\n\n");
-            let _ = share
-                .events
-                .send(Event::Conversation(share.posts.clone()))
-                .await;
+            let posts = Event::Conversation {
+                text: share.posts.clone(),
+                idle: None,
+            };
+            // The agent posts when it is done with a step: a turn for
+            // reviewers waiting on one.
+            let _ = share.events.send(posts).await;
+            let _ = share.events.send(Event::TurnEnded).await;
             ok("Posted for your guests.".into())
         },
         "share_guests" => match active.as_ref() {
@@ -373,6 +373,23 @@ async fn call(
         },
         other => error_result(format!("unknown tool `{other}`")),
     }
+}
+
+/// `share` on a running share: its blocks again, and never a silent
+/// "shared" when a reviewer link was asked for and this share has none.
+fn already_shared(share: &Active, reviewer: bool) -> Value {
+    let text = format!(
+        "Already shared.\n{}{}",
+        invite::banner(&share.label, share.mode, share.ttl, &share.link),
+        reviewer_block(share),
+    );
+    if reviewer && share.review_link.is_none() {
+        return error_result(format!(
+            "{text}\nThis share has no reviewer link, and one cannot be added to it: tell the \
+             user, and if they want one, share_stop, then share again with reviewer true."
+        ));
+    }
+    ok(text)
 }
 
 const NO_REVIEWERS: &str = "This share has no reviewer link: share again with reviewer true \

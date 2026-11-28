@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    conversation::{self, Conversation, Item, Status, ToolStatus},
+    conversation::{self, Conversation, Item, Rendered, Status, ToolStatus},
     mcp_peer::Peer,
     sink::frame_guest_prompt,
 };
@@ -116,13 +116,13 @@ impl From<WireStatus> for Status {
 
 /// The conversation the client sent last, rendered.
 pub(crate) struct Feed {
-    updates: watch::Sender<String>,
+    updates: watch::Sender<Rendered>,
 }
 
 impl Default for Feed {
     fn default() -> Self {
         Self {
-            updates: watch::channel(String::new()).0,
+            updates: watch::channel(Rendered::default()).0,
         }
     }
 }
@@ -145,7 +145,7 @@ impl Feed {
         conversation.status = WireStatus::deserialize(&params["status"])
             .ok()
             .map(Into::into);
-        let text = conversation.render();
+        let text = conversation.rendered();
         self.updates.send_if_modified(|current| {
             let changed = *current != text;
             if changed {
@@ -169,7 +169,7 @@ impl Feed {
 #[derive(Clone)]
 pub(crate) struct Connected {
     pub(crate) label: String,
-    pub(crate) conversation: watch::Receiver<String>,
+    pub(crate) conversation: watch::Receiver<Rendered>,
     pub(crate) prompts: ClientPrompts,
 }
 
@@ -210,7 +210,8 @@ mod tests {
             ],
         });
         feed.apply("pi", &params);
-        let text = rendered.borrow().clone();
+        let text = rendered.borrow().text.clone();
+        assert_eq!(rendered.borrow().idle(), Some(false));
         assert_eq!(
             text,
             "### Person\nfix the test\n\n### pi\nLooking.[2J\n\n- [failed] bash: cargo test\n\
@@ -227,12 +228,12 @@ mod tests {
             .map(|i| json!({ "type": "person", "text": format!("prompt {i}") }))
             .collect();
         feed.apply("pi", &json!({ "items": items, "status": "bogus" }));
-        let text = rendered.borrow().clone();
+        let text = rendered.borrow().text.clone();
         assert!(!text.contains("prompt 9\n"), "{text}");
         assert!(text.contains("prompt 10\n"), "{text}");
         assert!(!text.contains("(agent is"), "{text}");
         feed.apply("pi", &json!({ "items": "nope" }));
-        assert_eq!(*rendered.borrow(), "");
+        assert_eq!(rendered.borrow().text, "");
     }
 
     #[tokio::test]

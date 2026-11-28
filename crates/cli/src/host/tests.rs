@@ -405,3 +405,17 @@ fn the_host_refuses_reviewers_input_whatever_the_relay_says() {
         assert_eq!(mode.decide_as(role, &up), Decision::Deny, "{mode}");
     }
 }
+
+#[test]
+fn a_turn_ends_only_from_working_to_done() {
+    assert!(turn_ended(Some(false), Some(true)));
+    for (before, now) in [
+        (None, Some(true)),
+        (Some(true), Some(true)),
+        (Some(false), Some(false)),
+        (Some(false), None),
+        (None, None),
+    ] {
+        assert!(!turn_ended(before, now), "{before:?} {now:?}");
+    }
+}

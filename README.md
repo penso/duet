@@ -301,7 +301,7 @@ the `seq` they read: it answers as soon as the screen, the conversation, or
 the mode changes (or the host leaves), or after `timeout_secs` (default 30,
 at most 60). With `turn: true` it answers only when the host agent's turn
 ends: exactly for shared conversations (the agent went from working to
-idle), and as a guess for screens (the screen changed, then stayed still
+idle, or posted an update), and as a guess for screens (the screen changed, then stayed still
 for 3 seconds). A few guests can wait on a session at once; more are
 refused. An agent sharing from a plain terminal can likewise call `share_wait` to
 wait for its guests' messages instead of checking `share_inbox`.

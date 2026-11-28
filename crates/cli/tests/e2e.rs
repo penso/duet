@@ -645,6 +645,8 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
 
     let (again, _) = host.call("share", json!({})).await?;
     assert!(again.starts_with("Already shared."), "{again}");
+    let (again, is_error) = host.call("share", json!({ "reviewer": true })).await?;
+    assert!(is_error && again.contains("no reviewer link"), "{again}");
     let (stopped, _) = host.call("share_stop", json!({})).await?;
     assert!(stopped.contains("no longer works"), "{stopped}");
     guest.wait_gone().await?;
@@ -670,10 +672,25 @@ async fn a_reviewer_posts_notes_the_host_sees() -> Result {
     assert!(reviewer_block.contains("You are a reviewer"), "{text}");
     let review_link = join_link(reviewer_block).ok_or("no reviewer link")?;
     assert_ne!(Some(&review_link), join_link(&text).as_ref());
+    // On an inbox share, each post ends a turn for a reviewer waiting on one.
+    let reviewer = Guest::join(&review_link).await?;
+    let waiting = tokio::spawn({
+        let link = review_link.clone();
+        async move {
+            let reviewer = Guest::join(&link).await.map_err(|e| e.to_string())?;
+            let args = json!({ "turn": true, "timeout_secs": 10 });
+            reviewer
+                .ok("wait_for_change", args)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
     host.call("share_post", json!({ "text": "Refactored the parser." }))
         .await?;
-
-    let reviewer = Guest::join(&review_link).await?;
+    let woke: Value = serde_json::from_str(&waiting.await??)?;
+    assert_eq!(woke["timed_out"], false, "{woke}");
+    assert!(woke["changed"].to_string().contains("turn_ended"), "{woke}");
     reviewer
         .read_until("read_conversation", "Refactored the parser.")
         .await?;

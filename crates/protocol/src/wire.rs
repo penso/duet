@@ -62,12 +62,10 @@ pub enum HostMessage {
     /// The whole conversation so far, for [`View::Conversation`] sessions.
     Conversation {
         text: String,
-        /// Whether the agent is idle, waiting for a prompt, when the host
-        /// knows: a change from working to idle is a turn's end. Absent
-        /// from hosts that predate it; older relays ignore it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        idle: Option<bool>,
     },
+    /// The host's agent finished a turn: it went from working to idle, or
+    /// posted an update. Older relays ignore it as an unknown message.
+    TurnEnded,
     /// The supervisor changed the guests' mode.
     SetMode {
         mode: Mode,
@@ -357,13 +355,9 @@ mod tests {
             return Err(serde::de::Error::custom("not opened"));
         };
         assert_eq!(review_path, None);
-        let old = r#"{"type":"conversation","text":"hi"}"#;
         assert_eq!(
-            serde_json::from_str::<HostMessage>(old)?,
-            HostMessage::Conversation {
-                text: "hi".into(),
-                idle: None
-            }
+            serde_json::to_string(&HostMessage::TurnEnded)?,
+            r#"{"type":"turn_ended"}"#
         );
         let open = r#"{"type":"open","mode":"ask","ttl_secs":60,"size":{"cols":80,"rows":24},"label":"x","reviewers":true}"#;
         assert!(matches!(

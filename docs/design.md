@@ -477,11 +477,12 @@ wait instead of sleeping.
 
 `wait_for_change { turn: true }` waits for the host agent's turn to end
 instead, and reports `turn_ended` among the changes. For a conversation,
-the host sends `idle` with each `HostMessage::Conversation` (from the
-status line every conversation source renders, `conversation::is_idle`),
-and the relay bumps `turn_ended` when it goes from false to true: idle from
-the start, and updates from hosts that predate `idle`, are no turn. A
-screen says no such thing, so there it is a guess (`changes::QUIET`): the
+the host decides and sends `HostMessage::TurnEnded`: when its source's
+status (`conversation::Rendered`, typed, never read back from the text)
+goes from working to done, and after every `share_post` of an inbox share,
+since the agent posts when it finishes a step. Done from the start, or a
+source that gives no status, is no turn. Older relays ignore the message.
+A screen says no such thing, so there it is a guess (`changes::QUIET`): the
 screen changed after `since`, then stayed still for 3 s within the
 timeout; a screen still drawing at the timeout is reported as timed out.
 

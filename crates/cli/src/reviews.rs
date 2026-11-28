@@ -16,6 +16,7 @@ use tma_protocol::{
     Action, Decision, Input, Mode,
     guest::{Guest, Role},
     review::Review,
+    visibility::{self, Gate},
     wire::{Delivery, Outcome},
 };
 
@@ -176,8 +177,12 @@ pub(crate) async fn forward(
     if asked.line().is_none() {
         return refused(Outcome::TooLong);
     }
-    if !supervisor.reach().asks {
-        return refused(Outcome::NoSupervisor);
+    // Asked as the mode `ask` would: never only shown.
+    match visibility::gate(Decision::AskSupervisor, supervisor.reach()) {
+        Gate::Ask => {},
+        Gate::NoSurface | Gate::NotAllowed | Gate::Show => {
+            return refused(Outcome::NoSupervisor);
+        },
     }
     match supervisor.ask(asked).await {
         Answer::Once => {},
@@ -267,6 +272,44 @@ mod tests {
         assert!(report.contains("(refs: src/a.rs:3\\u{1b}[2J)"), "{report}");
         assert!(!report.contains('\u{1b}') && !report.contains('\u{202e}'));
         assert_eq!(log.unread(), 0, "read once reported");
+    }
+
+    /// A forward is asked even where a note could only be shown, and
+    /// refused where nothing can ask.
+    #[tokio::test]
+    async fn a_forward_is_always_asked() -> anyhow::Result<()> {
+        let log = ReviewLog::default();
+        log.push(Some(&reviewer()), note("add a test"));
+        let asked = log.forwarding(1).unwrap_or_else(|| unreachable!());
+        let inbox = crate::inbox::Inbox::default();
+        let sink = Sink::Inbox(inbox.clone());
+
+        let nobody = Supervisor::default();
+        let (outcome, _, _) = forward(&sink, &nobody, &asked).await;
+        assert_eq!(outcome, Outcome::NoSupervisor);
+
+        let (surface, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = Supervisor::new(vec![surface]);
+        let task = tokio::spawn({
+            let (sink, asked) = (sink.clone(), asked.clone());
+            async move { forward(&sink, &supervisor, &asked).await }
+        });
+        let question = questions
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("not asked"))?;
+        assert!(
+            question.text.contains("forwarding review #1"),
+            "{}",
+            question.text
+        );
+        assert!(notes.try_recv().is_err(), "shown instead of asked");
+        assert!(inbox.take().is_empty(), "delivered before the yes");
+        let _ = question.reply.send(Answer::Once);
+        let (outcome, delivery, _) = task.await?;
+        assert_eq!((outcome, delivery), (Outcome::Done, Delivery::Inbox));
+        assert_eq!(inbox.take().len(), 1);
+        Ok(())
     }
 
     #[test]

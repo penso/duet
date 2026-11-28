@@ -31,7 +31,7 @@ use tokio_tungstenite::{
 use crate::{
     audit::AuditLog,
     conn::Conn,
-    conversation, e2e,
+    e2e,
     guests::{self, Kicked},
     reviews::{self, ReviewLog},
     sink::Sink,
@@ -78,8 +78,14 @@ impl Note {
 /// Things the local side and spawned tasks tell the link.
 pub(crate) enum Event {
     Output(Vec<u8>),
-    /// The whole conversation, for conversation shares.
-    Conversation(String),
+    /// The whole conversation, for conversation shares, and whether its
+    /// agent is done with its turn, when the source says.
+    Conversation {
+        text: String,
+        idle: Option<bool>,
+    },
+    /// The agent finished a turn some other way: it posted an update.
+    TurnEnded,
     Resize(TermSize),
     CycleMode,
     SetMode(Mode),
@@ -131,6 +137,8 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
+    /// Whether the agent was done with its turn, as its source last said.
+    idle: Option<bool>,
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -183,6 +191,7 @@ pub(crate) async fn open(
                 mode,
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
+                idle: None,
                 audit: AuditLog::default(),
             });
         },
@@ -221,6 +230,7 @@ pub(crate) async fn open(
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
+        idle: None,
     })
 }
 
@@ -357,12 +367,14 @@ impl Link {
     ) -> anyhow::Result<bool> {
         match event {
             Event::Output(bytes) => self.conn.output(bytes).await?,
-            Event::Conversation(text) => {
-                let idle = Some(conversation::is_idle(&text));
-                self.conn
-                    .send(&HostMessage::Conversation { text, idle })
-                    .await?;
+            Event::Conversation { text, idle } => {
+                self.conn.send(&HostMessage::Conversation { text }).await?;
+                if turn_ended(self.idle, idle) {
+                    self.conn.send(&HostMessage::TurnEnded).await?;
+                }
+                self.idle = idle.or(self.idle);
             },
+            Event::TurnEnded => self.conn.send(&HostMessage::TurnEnded).await?,
             Event::Forward { asked, reply } => {
                 let (sink, supervisor) = (sink.clone(), supervisor.clone());
                 let events_tx = events_tx.clone();
@@ -541,6 +553,12 @@ impl Link {
             })
             .await
     }
+}
+
+/// A turn ends when the agent goes from working to done: being done from
+/// the start, or a source that does not say, is no turn.
+fn turn_ended(before: Option<bool>, now: Option<bool>) -> bool {
+    before == Some(false) && now == Some(true)
 }
 
 /// What a guest joined as; a relay that predates roles has only guests.

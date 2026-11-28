@@ -205,11 +205,8 @@ async fn a_reviewer_waits_for_the_turn_to_end() -> Result<(), Error> {
     let addr = start_relay().await?;
     let (mut host, _, review_link) = open(&addr, Mode::ReadOnly, View::Conversation, true).await?;
     let reviewer = Guest::join(&review_link.ok_or("no reviewer link")?).await?;
-    let conversation = |text: &str, idle| HostMessage::Conversation {
-        text: text.into(),
-        idle: Some(idle),
-    };
-    send(&mut host, &conversation("hi", true)).await?;
+    let conversation = |text: &str| HostMessage::Conversation { text: text.into() };
+    send(&mut host, &conversation("hi")).await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let read = reviewer.call("read_conversation", json!({})).await?;
     let seq: u64 = text(&read)
@@ -226,10 +223,11 @@ async fn a_reviewer_waits_for_the_turn_to_end() -> Result<(), Error> {
             .await
             .map_err(|error| error.to_string())
     });
-    send(&mut host, &conversation("hi\nworking", false)).await?;
+    send(&mut host, &conversation("hi\nworking")).await?;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!wait.is_finished(), "an update mid-turn is not its end");
-    send(&mut host, &conversation("hi\nworking\ndone", true)).await?;
+    send(&mut host, &conversation("hi\nworking\ndone")).await?;
+    send(&mut host, &HostMessage::TurnEnded).await?;
     let report = wait.await??;
     let report: Value = serde_json::from_str(&text(&report))?;
     assert_eq!(report["timed_out"], false, "{report}");
