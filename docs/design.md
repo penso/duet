@@ -69,8 +69,9 @@ locks), plus each guest request as `<guest> request <id>: <what>`
   `{t, append}` when the text only grew; `{t, keep, append}` when it
   changed near the end (keep the first `keep` UTF-8 bytes, then append),
   so a re-rendered last message costs its change, not the whole text; and
-  `{t, event}`. Guest events reach the disk at once; output is flushed at
-  least every second, and when the share ends.
+  `{t, event}`. Guest events reach the disk at once; output is flushed
+  when more is written a second or more after the last flush, and when
+  the share ends (a crash can lose at most the 8 KiB buffer).
 - **Store**: `$XDG_DATA_HOME/tma/recordings` (else `~/.local/share/...`),
   directory `0700`, files `0600`, named `<UTC start>_<label>.<ext>`.
   Each recording stops at 64 MiB with a final marker and a note to the
