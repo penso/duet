@@ -227,13 +227,13 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
         stdin: acp.stdin.take().ok_or("no stdin")?,
         stdout: lines(acp.stdout.take().ok_or("no stdout")?),
     };
-    let link = line_with(&mut stderr, |line| {
-        let (_, rest) = line.split_once("fetch ")?;
-        rest.split_once(" and follow")
-            .map(|(link, _)| link.to_owned())
+    // The agent's stderr is the client's log: it says where the link is,
+    // never the link.
+    let said = line_with(&mut stderr, |line| {
+        line.contains("sharing").then(|| line.to_owned())
     })
     .await?;
-    let mcp = format!("{link}/mcp");
+    assert!(said.contains("/tma") && !said.contains("http"), "{said}");
 
     let init = client
         .request(1, "initialize", json!({ "protocolVersion": 1 }))
@@ -247,8 +247,21 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     assert_eq!(done["result"]["stopReason"], "end_turn");
 
     // `/tma` is the person's: tma answers it, with the link.
-    let said = client.tma(4, "/tma").await?;
-    assert!(said.contains(&link), "{said}");
+    // `/tma` gives the person the link; the share opens in the background.
+    let mut link = None;
+    for id in 4..40 {
+        let said = client.tma(id, "/tma").await?;
+        link = said.split_once("fetch ").and_then(|(_, rest)| {
+            rest.split_once(" and follow")
+                .map(|(link, _)| link.to_owned())
+        });
+        if link.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let link = link.ok_or("/tma never gave the link")?;
+    let mcp = format!("{link}/mcp");
 
     let token = join(&mcp).await?;
     let text = read_until(&mcp, &token, "answered the person").await?;
@@ -287,9 +300,9 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     assert!(!text.contains("push it"), "{text}");
 
     // The person's controls, from the client.
-    let said = client.tma(5, "/tma guests").await?;
+    let said = client.tma(50, "/tma guests").await?;
     assert!(said.contains("acp-guest"), "{said}");
-    let said = client.tma(6, "/tma mode read-only").await?;
+    let said = client.tma(51, "/tma mode read-only").await?;
     assert!(said.contains("read-only"), "{said}");
     let (said, refused) = guest_call(&mcp, &token, "send_prompt", json!({ "text": "hi" })).await?;
     assert!(refused && said.contains("read-only"), "{said}");

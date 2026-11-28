@@ -125,6 +125,13 @@ impl Side {
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
     }
 
+    /// Refuse a request: tma does not pass it along.
+    pub(crate) async fn refuse(&self, id: &Value, why: &str) -> anyhow::Result<()> {
+        let error = json!({ "code": -32600, "message": why });
+        let message = json!({ "jsonrpc": "2.0", "id": id, "error": error });
+        self.send_line(message.to_string()).await
+    }
+
     /// Take a response from this side if it answers a request of tma's;
     /// it is then not passed along.
     pub(crate) fn take_answer(&self, id: &Value, response: &Value) -> bool {

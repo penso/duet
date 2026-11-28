@@ -32,7 +32,7 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tma_protocol::visibility::Reach;
 
-use super::proxy::Proxy;
+use super::{command, proxy::Proxy};
 use crate::{
     elicit::{ANSWER_TIMEOUT, HUMAN_DELAY},
     host::Answer,
@@ -89,7 +89,8 @@ impl Surface for ClientDialog {
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
         let (proxy, timeout, human_delay) = (self.proxy.clone(), self.timeout, self.human_delay);
         let automatic = self.automatic.clone();
-        let message = asked.message();
+        // Clients may render tool call titles as Markdown.
+        let message = asked.message().map(|m| command::markdown_escaped(&m));
         let allow = match asked.request {
             Request::Mode(_) => "Give the guest this mode",
             Request::Input(_) => "Let it through to the agent",

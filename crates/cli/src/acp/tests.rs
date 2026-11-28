@@ -63,8 +63,8 @@ fn rig() -> Rig {
     let (client_writes, from_client) = tokio::io::duplex(1 << 16);
     let (agent_writes, from_agent) = tokio::io::duplex(1 << 16);
     let proxy = Proxy::new(
-        Side::new(to_client, "tma-test"),
-        Side::new(to_agent, "tma-test"),
+        Side::new(to_client, "tma-client"),
+        Side::new(to_agent, "tma-agent"),
         "opencode",
     );
     tokio::spawn({
@@ -157,7 +157,7 @@ async fn a_guest_prompt_is_a_framed_turn_the_client_sees() -> anyhow::Result<()>
     assert!(
         sent["id"]
             .as_str()
-            .is_some_and(|id| id.starts_with("tma-test-"))
+            .is_some_and(|id| id.starts_with("tma-agent-"))
     );
     assert!(
         rig.proxy
@@ -266,8 +266,8 @@ async fn the_client_dialog_asks_and_only_allow_lets_through() -> anyhow::Result<
     let params = &request["params"];
     assert_eq!(params["sessionId"], "s1");
     assert_eq!(
-        params["toolCall"]["title"],
-        "guest Bob (codex, g2) via tma asks: run\\u{202e} tests"
+        params["toolCall"]["title"], "guest Bob (codex, g2) via tma asks: run\\\\u{202e} tests",
+        "escaped for the terminal, then for Markdown"
     );
     assert_eq!(
         params["options"][0]["kind"], "reject_once",
@@ -337,4 +337,72 @@ async fn nothing_is_asked_before_a_session_exists() {
     let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);
     assert!(!dialog.reach().asks);
     assert_eq!(dialog.ask(&asked("hi")).await, Answer::Unavailable);
+}
+
+#[tokio::test]
+async fn the_agent_cannot_borrow_the_id_of_a_question_to_the_person() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);
+    let answer = tokio::spawn(dialog.ask(&asked("push it")));
+    let request = question(&mut rig.client).await?;
+    // The agent asks the client something under tma's question's id.
+    rig.agent
+        .send(&json!({ "jsonrpc": "2.0", "id": request["id"],
+                       "method": "session/request_permission", "params": {} }))
+        .await?;
+    let refused = rig.agent.next().await?;
+    assert_eq!(refused["id"], request["id"]);
+    assert!(refused.get("error").is_some(), "{refused}");
+    assert!(
+        rig.client.quiet().await,
+        "the forged request reached the client"
+    );
+    // The person's real answer still counts, and only it.
+    rig.client.send(&pick(&request, "tma-refuse")).await?;
+    assert_eq!(answer.await?, Answer::Deny);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_client_cannot_borrow_the_id_of_a_guest_turn() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    rig.proxy.guest_prompt("hi").await?;
+    rig.client.next().await?;
+    let turn = rig.agent.next().await?;
+    rig.client
+        .send(
+            &json!({ "jsonrpc": "2.0", "id": turn["id"], "method": "session/prompt",
+                       "params": { "sessionId": "s1", "prompt": [] } }),
+        )
+        .await?;
+    assert!(rig.client.next().await?.get("error").is_some());
+    assert!(rig.agent.quiet().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_prompts_behind_a_turn_go_one_at_a_time() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    rig.client.send(&prompt(2, "fix the test")).await?;
+    rig.agent.next().await?;
+    let first = tokio::spawn({
+        let proxy = rig.proxy.clone();
+        async move { proxy.guest_prompt("one").await }
+    });
+    let second = tokio::spawn({
+        let proxy = rig.proxy.clone();
+        async move { proxy.guest_prompt("two").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.agent.send(&end_turn(&json!(2))).await?;
+    let turn = rig.agent.next().await?;
+    assert_eq!(turn["method"], "session/prompt");
+    assert!(rig.agent.quiet().await, "two guest turns ran at once");
+    rig.agent.send(&end_turn(&turn["id"])).await?;
+    let next = rig.agent.next().await?;
+    assert_eq!(next["method"], "session/prompt");
+    assert_ne!(next["id"], turn["id"]);
+    first.await??;
+    second.await??;
+    Ok(())
 }

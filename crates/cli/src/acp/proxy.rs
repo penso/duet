@@ -40,6 +40,9 @@ const NOTES: usize = 8;
 /// not the guest, so every guest prompt is named the same.
 pub(crate) const GUEST_NAME: &str = "via tma";
 
+/// Why a request using one of tma's ids is refused.
+const FORGED: &str = "tma: this request id is reserved for tma";
+
 /// The command tma adds to the agent's own.
 pub(crate) const COMMAND: &str = "tma";
 
@@ -141,6 +144,13 @@ impl Proxy {
                     self.inner.client.take_answer(id, &value);
                     continue;
                 },
+                // Its answer would be taken for one to tma's own request.
+                Message::Request { id, .. } if self.inner.agent.is_ours(id) => {
+                    let _ = self.inner.client.refuse(id, FORGED).await;
+                    continue;
+                },
+                // Answers nothing the agent asked.
+                Message::Response { id } if self.inner.agent.is_ours(id) => continue,
                 Message::Request { id, method, params }
                     if method == AGENT_METHOD_NAMES.session_prompt
                         && let Some((session, args)) = tma_command(params) =>
@@ -171,12 +181,21 @@ impl Proxy {
                 }
                 continue;
             };
-            if let Message::Response { id } = classify(&value)
-                && self.inner.agent.is_ours(id)
-            {
-                // An answer to tma, late or not: never the client's.
-                self.inner.agent.take_answer(id, &value);
-                continue;
+            match classify(&value) {
+                Message::Response { id } if self.inner.agent.is_ours(id) => {
+                    // An answer to tma, late or not: never the client's.
+                    self.inner.agent.take_answer(id, &value);
+                    continue;
+                },
+                // The client's answer would be taken as the person's answer
+                // to tma's question.
+                Message::Request { id, .. } if self.inner.client.is_ours(id) => {
+                    let _ = self.inner.agent.refuse(id, FORGED).await;
+                    continue;
+                },
+                // Answers nothing the client asked.
+                Message::Response { id } if self.inner.client.is_ours(id) => continue,
+                _ => {},
             }
             let was_busy = {
                 let mut state = lock(&self.inner.state);
@@ -216,23 +235,16 @@ impl Proxy {
     /// session, framed to say a guest wrote it. Returns once it is sent;
     /// the turn goes on without the guest waiting.
     pub(crate) async fn guest_prompt(&self, text: &str) -> anyhow::Result<()> {
-        let session = self.wait_idle().await?;
-        let framed = frame_guest_prompt(text);
         let id = self.inner.agent.next_id();
-        lock(&self.inner.state).guest_turn(&id, GUEST_NAME, text);
+        let session = self.reserve_turn(&id, text).await?;
         self.publish();
-        // The person's client shows the turn as theirs would be, framed.
-        let shown =
-            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(framed.clone())));
-        let shown = serde_json::to_value(SessionNotification::new(session.clone(), shown))?;
-        self.inner
-            .client
-            .notify(CLIENT_METHOD_NAMES.session_update, shown)
-            .await?;
-        let prompt = serde_json::to_value(PromptRequest::new(
-            session,
-            vec![ContentBlock::from(framed)],
-        ))?;
+        let prompt = match self.show_guest_turn(&session, text).await {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                self.end_guest_turn(&id);
+                return Err(error);
+            },
+        };
         let proxy = self.clone();
         tokio::spawn(async move {
             let method = AGENT_METHOD_NAMES.session_prompt;
@@ -244,22 +256,48 @@ impl Proxy {
             if let Err(error) = answer {
                 tracing::debug!("a guest turn ended without an answer: {error}");
             }
-            lock(&proxy.inner.state).end_turn(&id);
-            proxy.inner.idle.notify_waiters();
-            proxy.publish();
+            proxy.end_guest_turn(&id);
         });
         Ok(())
     }
 
-    /// The shared session once no turn runs in it.
-    async fn wait_idle(&self) -> anyhow::Result<String> {
+    /// Show the person's client the guest turn, framed as the agent will
+    /// get it, and return the `session/prompt` params for the agent.
+    async fn show_guest_turn(&self, session: &str, text: &str) -> anyhow::Result<Value> {
+        let framed = frame_guest_prompt(text);
+        let shown =
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(framed.clone())));
+        let shown = serde_json::to_value(SessionNotification::new(session.to_owned(), shown))?;
+        self.inner
+            .client
+            .notify(CLIENT_METHOD_NAMES.session_update, shown)
+            .await?;
+        Ok(serde_json::to_value(PromptRequest::new(
+            session.to_owned(),
+            vec![ContentBlock::from(framed)],
+        ))?)
+    }
+
+    fn end_guest_turn(&self, id: &Value) {
+        lock(&self.inner.state).end_turn(id);
+        self.inner.idle.notify_waiters();
+        self.publish();
+    }
+
+    /// Wait until no turn runs in the shared session, then start the guest
+    /// turn `id` there, under the same lock: two guests woken together
+    /// cannot both find it idle.
+    async fn reserve_turn(&self, id: &Value, text: &str) -> anyhow::Result<String> {
         let waited = tokio::time::timeout(IDLE_WAIT, async {
             loop {
                 let idle = self.inner.idle.notified();
                 {
-                    let state = lock(&self.inner.state);
-                    match state.shared() {
-                        Some(session) if !state.busy() => return Some(session.to_owned()),
+                    let mut state = lock(&self.inner.state);
+                    match state.shared().map(str::to_owned) {
+                        Some(session) if !state.busy() => {
+                            state.guest_turn(id, GUEST_NAME, text);
+                            return Some(session);
+                        },
                         Some(_) => {},
                         None => return None,
                     }

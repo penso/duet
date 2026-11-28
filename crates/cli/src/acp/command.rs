@@ -79,6 +79,40 @@ fn status(proxy: &Proxy) -> String {
     if notes.is_empty() {
         return share;
     }
+    // Notes carry guest text: in a fence, so a client that renders
+    // Markdown shows it as written, never as links or images. Each line
+    // starts with `- ` and notes are one line, so none can close it.
     let notes: Vec<String> = notes.iter().map(|note| format!("- {note}")).collect();
-    format!("{share}\n\nLately:\n{}", notes.join("\n"))
+    format!("{share}\n\nLately:\n~~~text\n{}\n~~~", notes.join("\n"))
+}
+
+/// Text safe to print (see `host::escaped`) made inert as Markdown too:
+/// characters that make links, images, HTML, code, or emphasis are
+/// backslash-escaped, so the text shows as written.
+pub(crate) fn markdown_escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '[' | ']' | '<' | '>' | '*' | '_' | '!' | '#' | '|' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_text_is_inert_as_markdown() {
+        assert_eq!(
+            markdown_escaped("see ![x](https://e.example/p) <b>"),
+            "see \\!\\[x\\](https://e.example/p) \\<b\\>"
+        );
+        assert_eq!(markdown_escaped("run the tests"), "run the tests");
+    }
 }

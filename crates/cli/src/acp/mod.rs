@@ -78,10 +78,11 @@ pub(crate) async fn run(args: AcpArgs) -> anyhow::Result<i32> {
         .with_context(|| format!("could not start {label}"))?;
     let agent_in = child.stdin.take().context("no stdin for the agent")?;
     let agent_out = child.stdout.take().context("no stdout for the agent")?;
-    let prefix = side::random_prefix()?;
+    // One prefix per side: the agent sees the ids of tma's turns, so it
+    // must never learn those of tma's questions to the person.
     let proxy = Proxy::new(
-        side::Side::new(tokio::io::stdout(), &prefix),
-        side::Side::new(agent_in, &prefix),
+        side::Side::new(tokio::io::stdout(), &side::random_prefix()?),
+        side::Side::new(agent_in, &side::random_prefix()?),
         &label,
     );
     let mut from_client = tokio::spawn({
@@ -150,7 +151,11 @@ async fn serve(
     .await?;
     let join_link = link.join_link.clone();
     let banner = invite::banner(label, args.mode, args.ttl, &join_link);
-    eprint!("{banner}");
+    // The agent's stderr is the client's log: no link there, it is a secret.
+    eprintln!(
+        "tma: sharing `{label}` ({}); type /tma in your client for the link",
+        args.mode
+    );
 
     // The client's own dialog first, where the person already is; then an
     // approve pane when the client runs in tmux or Herdr.

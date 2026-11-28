@@ -578,22 +578,33 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   context, not the person's, and is left out. The status is working while
   a turn runs in the shared session.
 - **Guest prompts** (`Sink::Acp`, prompts only) wait up to 30 s for the
-  shared session's running turn to end, then go to the agent as a
+  shared session's running turn to end, reserving their turn under the
+  same lock as that check, so guests approved together go one at a time.
+  They then go to the agent as a
   `session/prompt` framed as a guest's (`sink::frame_guest_prompt`). The
   client first gets the same text as a `user_message_chunk`, so the
   person's client shows the turn the agent got. The guest's call returns
   once the prompt is sent; the turn's updates reach the client like any
-  other, and its answer is tma's, never passed to the client.
-- **tma's own requests** use string ids `tma-<random>-N`. A response is
-  taken only from the side tma asked, so the agent cannot answer a
-  question put to the person; responses with tma's prefix that nobody waits
-  for (late ones) are dropped, never passed across.
+  other, and its answer is tma's, never passed to the client. The client
+  does not know a guest turn runs, so a person who prompts meanwhile sends
+  the agent a second turn, which the agent handles as it handles any
+  overlapping prompt (most queue or refuse it); tma passes it on
+  untouched.
+- **tma's own requests** use string ids `tma-<random>-N`, with a random
+  prefix per side: the agent sees the ids of guest turns, never those of
+  questions to the person. A response is taken only from the side tma
+  asked. A request carrying either prefix is refused with a JSON-RPC
+  error and not passed on, since its answer would be taken for tma's (the
+  agent could otherwise borrow a pending question's id and have the
+  person's click on its own dialog approve a guest). Responses with a
+  prefix that nobody waits for (late ones) are dropped, never passed on.
 - **Asking the person** (`acp/ask.rs`): every ACP client answers
   `session/request_permission`, the dialog the agent uses before a tool
   runs, so tma asks there, in the shared session. It first sends a
   `tool_call` (`tma-...`, kind `other`, pending) whose title is the whole
   question ("guest Bob (codex, g2) via tma asks: ...", escaped as
-  everywhere) and whose content says it comes from a guest, then the
+  everywhere, then Markdown-active characters backslash-escaped, since
+  clients may render titles as Markdown) and whose content says it comes from a guest, then the
   request with two options, "No, refuse" (`reject_once`) first and "Let it
   through to the agent" (`allow_once`). Only selecting the allow option is
   a yes; any other option, `cancelled`, an error, or a malformed answer is
@@ -605,15 +616,17 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   (the last 8) for `/tma`. In tmux or Herdr a `tma approve` pane opens
   below as well, asked when the dialog cannot. A late answer delivers
   nothing (ACP v1 cannot withdraw a request).
-- **`/tma`** typed in the client (the last text block of a
-  `session/prompt` starting with `/tma`) is answered by the proxy, never
+- **`/tma`** typed in the client (a `session/prompt` whose text, without
+  a client's context blocks as above, starts with `/tma` as a word) is
+  answered by the proxy, never
   sent to the agent: the paste block and how input is approved, recent
-  notes, and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
+  notes (in a fenced block, since they carry guest text), and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
   `stop`. Only the client sends `session/prompt`, so only the person can
   use it.
 - **Lifetime.** The share opens at start, in the background: if it cannot
   (no relay), the proxy goes on and `/tma` says why. The agent's stderr is
-  the client's; tma's banner goes there too. When the client closes
+  the client's log (Zed keeps it), so tma writes there only that the
+  session is shared and that `/tma` gives the link, never the link. When the client closes
   stdin, the agent's stdin closes and it has 5 s to exit before it is
   killed; tma exits with the agent's code.
 
