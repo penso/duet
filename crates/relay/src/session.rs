@@ -183,6 +183,7 @@ impl Session {
                 tracing::debug!(%guest, removed, "guest kicked");
             },
             HostMessage::Lock { locked } => self.guests.locked = locked,
+            HostMessage::Usage { guest, usage } => self.guests.set_usage(&guest, usage),
             HostMessage::Open { .. } => return Applied::End,
         }
         Applied::Continue

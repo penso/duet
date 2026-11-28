@@ -41,7 +41,7 @@ impl Harness {
 
     /// The harness a program name belongs to, such as `claude` or
     /// `opencode.exe`.
-    fn from_program(program: &str) -> Option<Self> {
+    pub(crate) fn from_program(program: &str) -> Option<Self> {
         let name = Path::new(program.trim())
             .file_name()?
             .to_string_lossy()

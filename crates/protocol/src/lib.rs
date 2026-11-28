@@ -5,6 +5,7 @@
 mod access;
 pub mod guest;
 mod keys;
+pub mod usage;
 pub mod visibility;
 pub mod wire;
 

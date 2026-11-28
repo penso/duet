@@ -33,6 +33,7 @@ use tokio::sync::{oneshot, watch};
 use crate::{
     conversation::{self, Item},
     sink::frame_guest_prompt,
+    usage::{Meter, Spent},
 };
 
 /// How long a prompt waits for the chat's acknowledgement.
@@ -86,14 +87,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl SheprdChat {
-    pub(crate) fn connect(id: &EndpointId) -> anyhow::Result<Connected> {
+    /// What the chat's turns spend is charged through `meter`.
+    pub(crate) fn connect(id: &EndpointId, meter: Meter) -> anyhow::Result<Connected> {
         let path = endpoint_address(id).context("no directory for Sheprd chat sockets")?;
         let stream = UnixStream::connect(&path)
             .with_context(|| format!("could not reach the Sheprd chat at {}", path.display()))?;
-        Self::handshake(stream)
+        Self::handshake(stream, meter)
     }
 
-    fn handshake(mut stream: UnixStream) -> anyhow::Result<Connected> {
+    fn handshake(mut stream: UnixStream, meter: Meter) -> anyhow::Result<Connected> {
         let hello = ClientMessage::Hello {
             client: ClientKind::Cli,
             revision: REVISION,
@@ -110,7 +112,7 @@ impl SheprdChat {
         let (updates, conversation) = watch::channel(String::new());
         let waiting: Waiting = Arc::default();
         let reader_waiting = Arc::clone(&waiting);
-        std::thread::spawn(move || follow(reader, &updates, &reader_waiting));
+        std::thread::spawn(move || follow(reader, &updates, &reader_waiting, meter));
         Ok(Connected {
             chat: Self {
                 writer: Arc::new(Mutex::new(stream)),
@@ -219,7 +221,7 @@ pub(crate) fn fake_chat(
             }
         }
     });
-    Ok((SheprdChat::handshake(ours)?.chat, commands))
+    Ok((SheprdChat::handshake(ours, Meter::none())?.chat, commands))
 }
 
 /// Refuse here what Sheprd would refuse, with the same outcome.
@@ -253,7 +255,12 @@ fn outcome(rejection: Option<Rejection>) -> Outcome {
 }
 
 /// Keep the transcript current and publish it as text until the chat closes.
-fn follow(mut reader: UnixStream, updates: &watch::Sender<String>, waiting: &Waiting) {
+fn follow(
+    mut reader: UnixStream,
+    updates: &watch::Sender<String>,
+    waiting: &Waiting,
+    mut meter: Meter,
+) {
     let mut transcript: Option<Transcript> = None;
     while let Ok(Some(message)) = read_frame::<_, ServerMessage>(&mut reader) {
         match message {
@@ -277,6 +284,7 @@ fn follow(mut reader: UnixStream, updates: &watch::Sender<String>, waiting: &Wai
             _ => continue,
         }
         if let Some(transcript) = &transcript {
+            meter_turns(transcript, &mut meter);
             let text = render(transcript);
             updates.send_if_modified(|current| {
                 let changed = *current != text;
@@ -288,6 +296,52 @@ fn follow(mut reader: UnixStream, updates: &watch::Sender<String>, waiting: &Wai
         }
     }
     lock(waiting).clear();
+}
+
+/// Charge each finished turn's tokens to the guest whose prompt started
+/// it, as Sheprd names it ("Alex (g1)" relayed by tma): the chat records
+/// who wrote each prompt, so no words need matching (but a chat too old
+/// for guest prompts shows tma's framed text, matched as elsewhere). Each snapshot holds
+/// the turns again: each is charged once, by entry id. Sheprd gives turn
+/// tokens but no per-turn cost.
+fn meter_turns(transcript: &Transcript, meter: &mut Meter) {
+    meter.reset();
+    for entry in &transcript.entries {
+        match &entry.kind {
+            EntryKind::User {
+                guest: Some(guest), ..
+            } => meter.prompt_by(tma_guest_id(guest)),
+            // A chat older than guest prompts got them framed, as text.
+            EntryKind::User { text, .. } => {
+                meter.prompt_once(&format!("user-{}", entry.id.0), text)
+            },
+            EntryKind::Turn(summary) => {
+                let Some(tokens) = summary.tokens else {
+                    continue;
+                };
+                let total = tokens.total.max(tokens.input.saturating_add(tokens.output));
+                let spent = Spent {
+                    tokens: tma_protocol::usage::Tokens {
+                        input: total.saturating_sub(tokens.output),
+                        output: tokens.output,
+                    },
+                    cost_micros: None,
+                };
+                meter.spend(Some(&format!("turn-{}", entry.id.0)), spent);
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The tma guest id in a Sheprd guest's name, `Alex (g1)`, for prompts
+/// tma relayed; another tool's guests are none of tma's.
+fn tma_guest_id(guest: &sheprd_chat_protocol::Guest) -> Option<&str> {
+    if guest.tool != TOOL {
+        return None;
+    }
+    let id = guest.name.strip_suffix(')')?.rsplit_once(" (")?.1;
+    tma_protocol::guest::looks_like_id(id).then_some(id)
 }
 
 /// The conversation as plain text for guests: what was asked, answered,
@@ -393,6 +447,80 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("sheprd note"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn charges_turns_to_the_guest_sheprd_names() -> Result<(), serde_json::Error> {
+        use tma_protocol::{
+            guest::Guest,
+            usage::{Cap, Tokens},
+        };
+
+        use crate::usage::{Ledger, Measures};
+
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS);
+        let alex = Guest {
+            id: "g1".into(),
+            name: "Alex".into(),
+            client: "codex".into(),
+        };
+        ledger.delivered(Some(&alex), "add a test", false);
+        ledger.delivered(Some(&alex), "and docs", true);
+        let turn = |input, output| {
+            serde_json::from_value::<EntryKind>(serde_json::json!({
+                "type": "turn",
+                "duration_ms": 10,
+                "end": "done",
+                "tokens": { "input": input, "output": output, "total": input + output },
+            }))
+        };
+        let mut transcript: Transcript = serde_json::from_value(serde_json::json!({
+            "agent": "Claude",
+        }))?;
+        let user = |text: &str, guest: Option<sheprd_chat_protocol::Guest>| EntryKind::User {
+            text: text.into(),
+            files: 0,
+            note: None,
+            guest,
+        };
+        let tma = |name: &str| Some(sheprd_chat_protocol::Guest::new(name, TOOL));
+        let entries = [
+            user("mine", None),
+            turn(100, 10)?,
+            user("add a test", tma("Alex (g1)")),
+            turn(2_000, 50)?,
+            // Another tool's guest, and a tma guest with no prompts here.
+            user(
+                "theirs",
+                Some(sheprd_chat_protocol::Guest::new("Alex (g1)", "other")),
+            ),
+            turn(7, 7)?,
+            user("spoof", tma("Bo (g9)")),
+            turn(9, 9)?,
+            // From a chat too old for guest prompts: framed text.
+            user(&frame_guest_prompt("and docs"), None),
+            turn(300, 3)?,
+        ];
+        transcript.entries = entries
+            .into_iter()
+            .enumerate()
+            .map(|(id, kind)| Entry {
+                id: EntryId(id as u64),
+                kind,
+            })
+            .collect();
+        let mut meter = Meter::new(&ledger);
+        meter_turns(&transcript, &mut meter);
+        meter_turns(&transcript, &mut meter);
+        assert_eq!(
+            ledger.budget(Some(&alex)).1.tokens,
+            Some(Tokens {
+                input: 2_300,
+                output: 53
+            })
+        );
         Ok(())
     }
 

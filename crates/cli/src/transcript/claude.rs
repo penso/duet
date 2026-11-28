@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{Format, content_text, tool_title};
-use crate::conversation::{Conversation, Item, Status, ToolStatus};
+use crate::{
+    conversation::{Conversation, Item, Status, ToolStatus},
+    usage::{Meter, Spent},
+};
 
 pub(crate) struct Claude {
     config: PathBuf,
@@ -106,6 +109,51 @@ impl Format for Claude {
             _ => {},
         }
     }
+
+    fn meter(&mut self, record: &Value, meter: &mut Meter) {
+        if record["isMeta"].as_bool() == Some(true)
+            || record["isCompactSummary"].as_bool() == Some(true)
+        {
+            return;
+        }
+        let message = &record["message"];
+        match record["type"].as_str() {
+            // A sub-agent's prompts are the turn's own work, not new turns.
+            Some("user") if record["isSidechain"].as_bool() != Some(true) => {
+                let text = content_text(&message["content"]);
+                if !text.trim().is_empty() {
+                    meter.prompt(&text);
+                }
+            },
+            // Every message of the turn spends, a sub-agent's too. Claude
+            // Code writes a record per content block, each with the
+            // message's usage so far: charged once per message id.
+            Some("assistant") => {
+                if let Some(spent) = usage(&message["usage"]) {
+                    meter.spend(message["id"].as_str(), spent);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// What one message spent: every input token, cached or not, and its
+/// output. Claude Code's transcript gives no cost.
+fn usage(usage: &Value) -> Option<Spent> {
+    if !usage.is_object() {
+        return None;
+    }
+    let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+    Some(Spent {
+        tokens: tma_protocol::usage::Tokens {
+            input: n("input_tokens")
+                .saturating_add(n("cache_creation_input_tokens"))
+                .saturating_add(n("cache_read_input_tokens")),
+            output: n("output_tokens"),
+        },
+        cost_micros: None,
+    })
 }
 
 fn user(content: &Value, conversation: &mut Conversation) {
@@ -189,6 +237,40 @@ mod tests {
     }
 
     #[test]
+    fn charges_the_turn_a_guest_channel_prompt_started() {
+        use tma_protocol::{guest::Guest, usage::Cap};
+
+        use crate::usage::{Ledger, Measures, Meter};
+
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS);
+        let alex = Guest {
+            id: "g1".into(),
+            name: "Alex".into(),
+            client: "codex".into(),
+        };
+        ledger.delivered(Some(&alex), "run the tests", true);
+        let mut meter = Meter::new(&ledger);
+        crate::transcript::replay_meter(
+            &mut reader(),
+            &mut meter,
+            include_str!("fixtures/claude_guest.jsonl"),
+        );
+        // Its message reported per block counts once, at its last usage;
+        // the sub-agent's work is the turn's; the person's turns before
+        // and after are nobody's.
+        let usage = ledger.budget(Some(&alex)).1;
+        assert_eq!(
+            usage.tokens,
+            Some(tma_protocol::usage::Tokens {
+                input: 2_205 + 1 + 2_253,
+                output: 40 + 1 + 60,
+            })
+        );
+        assert_eq!(usage.cost_micros, None, "Claude Code gives no cost");
+    }
+
+    #[test]
     fn slugs_match_claude_code() {
         assert_eq!(
             slug(Path::new("/Users/me/.herdr/worktrees/tma")),
@@ -238,5 +320,48 @@ mod tests {
         };
         assert_eq!(fresh.locate(), None);
         std::fs::remove_dir_all(root)
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use tma_protocol::{guest::Guest, usage::Cap};
+
+    use super::*;
+    use crate::usage::{Ledger, Measures, Meter};
+
+    /// Charges the transcript at `TMA_CLAUDE_TRANSCRIPT`, its first prompt
+    /// taken as a guest's typed into the terminal.
+    #[test]
+    #[ignore = "needs a Claude Code transcript on this machine"]
+    fn meters_a_live_transcript() -> anyhow::Result<()> {
+        let jsonl = std::fs::read_to_string(std::env::var("TMA_CLAUDE_TRANSCRIPT")?)?;
+        let first = jsonl
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|record| record["type"] == "user" && record["isMeta"] != true)
+            .map(|record| content_text(&record["message"]["content"]))
+            .find(|text| !text.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("no prompt"))?;
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS);
+        let guest = Guest {
+            id: "g1".into(),
+            name: "live".into(),
+            client: "test".into(),
+        };
+        ledger.delivered(Some(&guest), &first, true);
+        let mut meter = Meter::new(&ledger);
+        let mut claude = Claude {
+            config: PathBuf::from("/nonexistent"),
+            pid: 0,
+            cwd: PathBuf::from("/"),
+            located: false,
+        };
+        crate::transcript::replay_meter(&mut claude, &mut meter, &jsonl);
+        let usage = ledger.budget(Some(&guest)).1;
+        println!("{}", usage.describe());
+        assert!(usage.tokens.is_some_and(|tokens| tokens.total() > 0));
+        Ok(())
     }
 }

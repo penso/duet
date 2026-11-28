@@ -146,7 +146,8 @@ minutes; in Codex, `$tma share`), or just say *"share this with
 Alex"*: the agent calls tma's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/tma status`,
 `/tma stop`, and `/tma inbox` do what they say; `/tma audit` shows who
-joined and every call guests made. In Codex every one of these is `$tma`
+joined and every call guests made; `/tma cap` caps what guests cost (see
+[What guests cost you](#what-guests-cost-you)). In Codex every one of these is `$tma`
 (`$tma inbox`, ...), and tma names them that way in its dialogs and in
 what it tells the agent.
 
@@ -233,6 +234,37 @@ removes one guest while the share goes on, and `/tma lock` closes the link
 to new guests. In a Sheprd chat, guest prompts go through Sheprd's own
 guest approval, on desktop and phone, instead of tma's approve pane.
 
+### What guests cost you
+
+Guest prompts spend your model tokens. tma counts, per guest, the prompts
+it let through and the tokens (and cost, where the session gives one) of
+the turns they started: `/tma status` and `/tma guests` show it, a guest
+leaving is noted with it, and each guest sees its own in `session_info`.
+
+| Shared session | Counted per guest |
+|---|---|
+| opencode 2 | tokens and cost |
+| Claude Code with tma's channel, Claude Code or Codex in a tmux or Herdr pane, `tma share -- claude`, Sheprd chats | tokens |
+| anything else (pi, the inbox, other agents under `tma share`) | prompts only: tokens and cost unknown |
+
+Cap it, and a guest past its cap has its prompts refused (it is told why,
+and so are you):
+
+```bash
+tma share --mode auto --guest-max-tokens 2000000 -- claude
+```
+
+```text
+/tma cap 500k        every guest
+/tma cap Alex $2     one guest (off removes it)
+```
+
+The `share` tool takes `max_guest_tokens` and `max_guest_cost_usd` too.
+Tokens include cached input, which Claude Code rereads every turn, so set
+token caps generously, or cap cost where the session reports it. A cap on
+usage the session does not report is refused when you set it. See
+[docs/design.md](docs/design.md#guest-usage-and-caps).
+
 ## How it works
 
 ```mermaid
@@ -260,7 +292,7 @@ Guest tools:
 
 | Tool | Does |
 |---|---|
-| `session_info` | What is shared, your mode, when access ends |
+| `session_info` | What is shared, your mode, when access ends, what your prompts cost the host |
 | `read_screen` | The host's screen as text, with cursor, size, and `seq` |
 | `read_conversation` | The conversation, for sessions shared from a chat |
 | `wait_for_change` | Wait until the session changes past `since`, instead of polling |
@@ -354,6 +386,7 @@ and opencode as guests:
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
 - [x] Named guests: list, kick one, lock the link to newcomers
+- [x] What guests cost: tokens and cost per guest, with caps
 - [ ] A web viewer for humans
 
 ## Architecture

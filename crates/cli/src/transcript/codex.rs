@@ -12,7 +12,11 @@ use std::{
 use serde_json::Value;
 
 use super::{Format, content_text, tool_title};
-use crate::conversation::{Conversation, Item, Status, ToolStatus};
+use crate::{
+    conversation::{Conversation, Item, Status, ToolStatus},
+    usage::{Meter, Spent},
+};
+use tma_protocol::usage::Tokens;
 
 /// Day directories searched, newest first.
 const DAYS_SEARCHED: usize = 3;
@@ -29,6 +33,10 @@ pub(crate) struct Codex {
     /// its own, so the share never moves to another one, which could be
     /// another session in the same directory.
     located: bool,
+    /// The session's tokens so far, from its last `token_count`.
+    spent: Option<Tokens>,
+    /// The prompt that started this turn, which Codex may report twice.
+    prompted: Option<String>,
 }
 
 impl Codex {
@@ -41,6 +49,8 @@ impl Codex {
             cwd,
             last: None,
             located: false,
+            spent: None,
+            prompted: None,
         })
     }
 
@@ -80,7 +90,7 @@ fn rollout_cwd(path: &Path) -> Option<PathBuf> {
 
 impl Format for Codex {
     fn locate(&mut self) -> Option<PathBuf> {
-        if std::mem::replace(&mut self.located, true) {
+        if self.located {
             return None;
         }
         let days = children_desc(&self.sessions)
@@ -89,7 +99,8 @@ impl Format for Codex {
             .flat_map(|month| children_desc(&month))
             .take(DAYS_SEARCHED)
             .collect::<Vec<_>>();
-        days.iter()
+        let found = days
+            .iter()
             .flat_map(|day| std::fs::read_dir(day).into_iter().flatten())
             .filter_map(Result::ok)
             .filter(|entry| {
@@ -100,7 +111,9 @@ impl Format for Codex {
             .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
             .filter(|(_, path)| rollout_cwd(path).is_some_and(|cwd| cwd == self.cwd))
             .max_by_key(|(modified, _)| *modified)
-            .map(|(_, path)| path)
+            .map(|(_, path)| path);
+        self.located = found.is_some();
+        found
     }
 
     fn apply(&mut self, record: &Value, conversation: &mut Conversation) {
@@ -129,9 +142,58 @@ impl Format for Codex {
             _ => {},
         }
     }
+
+    fn meter(&mut self, record: &Value, meter: &mut Meter) {
+        if record["type"] != "event_msg" {
+            return;
+        }
+        let payload = &record["payload"];
+        let prompt = match payload["type"].as_str() {
+            Some("user_message") => payload["message"].as_str().map(str::to_owned),
+            Some("item_completed") if payload["item"]["type"] == "UserMessage" => {
+                Some(content_text(&payload["item"]["content"]))
+            },
+            Some("token_count") => {
+                self.prompted = None;
+                if let Some(spent) = self.token_count(&payload["info"]["total_token_usage"]) {
+                    meter.spend(None, spent);
+                }
+                None
+            },
+            _ => None,
+        };
+        // Newer Codex reports a prompt both as an event and as an item.
+        if let Some(text) = prompt.filter(|text| self.prompted.as_ref() != Some(text)) {
+            meter.prompt(&text);
+            self.prompted = Some(text);
+        }
+    }
 }
 
 impl Codex {
+    /// What the session spent since the last count: Codex reports its
+    /// running total (input with cached input, output with reasoning).
+    fn token_count(&mut self, total: &Value) -> Option<Spent> {
+        let now = Tokens {
+            input: total["input_tokens"].as_u64()?,
+            output: total["output_tokens"].as_u64()?,
+        };
+        let before = self.spent.replace(now).unwrap_or_default();
+        // A smaller total is a new count, not a refund.
+        let before = if now.total() < before.total() {
+            Tokens::default()
+        } else {
+            before
+        };
+        Some(Spent {
+            tokens: Tokens {
+                input: now.input.saturating_sub(before.input),
+                output: now.output.saturating_sub(before.output),
+            },
+            cost_micros: None,
+        })
+    }
+
     fn item(&mut self, item: &Value, conversation: &mut Conversation) {
         let pushed = match item["type"].as_str() {
             Some("UserMessage") => Item::Person(content_text(&item["content"])),
@@ -184,6 +246,8 @@ mod tests {
             cwd: PathBuf::from("/repo"),
             last: None,
             located: false,
+            spent: None,
+            prompted: None,
         };
         let text = replay(&mut codex, "Codex", FIXTURE).render();
         let expected = "### Person\nfix the flaky test\n\n\
@@ -196,6 +260,46 @@ mod tests {
         assert_eq!(text, expected);
         assert!(!text.contains("private reasoning"));
         assert!(!text.contains("AGENTS.md"));
+    }
+
+    #[test]
+    fn charges_token_counts_to_the_turn_a_guest_started() {
+        use tma_protocol::{guest::Guest, usage::Cap};
+
+        use crate::usage::{Ledger, Measures, Meter};
+
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS);
+        let bo = Guest {
+            id: "g2".into(),
+            name: "Bo".into(),
+            client: "claude-code".into(),
+        };
+        // Typed into the pane Codex runs in, as written.
+        ledger.delivered(Some(&bo), "add a test for parse()", true);
+        let mut codex = Codex {
+            sessions: PathBuf::from("/nonexistent"),
+            cwd: PathBuf::from("/repo"),
+            last: None,
+            located: false,
+            spent: None,
+            prompted: None,
+        };
+        let mut meter = Meter::new(&ledger);
+        crate::transcript::replay_meter(
+            &mut codex,
+            &mut meter,
+            include_str!("fixtures/codex_guest.jsonl"),
+        );
+        // The running totals' growth during Bo's turn, reported twice as
+        // event and item, and a repeated count adds nothing.
+        assert_eq!(
+            ledger.budget(Some(&bo)).1.tokens,
+            Some(Tokens {
+                input: 4_500,
+                output: 250
+            })
+        );
     }
 
     #[test]
@@ -215,6 +319,8 @@ mod tests {
             cwd: PathBuf::from("/repo"),
             last: None,
             located: false,
+            spent: None,
+            prompted: None,
         };
         assert_eq!(codex.locate(), Some(day.join("rollout-a.jsonl")));
         std::fs::write(day.join("rollout-c.jsonl"), meta("/repo"))?;
@@ -240,6 +346,51 @@ mod live {
         let text = replay(&mut codex, "Codex", &std::fs::read_to_string(path)?).render();
         println!("{text}");
         assert!(text.contains("### "));
+        Ok(())
+    }
+
+    /// Charges the newest rollout of `TMA_CODEX_DIR`, its first prompt
+    /// taken as a guest's typed into the pane.
+    #[test]
+    #[ignore = "needs Codex sessions on this machine"]
+    fn meters_a_live_rollout() -> anyhow::Result<()> {
+        use tma_protocol::{guest::Guest, usage::Cap};
+
+        use crate::usage::{Ledger, Measures, Meter};
+
+        let dir = std::env::var("TMA_CODEX_DIR")?;
+        let mut codex = Codex::new(PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
+        let path = codex
+            .locate()
+            .ok_or_else(|| anyhow::anyhow!("no rollout"))?;
+        let jsonl = std::fs::read_to_string(path)?;
+        let first = jsonl
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|record| {
+                let payload = &record["payload"];
+                match payload["type"].as_str() {
+                    Some("user_message") => payload["message"].as_str().map(str::to_owned),
+                    Some("item_completed") if payload["item"]["type"] == "UserMessage" => {
+                        Some(content_text(&payload["item"]["content"]))
+                    },
+                    _ => None,
+                }
+            })
+            .ok_or_else(|| anyhow::anyhow!("no prompt"))?;
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS);
+        let guest = Guest {
+            id: "g1".into(),
+            name: "live".into(),
+            client: "test".into(),
+        };
+        ledger.delivered(Some(&guest), &first, true);
+        let mut meter = Meter::new(&ledger);
+        crate::transcript::replay_meter(&mut codex, &mut meter, &jsonl);
+        let usage = ledger.budget(Some(&guest)).1;
+        println!("{}", usage.describe());
+        assert!(usage.tokens.is_some_and(|tokens| tokens.total() > 0));
         Ok(())
     }
 }

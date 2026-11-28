@@ -13,7 +13,10 @@ use std::{path::PathBuf, time::Duration};
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::conversation::Conversation;
+use crate::{
+    conversation::Conversation,
+    usage::{Measures, Meter},
+};
 
 /// How often the transcript is read for new records.
 const POLL: Duration = Duration::from_millis(700);
@@ -30,6 +33,10 @@ pub(crate) trait Format: Send + 'static {
 
     /// Add what one record says to the conversation, if anything.
     fn apply(&mut self, record: &Value, conversation: &mut Conversation);
+
+    /// Tell the meter where a user turn starts and what the agent spent,
+    /// if the record says (see `usage`). Formats without usage do nothing.
+    fn meter(&mut self, _record: &Value, _meter: &mut Meter) {}
 }
 
 /// A transcript being followed.
@@ -39,17 +46,53 @@ pub(crate) struct Following {
 }
 
 /// Follow the transcript `format` finds, or `None` when there is none.
-pub(crate) fn follow(mut format: impl Format, agent: &str) -> Option<Following> {
+/// What the agent spends is charged through `meter`.
+pub(crate) fn follow(mut format: impl Format, agent: &str, meter: Meter) -> Option<Following> {
     let path = format.locate()?;
     let (updates, conversation) = watch::channel(String::new());
     let agent = agent.to_owned();
     let first = path.clone();
-    std::thread::spawn(move || run(format, &agent, first, &updates));
+    std::thread::spawn(move || run(format, &agent, first, &updates, meter));
     Some(Following { path, conversation })
 }
 
+/// Charge what the agent spends, from the transcript `format` finds now
+/// or later, while the share lasts: for shares that show the session
+/// another way (a terminal) but whose harness writes a transcript. Until
+/// the transcript is found, usage stays unknown; then `measures` holds.
+pub(crate) fn meter(mut format: impl Format, mut meter: Meter, measures: Measures) {
+    std::thread::spawn(move || {
+        let mut current: Option<(PathBuf, tail::Tail)> = None;
+        let mut polls = 0_u32;
+        while meter.alive() {
+            let locate = current.is_none() || polls.is_multiple_of(LOCATE_EVERY);
+            if locate
+                && let Some(now) = format.locate()
+                && current.as_ref().is_none_or(|(path, _)| *path != now)
+            {
+                meter.reset();
+                meter.measures(measures);
+                current = Some((now.clone(), tail::Tail::open(&now)));
+            }
+            polls = polls.wrapping_add(1);
+            if let Some((_, tail)) = current.as_mut() {
+                for record in tail.read() {
+                    format.meter(&record, &mut meter);
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+    });
+}
+
 /// Read new records until nobody listens any more.
-fn run(mut format: impl Format, agent: &str, mut path: PathBuf, updates: &watch::Sender<String>) {
+fn run(
+    mut format: impl Format,
+    agent: &str,
+    mut path: PathBuf,
+    updates: &watch::Sender<String>,
+    mut meter: Meter,
+) {
     let mut tail = tail::Tail::open(&path);
     let mut conversation = Conversation::new(agent);
     let mut polls = 0_u32;
@@ -62,9 +105,11 @@ fn run(mut format: impl Format, agent: &str, mut path: PathBuf, updates: &watch:
             path = now;
             tail = tail::Tail::open(&path);
             conversation = Conversation::new(agent);
+            meter.reset();
         }
         for record in tail.read() {
             format.apply(&record, &mut conversation);
+            format.meter(&record, &mut meter);
         }
         let text = conversation.render();
         updates.send_if_modified(|current| {
@@ -145,6 +190,16 @@ pub(crate) fn tool_title(name: &str, input: &Value) -> String {
             format!("{name}: {short}")
         },
         None => name.to_owned(),
+    }
+}
+
+/// Feed a fixture's records to `meter`, as following it would.
+#[cfg(test)]
+pub(crate) fn replay_meter(format: &mut impl Format, meter: &mut Meter, jsonl: &str) {
+    for line in jsonl.lines() {
+        if let Ok(record) = serde_json::from_str::<Value>(line) {
+            format.meter(&record, meter);
+        }
     }
 }
 

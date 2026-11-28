@@ -35,6 +35,7 @@ use crate::{
     guests::{self, Kicked},
     sink::Sink,
     surface::{Asked, Request, Supervisor},
+    usage::{self, Ledger},
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -97,6 +98,8 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
+    /// Tell the supervisor something, on every surface. Safe to print.
+    Note(String),
     Stop,
 }
 
@@ -128,6 +131,7 @@ struct Route {
     events: mpsc::Sender<Event>,
     supervisor: Supervisor,
     kicked: Kicked,
+    ledger: Ledger,
 }
 
 /// Open a session where guests can reach it.
@@ -272,15 +276,23 @@ async fn send(socket: &mut Socket, message: &HostMessage) -> anyhow::Result<()> 
 
 impl Link {
     /// Serve the session until `Event::Stop`, the relay closes, or a revoke.
+    /// `ledger` counts what guests' prompts cost and holds their caps.
     pub(crate) async fn run(
         mut self,
         mut events: mpsc::Receiver<Event>,
         events_tx: mpsc::Sender<Event>,
         sink: Sink,
         supervisor: Supervisor,
+        ledger: Ledger,
     ) -> anyhow::Result<()> {
+        let mut usage = ledger.subscribe();
         loop {
             tokio::select! {
+                changed = usage.changed() => {
+                    if changed.is_ok() {
+                        self.report_usage(&ledger, &supervisor).await?;
+                    }
+                },
                 event = events.recv() => {
                     let Some(event) = event else { break };
                     if !self.on_event(event, &events_tx, &supervisor).await? {
@@ -289,7 +301,7 @@ impl Link {
                 },
                 incoming = self.conn.recv() => match incoming {
                     Some(message) => {
-                        self.on_relay(message, &events_tx, &sink, &supervisor).await?;
+                        self.on_relay(message, &events_tx, &sink, &supervisor, &ledger).await?;
                     },
                     None => {
                         supervisor.note(self.conn.ended());
@@ -300,6 +312,57 @@ impl Link {
         }
         self.conn.close().await;
         Ok(())
+    }
+
+    /// Tell the relay what guests' prompts cost so far, for their own
+    /// `session_info`, and the supervisor when one reaches its cap.
+    async fn report_usage(
+        &mut self,
+        ledger: &Ledger,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        for change in ledger.take_changes() {
+            self.conn
+                .send(&HostMessage::Usage {
+                    guest: change.guest,
+                    usage: change.usage,
+                })
+                .await?;
+            if change.reached {
+                supervisor.note(format!(
+                    "{} reached its cap ({}): its prompts are refused from now on",
+                    change.who,
+                    change.usage.describe()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse input from a guest past its cap. The relay hears its usage
+    /// first, so it tells the guest why; the supervisor is told too.
+    async fn over_cap(
+        &mut self,
+        request_id: u64,
+        input: &Input,
+        guest: Option<&Guest>,
+        supervisor: &Supervisor,
+        ledger: &Ledger,
+    ) -> anyhow::Result<bool> {
+        let Some((usage, note)) = usage::refusal(input, guest, ledger) else {
+            return Ok(false);
+        };
+        if let Some(guest) = guest {
+            self.conn
+                .send(&HostMessage::Usage {
+                    guest: guest.id.clone(),
+                    usage,
+                })
+                .await?;
+        }
+        supervisor.note(note);
+        self.done(request_id, Outcome::NotAllowed).await?;
+        Ok(true)
     }
 
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
@@ -369,6 +432,7 @@ impl Link {
                 };
                 supervisor.note(note);
             },
+            Event::Note(text) => supervisor.note(text),
             Event::Stop => return Ok(false),
         }
         Ok(true)
@@ -380,6 +444,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         sink: &Sink,
         supervisor: &Supervisor,
+        ledger: &Ledger,
     ) -> anyhow::Result<()> {
         match message {
             RelayMessage::Input {
@@ -397,11 +462,19 @@ impl Link {
                 if decision == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed).await;
                 }
+                // Past its cap, nobody is asked: the guest is refused.
+                if self
+                    .over_cap(request_id, &input, guest.as_ref(), supervisor, ledger)
+                    .await?
+                {
+                    return Ok(());
+                }
                 let route = Route {
                     sink: sink.clone(),
                     events: events_tx.clone(),
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
+                    ledger: ledger.clone(),
                 };
                 tokio::spawn(route.run(request_id, decision, guest, input));
             },
@@ -442,9 +515,12 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 let who = guests::who(Some(&guest));
                 let what = match change {
-                    GuestChange::Joined => "joined",
-                    GuestChange::Renamed => "renamed itself",
-                    GuestChange::Left => "left",
+                    GuestChange::Joined => "joined".to_owned(),
+                    GuestChange::Renamed => "renamed itself".to_owned(),
+                    GuestChange::Left => match ledger.describe(&guest.id) {
+                        Some(usage) => format!("left ({usage})"),
+                        None => "left".to_owned(),
+                    },
                 };
                 supervisor.note(format!("{who} {what}"));
             },
@@ -517,6 +593,10 @@ impl Route {
             && chat.takes_guests()
             && let Some(outcome) = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await
         {
+            // The chat names the guest on the turn itself: nothing to match.
+            if outcome == Outcome::Done {
+                self.ledger.delivered(guest.as_ref(), text, false);
+            }
             return self.done(request_id, outcome).await;
         }
         let asked = Asked {
@@ -559,6 +639,10 @@ impl Route {
         }
         if self.sink.deliver(&input).await.is_err() {
             return self.done(request_id, Outcome::Failed).await;
+        }
+        if let Input::Prompt { text } = &input {
+            let in_session = self.sink.delivery() == Delivery::Session;
+            self.ledger.delivered(guest.as_ref(), text, in_session);
         }
         self.answer(request_id, Outcome::Done, self.sink.delivery())
             .await;

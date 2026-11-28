@@ -103,7 +103,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    Claude Code, Codex, opencode, Gemini CLI, and pi through an extension
    (see [pi](#pi)). Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
-   `share_wait`, `share_post`, `share_audit`, plus a `/tma` slash command
+   `share_wait`, `share_post`, `share_audit`, `share_guests`, `share_kick`,
+   `share_cap`, `share_lock`, plus a `/tma` slash command
    per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
@@ -442,7 +443,7 @@ which the extension starts at `session_start` and ends at
 
 | Tool              | Role  | Notes                                    |
 |-------------------|-------|------------------------------------------|
-| `session_info`    | any   | Role, expiry, what is allowed            |
+| `session_info`    | any   | Role, expiry, what is allowed, own usage |
 | `read_screen`     | any   | Rendered text grid + cursor + seq        |
 | `read_conversation` | any | Conversation text + seq                  |
 | `wait_for_change` | any   | Long-poll: returns when seq moves        |
@@ -509,6 +510,69 @@ Each MCP connection is a guest with its own identity:
   only guest prompts, and its contract has no withdraw, so the person can
   still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
+
+## Guest usage and caps
+
+Guest prompts spend the host's model tokens, so tma counts, per guest,
+what the turns their approved prompts started cost, and can cap it
+(`crates/cli/src/usage/`, rule in `tma_protocol::usage`).
+
+**Attribution.** The host's `usage::Ledger` keeps an account per guest
+id. When the host delivers a guest's prompt into the session it records
+it (prompts are counted for the inbox too, but an inbox prompt starts no
+turn of its own). The source reader, through a `usage::Meter`, says where
+each user turn starts and what each agent message spent; a turn whose
+prompt is a delivered guest prompt is that guest's until the next user
+turn, everything else is the person's and charged to nobody:
+
+| Source | Turn is a guest's when | Usage read |
+|--------|------------------------|------------|
+| Claude Code, channel | its user record holds tma's frame, then exactly the guest's words | `message.usage` per message id (input, cache creation, cache read, output); no cost |
+| Claude Code or Codex in a tmux/Herdr pane, `tma share -- claude` | its user record is exactly the words typed | Claude Code as above (transcript by pid); Codex `token_count` running totals (input with cached, output with reasoning); no cost |
+| opencode 2 | its user message is the framed prompt | each assistant message's `tokens` (input, cache read and write, output, reasoning) and `cost` (USD) |
+| Sheprd chat | Sheprd names the guest on the prompt (`Alex (g1)` via `tma`) | each `Turn` entry's `tokens`; Sheprd gives no per-turn cost |
+| pi, inbox, opencode 1, any other screen | never | none: unknown |
+
+Each delivery is claimed once and expires after ten minutes, and a frame
+pasted with other words claims nothing. Messages reported again (Claude
+Code writes one record per content block; pollers read the same messages
+every second) are charged once, by id, for what they add. Sub-agent work
+in the transcript counts for the turn. A pane or `tma share` transcript
+may appear only after the share starts: until it is found, usage is
+unknown. Codex and Claude Code transcripts in a plain terminal measure
+nothing, since their guest prompts wait in the inbox and start no turn.
+
+**Unknown is unknown.** `GuestUsage.tokens` and `cost_micros` are `None`
+where the source reports none, and a guest's cost becomes unknown if any
+of its turns came without one. Everything says "tokens unknown" or "cost
+unknown"; nothing shows a zero for it.
+
+**Showing it.** `share_status` lists every guest's usage and the default
+cap; `share_guests` (`/tma guests`) adds it to each guest's row; a guest
+leaving is noted with its usage. The host sends `HostMessage::Usage` for a
+guest whenever its account changes, and the relay keeps it for that
+guest's `session_info` (`your_usage`), unknown until a report comes.
+Relays that predate the message ignore it.
+
+**Caps.** A cap is tokens (input, cached input, and output together, so
+a long Claude Code context reaches it quickly), USD, or both: per share
+(`share`'s `max_guest_tokens`, `max_guest_cost_usd`; `tma share
+--guest-max-tokens N --guest-max-cost USD`) and per guest (`share_cap`,
+`/tma cap <name> <20k|$2|off>`, over the share's default). The one rule is
+`GuestUsage::budget`: at or past any limit, or with a limit on something
+the source does not measure, the guest is refused. The host checks it for
+every guest input after the mode and before anyone is asked; interrupts
+always pass, since they stop spending. It sends the guest's usage, then
+`Done` with `NotAllowed`, so the relay tells the guest it reached its cap
+(an older relay says the mode refused it), and notes the refusal on every
+surface; reaching a cap is noted once. A cap on what the source cannot
+measure is refused when it is set (`share` fails, `tma share` of anything
+but Claude Code exits), so a share is never silently read-only. The cap is
+checked against what was counted so far: the turn that crosses it runs to
+its end. Raising a cap lets a guest spend more, so `share_cap` is a tool
+call the person approves in their harness, like `share`, and every change
+is noted on every surface. A guest that rejoins gets a new id and a new
+account: lock the share to stop that.
 
 ## Sheprd chats
 
@@ -646,8 +710,8 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 3. **M2** input tools, approval overlay, live mode switching (done).
 4. **M3** `tma mcp` + `tma install`: share from an existing session in a
    tmux or Herdr pane (done); harness transcripts for plain terminals (done).
-5. **M4** `wait_for_change`, audit log, and relay limits (done); revoke and
-   scrollback next.
+5. **M4** `wait_for_change`, audit log, and relay limits (done); guest
+   usage and caps (done); revoke and scrollback next.
 6. **M5** ACP mode.
 7. **M6** `tma join` (done) and a web viewer for humans; approve from the
    phone.

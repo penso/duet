@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     host::{Event, escaped},
     sheprd::{GuestAck, SheprdChat},
+    usage::Ledger,
 };
 
 /// How long the host tools wait for the relay's guest list.
@@ -109,8 +110,9 @@ fn cleaned(status: &GuestStatus) -> GuestStatus {
     }
 }
 
-/// The guest list for the agent to show the user.
-pub(crate) fn describe_list(guests: &[GuestStatus]) -> String {
+/// The guest list for the agent to show the user, with what each
+/// guest's prompts cost so far when the share counts it.
+pub(crate) fn describe_list(guests: &[GuestStatus], ledger: Option<&Ledger>) -> String {
     if guests.is_empty() {
         return "No guests are connected.".into();
     }
@@ -118,8 +120,16 @@ pub(crate) fn describe_list(guests: &[GuestStatus]) -> String {
         .iter()
         .map(|status| {
             let guest = &status.guest;
+            let usage = ledger
+                .map(|ledger| {
+                    ledger
+                        .describe(&guest.id)
+                        .unwrap_or_else(|| "no prompts yet".into())
+                })
+                .map(|usage| format!("; {usage}"))
+                .unwrap_or_default();
             format!(
-                "- {} ({}, id {}): joined {} ago, last seen {} ago",
+                "- {} ({}, id {}): joined {} ago, last seen {} ago{usage}",
                 guest.name,
                 guest.client,
                 guest.id,
@@ -161,12 +171,12 @@ pub(crate) fn find<'a>(guests: &'a [GuestStatus], query: &str) -> Result<&'a Gue
         [] => Err(format!(
             "No guest is named `{}`.\n{}",
             escaped(query),
-            describe_list(guests)
+            describe_list(guests, None)
         )),
         _ => Err(format!(
-            "Several guests are named `{}`: kick one by id.\n{}",
+            "Several guests are named `{}`: name one by id.\n{}",
             escaped(query),
-            describe_list(guests)
+            describe_list(guests, None)
         )),
     }
 }
@@ -272,9 +282,19 @@ mod tests {
 
     #[test]
     fn lists_say_names_are_claims() {
-        let text = describe_list(&[status("g1", "Alex")]);
+        let text = describe_list(&[status("g1", "Alex")], None);
         assert!(text.contains("not verified"), "{text}");
         assert!(text.contains("- Alex (codex, id g1): joined 1m ago, last seen 4s ago"));
-        assert_eq!(describe_list(&[]), "No guests are connected.");
+        assert_eq!(describe_list(&[], None), "No guests are connected.");
+        let ledger = Ledger::new(tma_protocol::usage::Cap::default());
+        ledger.delivered(Some(&status("g1", "Alex").guest), "hi", true);
+        let text = describe_list(&[status("g1", "Alex"), status("g2", "Bo")], Some(&ledger));
+        assert!(
+            text.contains("last seen 4s ago; 1 prompt, tokens unknown, cost unknown"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- Bo (codex, id g2): joined 1m ago, last seen 4s ago; no prompts yet")
+        );
     }
 }

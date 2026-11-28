@@ -343,6 +343,30 @@ async fn the_share_closes_with_the_agent() -> Result {
     Guest::new(&share.link).wait_gone().await
 }
 
+/// A cap needs a session that reports usage: `tma share` of anything but
+/// Claude Code refuses one before sharing anything.
+#[tokio::test]
+async fn caps_on_an_unmeasured_agent_are_refused() -> Result {
+    let output = tma()
+        .args([
+            "share",
+            "--guest-max-tokens",
+            "5000",
+            "--relay",
+            "http://127.0.0.1:9",
+        ])
+        .args(["--", "sh", "-c", "true"])
+        .output()
+        .await?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("guest caps need a session that reports usage"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// The `seq N` header of a read.
 fn seq_of(text: &str) -> Result<u64> {
     let line = text.lines().next().unwrap_or_default();
@@ -532,11 +556,26 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     assert!(is_error, "{text}");
     let (status, _) = host.call("share_status", json!({})).await?;
     assert_eq!(status, "Not shared.");
+    // This share reports no usage: a cap could only refuse, so it is not
+    // taken, and nothing is shared.
+    let (text, is_error) = host
+        .call("share", json!({ "mode": "auto", "max_guest_tokens": 1000 }))
+        .await?;
+    assert!(
+        is_error && text.contains("does not report token usage"),
+        "{text}"
+    );
+    let (status, _) = host.call("share_status", json!({})).await?;
+    assert_eq!(status, "Not shared.");
 
     let (text, is_error) = host
         .call("share", json!({ "mode": "auto", "ttl_minutes": 5 }))
         .await?;
     assert!(!is_error, "{text}");
+    let (status, _) = host.call("share_status", json!({})).await?;
+    assert!(status.contains("tokens and cost are unknown"), "{status}");
+    let (capped, is_error) = host.call("share_cap", json!({ "max_tokens": 10 })).await?;
+    assert!(is_error && capped.starts_with("No cap set"), "{capped}");
     assert!(text.contains("call share_post"), "{text}");
     assert!(text.contains("as a tma question in this harness"), "{text}");
     let link = join_link(&text).ok_or_else(|| format!("no link in {text}"))?;

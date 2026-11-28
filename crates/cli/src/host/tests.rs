@@ -1,4 +1,4 @@
-use tma_protocol::{Key, visibility::Reach};
+use tma_protocol::{Key, usage::Cap, visibility::Reach};
 
 use super::*;
 
@@ -88,6 +88,7 @@ fn sheprd_route(
         events,
         supervisor: Supervisor::new(vec![surface]),
         kicked: Kicked::default(),
+        ledger: Ledger::new(Cap::default()),
     };
     Ok((route, asked, reported, commands))
 }
@@ -189,6 +190,7 @@ fn inbox_route(
         events,
         supervisor: Supervisor::new(surfaces),
         kicked: Kicked::default(),
+        ledger: Ledger::new(Cap::default()),
     };
     (route, inbox, reported)
 }
@@ -364,6 +366,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         events,
         supervisor: Supervisor::new(vec![yes()]),
         kicked: Kicked::default(),
+        ledger: Ledger::new(Cap::default()),
     };
     route
         .run(2, decision(Mode::Ask, &input), Some(alex()), input.clone())
@@ -382,4 +385,18 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         delivery(reported.recv().await),
         Some((Outcome::Denied, Delivery::Session))
     );
+}
+
+#[tokio::test]
+async fn delivered_prompts_are_counted_for_their_guest() {
+    let yes = std::sync::Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
+    let (route, inbox, mut reported) = inbox_route(vec![yes]);
+    let ledger = route.ledger.clone();
+    route
+        .run(1, Decision::AskSupervisor, Some(alex()), prompt("look"))
+        .await;
+    assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
+    assert_eq!(inbox.len(), 1);
+    let (_, usage) = ledger.budget(Some(&alex()));
+    assert_eq!((usage.prompts, usage.tokens), (1, None));
 }

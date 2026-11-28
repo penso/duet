@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tma_protocol::{
     Input, Key, Mode,
+    usage::{Cap, GuestUsage, Tokens},
     wire::{Delivery, HostMessage, MCP_SUFFIX, Outcome, RelayMessage, TermSize},
 };
 use tokio::net::TcpListener;
@@ -219,6 +220,78 @@ async fn a_prompt_kept_in_the_host_inbox_is_not_called_delivered() -> Result<(),
         assert_eq!(result["isError"], false, "{result}");
         assert!(result.to_string().contains(wanted), "{result}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guests_see_their_own_usage_and_why_a_cap_refuses_them() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (mut host, mcp_url) = open_session(&addr, Mode::Auto).await?;
+    let guest = Guest::join(&mcp_url, "codex").await?;
+    let info = tool_json(&guest.call("session_info", json!({})).await?)?;
+    assert!(
+        info["your_usage"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("unknown"),
+        "{info}"
+    );
+    let usage = GuestUsage {
+        prompts: 2,
+        tokens: Some(Tokens {
+            input: 40_000,
+            output: 12_000,
+        }),
+        cost_micros: None,
+        cap: Cap {
+            tokens: Some(50_000),
+            cost_micros: None,
+        },
+    };
+    let report = HostMessage::Usage {
+        guest: "g1".into(),
+        usage,
+    };
+    send(&mut host, &report).await?;
+    // The host's messages are applied in order: list to wait for it.
+    send(&mut host, &HostMessage::ListGuests).await?;
+    let RelayMessage::Guests { .. } = next_request(&mut host).await? else {
+        return Err("expected the guest list".into());
+    };
+    let info = tool_json(&guest.call("session_info", json!({})).await?)?;
+    let text = info["your_usage"].as_str().unwrap_or_default();
+    assert!(text.starts_with("2 prompts, 52k tokens"), "{info}");
+    assert!(
+        text.contains("cost unknown") && text.contains("cap 50k tokens"),
+        "{info}"
+    );
+
+    let pending = tokio::spawn({
+        let guest = guest.clone();
+        async move {
+            guest
+                .call("send_prompt", json!({ "text": "one more" }))
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    let RelayMessage::Input { request_id, .. } = next_request(&mut host).await? else {
+        return Err("expected guest input".into());
+    };
+    let done = HostMessage::Done {
+        request_id,
+        outcome: Outcome::NotAllowed,
+        delivery: Delivery::Session,
+    };
+    send(&mut host, &done).await?;
+    let result = pending.await??;
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result
+            .to_string()
+            .contains("reached the host's cap of 50k tokens"),
+        "{result}"
+    );
     Ok(())
 }
 

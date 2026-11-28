@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use tma_protocol::{
     Mode,
     guest::{Guest, GuestStatus, clean_guest_name},
+    usage::GuestUsage,
 };
 
 use crate::{
@@ -69,6 +70,8 @@ struct Entry {
     name: Option<String>,
     joined: Instant,
     seen: Instant,
+    /// What the host last reported this guest's prompts cost.
+    usage: Option<GuestUsage>,
 }
 
 impl Entry {
@@ -138,6 +141,7 @@ impl Guests {
             name: None,
             joined: now,
             seen: now,
+            usage: None,
         };
         let guest = entry.guest();
         self.entries.push(entry);
@@ -185,6 +189,23 @@ impl Guests {
         Some(name)
     }
 
+    /// Keep what the host reports a guest's prompts cost, for its own
+    /// `session_info`. Unknown guests are ignored.
+    pub(crate) fn set_usage(&mut self, id: &str, usage: GuestUsage) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.usage = Some(usage);
+        }
+    }
+
+    /// What the host last reported for a guest; `None` before any report
+    /// (or from hosts that predate them).
+    pub(crate) fn usage(&self, id: &str) -> Option<GuestUsage> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.usage)
+    }
+
     /// End a guest's access. Returns whether it was there.
     pub(crate) fn remove(&mut self, id: &str) -> bool {
         let before = self.entries.len();
@@ -230,6 +251,15 @@ mod tests {
         );
         assert_eq!(guests.touch("guess"), None);
         assert_eq!(guests.rename("g2", "g1").as_deref(), Some("guest-g1"));
+        assert_eq!(guests.usage("g2"), None);
+        let usage = GuestUsage {
+            prompts: 2,
+            ..GuestUsage::default()
+        };
+        guests.set_usage("g2", usage);
+        guests.set_usage("g9", usage);
+        assert_eq!(guests.usage("g2"), Some(usage));
+        assert_eq!(guests.usage("g9"), None);
         Ok(())
     }
 

@@ -38,8 +38,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 const INSTALLED_EXE: string | undefined = undefined;
 const INSTALLED_RELAY: string | undefined = undefined;
 
-/** Tools of `tma mcp` that only make sense for harnesses without delivery. */
-const SKIPPED_TOOLS = new Set(["share_inbox", "share_wait", "share_post"]);
+/** Tools of `tma mcp` that only make sense for harnesses without delivery, and `share_cap`: pi sends no usage, so no cap could apply. */
+const SKIPPED_TOOLS = new Set(["share_inbox", "share_wait", "share_post", "share_cap"]);
 
 /** tma waits 110 s for an answer; close the dialog before it gives up. */
 const ANSWER_MS = 100_000;
