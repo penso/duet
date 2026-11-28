@@ -59,6 +59,20 @@ pub(crate) struct Question {
     pub(crate) reply: oneshot::Sender<Answer>,
 }
 
+/// A note for a channel surface, safe to print. With `shown`, the surface
+/// answers whether it really showed it whole: guest input the mode allows
+/// is delivered only on a yes.
+pub(crate) struct Note {
+    pub(crate) text: String,
+    pub(crate) shown: Option<oneshot::Sender<bool>>,
+}
+
+impl Note {
+    pub(crate) fn plain(text: String) -> Self {
+        Self { text, shown: None }
+    }
+}
+
 /// Things the local side and spawned tasks tell the link.
 pub(crate) enum Event {
     Output(Vec<u8>),
@@ -507,25 +521,34 @@ impl Route {
         let Some(delivering) = asked.delivering() else {
             return self.done(request_id, Outcome::TooLong).await;
         };
-        let gate = visibility::gate(decision, self.supervisor.reach());
-        match gate {
+        let mut ask = match visibility::gate(decision, self.supervisor.reach()) {
             Gate::NotAllowed => return self.done(request_id, Outcome::NotAllowed).await,
             Gate::NoSurface => return self.done(request_id, Outcome::NoSupervisor).await,
-            Gate::Ask => {
-                let answer = self.supervisor.ask(&asked).await;
-                if answer != Answer::Once {
-                    return finish(request_id, answer, &self.events).await;
+            Gate::Ask => true,
+            Gate::Show => false,
+        };
+        if !ask {
+            if self.kicked.contains(guest.as_ref()) {
+                return self.done(request_id, Outcome::Denied).await;
+            }
+            // Shown right before delivery, and only a surface's own word
+            // that it showed it whole counts. Otherwise ask; with nothing
+            // to ask either, nobody saw it, so it is refused.
+            if !self.supervisor.show(&delivering).await {
+                if !self.supervisor.reach().asks {
+                    return self.done(request_id, Outcome::NoSupervisor).await;
                 }
-            },
-            Gate::Show => {},
+                ask = true;
+            }
+        }
+        if ask {
+            let answer = self.supervisor.ask(&asked).await;
+            if answer != Answer::Once {
+                return finish(request_id, answer, &self.events).await;
+            }
         }
         if self.kicked.contains(guest.as_ref()) {
             return self.done(request_id, Outcome::Denied).await;
-        }
-        // Shown right before delivery; a surface gone since the gate means
-        // nobody saw it, so it is refused.
-        if gate == Gate::Show && !self.supervisor.show(&delivering) {
-            return self.done(request_id, Outcome::NoSupervisor).await;
         }
         let outcome = if self.sink.deliver(&input).await.is_ok() {
             Outcome::Done

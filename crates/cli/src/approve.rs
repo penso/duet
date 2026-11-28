@@ -22,7 +22,7 @@ use tokio::{
 };
 
 use crate::{
-    host::{Answer, Event, Question, escaped, printable},
+    host::{Answer, Event, Note, Question, escaped, printable},
     overlay::PREFIX,
 };
 
@@ -85,7 +85,7 @@ pub(crate) async fn serve(
     path: PathBuf,
     link: String,
     mut questions: mpsc::Receiver<Question>,
-    mut notes: mpsc::Receiver<String>,
+    mut notes: mpsc::Receiver<Note>,
     events: mpsc::Sender<Event>,
     live: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
@@ -138,9 +138,15 @@ pub(crate) async fn serve(
                     let _ = reply.send(Answer::Unavailable);
                 }
             },
-            Some(note) = notes.recv() => {
-                if let Some((_, write)) = client.as_mut() {
-                    send(write, &ToApprover::Note { text: note }).await;
+            Some(Note { text, shown }) = notes.recv() => {
+                // The pane prints every note on its own line and never
+                // replaces one: written to a connected pane is shown.
+                let sent = match client.as_mut() {
+                    Some((_, write)) => send(write, &ToApprover::Note { text }).await,
+                    None => false,
+                };
+                if let Some(shown) = shown {
+                    let _ = shown.send(sent);
                 }
             },
             line = line => match line {

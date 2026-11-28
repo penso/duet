@@ -205,17 +205,44 @@ async fn allowed_prompts_are_shown_then_delivered() -> anyhow::Result<()> {
         let (surface, mut asked, mut notes, _live) = crate::surface::tests::live_channel();
         let (route, inbox, mut reported) = inbox_route(vec![surface]);
         let input = prompt("run the tests");
-        route
-            .run(1, decision(mode, &input), Some(alex()), input)
-            .await;
-        assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
+        let run = tokio::spawn(route.run(1, decision(mode, &input), Some(alex()), input));
+        let note = notes.recv().await.context("nothing shown")?;
         assert_eq!(
-            notes.try_recv()?,
+            note.text,
             "delivering for guest Alex (codex, g1): send prompt \"run the tests\""
         );
+        assert!(
+            inbox.take().is_empty(),
+            "{mode}: delivered before it was shown"
+        );
+        let _ = note.shown.context("no acknowledgement asked")?.send(true);
+        run.await?;
+        assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
         assert!(asked.try_recv().is_err(), "{mode}: asked without need");
         assert_eq!(inbox.take(), vec!["run the tests".to_owned()]);
     }
+    Ok(())
+}
+
+/// A surface that could not show the note whole (a question up, a small
+/// window, a full queue) makes the host ask instead.
+#[tokio::test]
+async fn a_note_not_shown_becomes_a_question() -> anyhow::Result<()> {
+    let (surface, mut asked, mut notes, _live) = crate::surface::tests::live_channel();
+    let (route, inbox, mut reported) = inbox_route(vec![surface]);
+    let input = prompt("run the tests");
+    let run = tokio::spawn(route.run(1, decision(Mode::Auto, &input), Some(alex()), input));
+    let note = notes.recv().await.context("nothing shown")?;
+    let _ = note.shown.context("no acknowledgement asked")?.send(false);
+    let question = asked.recv().await.context("not asked")?;
+    assert_eq!(
+        question.text,
+        "guest Alex (codex, g1) wants to send prompt \"run the tests\""
+    );
+    let _ = question.reply.send(Answer::Deny);
+    run.await?;
+    assert_eq!(outcome(&mut reported).await, Some(Outcome::Denied));
+    assert!(inbox.take().is_empty());
     Ok(())
 }
 

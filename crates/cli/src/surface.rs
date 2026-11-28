@@ -22,6 +22,9 @@
 //! builds in `mcp_server::create`, before the approve pane so the person is
 //! asked where they already are:
 //!
+//! - `show_input` answers `true` only once the note is really on screen,
+//!   whole, and will stay long enough to read; anything else is `false`,
+//!   and the host asks instead.
 //! - `reach` must be honest: `shows` only if the person will see the note
 //!   without doing anything (an opencode toast, a pi extension's panel), and
 //!   `asks` only if an answer can come back (an opencode prompt box).
@@ -42,7 +45,7 @@ use futures_util::future::BoxFuture;
 use tma_protocol::{Input, Mode, visibility::Reach};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::host::{Answer, Question, describe, escaped, what};
+use crate::host::{Answer, Note, Question, describe, escaped, what};
 
 /// What a guest asks the person to allow.
 #[derive(Clone, Debug)]
@@ -97,8 +100,14 @@ impl Asked {
 pub(crate) trait Surface: Send + Sync {
     /// What it can do right now.
     fn reach(&self) -> Reach;
-    /// Show a note, safe to print, without waiting.
+    /// Show a note, safe to print, without waiting: joins, mode changes.
     fn show(&self, text: &str);
+    /// Show the note that guest input is about to be delivered, and say
+    /// whether it really was shown whole, where the person sees it. Only a
+    /// `true` lets the input through unasked.
+    fn show_input(&self, _text: &str) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
+    }
     /// Ask the person.
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer>;
 }
@@ -133,12 +142,12 @@ impl Supervisor {
         }
     }
 
-    /// Show `text` on every surface that shows; whether one did.
-    pub(crate) fn show(&self, text: &str) -> bool {
+    /// Show `text` on every surface that shows; whether one confirmed it
+    /// showed it whole.
+    pub(crate) async fn show(&self, text: &str) -> bool {
         let mut shown = false;
         for surface in self.surfaces.iter().filter(|s| s.reach().shows) {
-            surface.show(text);
-            shown = true;
+            shown |= surface.show_input(text).await;
         }
         shown
     }
@@ -158,14 +167,14 @@ impl Supervisor {
 /// `tma approve` pane's socket. It shows and asks while `live` is set.
 pub(crate) struct ChannelSurface {
     questions: mpsc::Sender<Question>,
-    notes: mpsc::Sender<String>,
+    notes: mpsc::Sender<Note>,
     live: Arc<AtomicBool>,
 }
 
 impl ChannelSurface {
     pub(crate) fn new(
         questions: mpsc::Sender<Question>,
-        notes: mpsc::Sender<String>,
+        notes: mpsc::Sender<Note>,
         live: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -186,7 +195,18 @@ impl Surface for ChannelSurface {
     }
 
     fn show(&self, text: &str) {
-        let _ = self.notes.try_send(text.to_owned());
+        let _ = self.notes.try_send(Note::plain(text.to_owned()));
+    }
+
+    fn show_input(&self, text: &str) -> BoxFuture<'static, bool> {
+        let (reply, shown) = oneshot::channel();
+        let note = Note {
+            text: text.to_owned(),
+            shown: Some(reply),
+        };
+        // A full channel means it was not shown: never assume it was.
+        let sent = self.notes.try_send(note).is_ok();
+        Box::pin(async move { sent && shown.await.unwrap_or(false) })
     }
 
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
@@ -212,7 +232,7 @@ pub(crate) mod tests {
     pub(crate) fn live_channel() -> (
         Arc<dyn Surface>,
         mpsc::Receiver<Question>,
-        mpsc::Receiver<String>,
+        mpsc::Receiver<Note>,
         Arc<AtomicBool>,
     ) {
         let (questions, asked) = mpsc::channel(4);
@@ -266,8 +286,25 @@ pub(crate) mod tests {
         assert_eq!(answer.await, Answer::Once);
         // Notes go everywhere; shows only where someone is.
         supervisor.note("guest Bob (codex, g2) joined");
-        assert_eq!(second_notes.try_recv()?, "guest Bob (codex, g2) joined");
-        assert!(supervisor.show("x"));
+        assert_eq!(
+            second_notes.try_recv()?.text,
+            "guest Bob (codex, g2) joined"
+        );
+        // Showing guest input counts only once the surface confirms it.
+        let showing = tokio::spawn({
+            let supervisor = supervisor.clone();
+            async move { supervisor.show("x").await }
+        });
+        let note = second_notes
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("none"))?;
+        assert_eq!(note.text, "x");
+        let _ = note
+            .shown
+            .ok_or_else(|| anyhow::anyhow!("no ack"))?
+            .send(false);
+        assert!(!showing.await?, "an unconfirmed note counted as shown");
         Ok(())
     }
 
@@ -280,6 +317,6 @@ pub(crate) mod tests {
             request: Request::Mode(Mode::Ask),
         };
         assert_eq!(supervisor.ask(&asked).await, Answer::Unavailable);
-        assert!(!supervisor.show("x"));
+        assert!(!supervisor.show("x").await);
     }
 }

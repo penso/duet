@@ -242,8 +242,14 @@ pure and tested as one table, mode by mode.
 | auto, critical | refused | refused | ask     | ask  |
 | bypass    | refused | show       | ask       | show |
 
-Reach is checked per request, and showing again right before delivery: an
-approve pane closed meanwhile means refused. Denials and timeouts reach the
+Reach is checked per request. Showing counts only when the surface
+confirms it showed the note whole (`Surface::show_input`): the approve pane
+once the line is written to a connected pane; the `tma share` bar only when
+no question or other delivery note holds it and the note fits the window,
+and then the note stays its full five seconds, other notes waiting behind it
+and a question drawn below it rather than over it. A note not confirmed (a
+full queue, a pane gone, a busy bar) turns into a question, or a refusal
+with nothing to ask. Denials and timeouts reach the
 guest as `Denied` and `NoSupervisor`. Joins, renames, leaves, mode changes,
 and guest messages are notes on every surface. A Sheprd chat is its own
 surface: Sheprd asks for every guest prompt as part of delivering it (see
