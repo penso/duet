@@ -3,6 +3,7 @@ mod catalog;
 mod channel;
 mod conversation;
 mod doctor;
+mod guests;
 mod harness;
 mod host;
 mod inbox;

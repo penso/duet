@@ -1294,7 +1294,7 @@ checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 [[package]]
 name = "sheprd-chat-protocol"
 version = "0.1.0"
-source = "git+https://github.com/sheprd-labs/sheprd?rev=ed222bddf8a78e224342488948531e3377bc8f26#ed222bddf8a78e224342488948531e3377bc8f26"
+source = "git+https://github.com/sheprd-labs/sheprd?rev=48b135259cff73276f67bd0a8bf16dcd3bd11503#48b135259cff73276f67bd0a8bf16dcd3bd11503"
 dependencies = [
  "serde",
  "serde_json",

@@ -98,11 +98,13 @@ async fn relay() -> Result<Relay> {
     Ok(Relay { url, _child: child })
 }
 
-/// A guest agent: plain HTTP MCP calls on the link's endpoint.
+/// A guest agent: plain HTTP MCP calls on the link's endpoint, with the
+/// guest's own token (`Mcp-Session-Id`) once it has joined.
 struct Guest {
     client: reqwest::Client,
     link: String,
     mcp: String,
+    token: Option<String>,
 }
 
 impl Guest {
@@ -111,13 +113,46 @@ impl Guest {
             client: reqwest::Client::new(),
             link: link.to_owned(),
             mcp: format!("{link}/mcp"),
+            token: None,
         }
     }
 
+    /// Connect as a new guest: `initialize`, keeping the token it returns.
+    async fn join(link: &str) -> Result<Self> {
+        let mut guest = Self::new(link);
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "e2e-guest" } },
+        });
+        let response = guest.client.post(&guest.mcp).json(&body).send().await?;
+        let response = response.error_for_status()?;
+        guest.token = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let init: Value = response.json().await?;
+        if init["result"]["serverInfo"]["name"] != "tma" {
+            return Err(format!("could not join: {init}").into());
+        }
+        if guest.token.is_none() {
+            return Err("initialize returned no Mcp-Session-Id".into());
+        }
+        Ok(guest)
+    }
+
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let response = self.client.post(&self.mcp).json(&body).send().await?;
+        let response = self.post(method, params).await?;
         Ok(response.error_for_status()?.json().await?)
+    }
+
+    async fn post(&self, method: &str, params: Value) -> Result<reqwest::Response> {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let mut request = self.client.post(&self.mcp).json(&body);
+        if let Some(token) = &self.token {
+            request = request.header("mcp-session-id", token);
+        }
+        Ok(request.send().await?)
     }
 
     /// A tool call's text, and whether it was an error.
@@ -167,13 +202,7 @@ impl Guest {
     /// Status of both the invite page and the MCP endpoint.
     async fn statuses(&self) -> Result<(u16, u16)> {
         let page = self.client.get(&self.link).send().await?.status();
-        let mcp = self
-            .client
-            .post(&self.mcp)
-            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
-            .send()
-            .await?
-            .status();
+        let mcp = self.post("ping", json!({})).await?.status();
         Ok((page.as_u16(), mcp.as_u16()))
     }
 
@@ -224,17 +253,12 @@ async fn read_only_guests_watch_and_cannot_type() -> Result {
     let relay = relay().await?;
     let share = share(&relay, "read-only", "30", "echo tma-e2e-ready; exec cat").await?;
     assert!(share.link.starts_with(&format!("{}/j/", relay.url)));
-    let guest = Guest::new(&share.link);
+    let guest = Guest::join(&share.link).await?;
 
     let page = guest.client.get(&share.link).send().await?;
     assert_eq!(page.status(), 200);
     let page = page.text().await?;
     assert!(page.contains(&guest.mcp), "{page}");
-
-    let init = guest
-        .rpc("initialize", json!({ "protocolVersion": "2025-06-18" }))
-        .await?;
-    assert_eq!(init["result"]["serverInfo"]["name"], "tma");
     let info: Value = serde_json::from_str(&guest.ok("session_info", json!({})).await?)?;
     assert_eq!(info["shared"], "sh");
     assert_eq!(info["mode"], "read-only");
@@ -263,7 +287,7 @@ async fn read_only_guests_watch_and_cannot_type() -> Result {
 async fn auto_guests_prompt_but_critical_input_needs_a_human() -> Result {
     let relay = relay().await?;
     let share = share(&relay, "auto", "30", "echo tma-e2e-ready; exec cat").await?;
-    let guest = Guest::new(&share.link);
+    let guest = Guest::join(&share.link).await?;
     guest.read_until("read_screen", "tma-e2e-ready").await?;
 
     let done = guest
@@ -411,7 +435,7 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     assert!(!is_error, "{text}");
     assert!(text.contains("call share_post"), "{text}");
     let link = join_link(&text).ok_or_else(|| format!("no link in {text}"))?;
-    let guest = Guest::new(&link);
+    let guest = Guest::join(&link).await?;
 
     let info: Value = serde_json::from_str(&guest.ok("session_info", json!({})).await?)?;
     assert_eq!(info["read_with"], "read_conversation");
@@ -422,8 +446,11 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
 
     // The agent posts; a waiting guest wakes up and reads it.
     let waiting = tokio::spawn({
-        let guest = Guest::new(&link);
+        let link = link.clone();
         async move {
+            let guest = Guest::join(&link)
+                .await
+                .map_err(|error| error.to_string())?;
             guest
                 .ok(
                     "wait_for_change",
@@ -449,8 +476,11 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
 
     // The guest prompts; the waiting agent gets it, marked untrusted.
     let prompting = tokio::spawn({
-        let guest = Guest::new(&link);
+        let link = link.clone();
         async move {
+            let guest = Guest::join(&link)
+                .await
+                .map_err(|error| error.to_string())?;
             tokio::time::sleep(Duration::from_millis(200)).await;
             guest
                 .ok("send_prompt", json!({ "text": "please run the tests" }))
@@ -476,6 +506,26 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     assert!(refused.contains("No supervisor"), "{refused}");
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
     assert_eq!(inbox, "No guest messages.");
+
+    // The host sees its guests by name and removes one; the share goes on.
+    guest.ok("set_name", json!({ "name": "Alex" })).await?;
+    let (guests, _) = host.call("share_guests", json!({})).await?;
+    assert!(guests.contains("- Alex (e2e-guest, id g1)"), "{guests}");
+    let (kicked, is_error) = host.call("share_kick", json!({ "guest": "alex" })).await?;
+    assert!(
+        !is_error && kicked.contains("Removed Alex (g1)"),
+        "{kicked}"
+    );
+    assert_eq!(guest.post("ping", json!({})).await?.status(), 404);
+    let (locked, _) = host.call("share_lock", json!({})).await?;
+    assert!(locked.contains("Closed to new guests"), "{locked}");
+    let refused = Guest::join(&link).await.err().map(|e| e.to_string());
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|e| e.contains("closed to new guests")),
+        "a locked share took a guest: {refused:?}"
+    );
 
     let (again, _) = host.call("share", json!({})).await?;
     assert!(again.starts_with("Already shared."), "{again}");

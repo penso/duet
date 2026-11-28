@@ -1,0 +1,280 @@
+//! Guests as the host sees them: how they are named to the supervisor and
+//! to Sheprd, who was kicked, and the host tools that list, kick, and lock.
+//!
+//! Guest names and ids come through the relay, which is untrusted, so
+//! they are cleaned again here before anything shows or forwards them.
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use tma_protocol::{
+    guest::{Guest, GuestStatus},
+    wire::Outcome,
+};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    host::{Event, escaped},
+    sheprd::{GuestAck, SheprdChat},
+};
+
+/// How long the host tools wait for the relay's guest list.
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Guests the supervisor kicked: their requests still waiting are refused.
+#[derive(Clone, Default)]
+pub(crate) struct Kicked(Arc<Mutex<HashSet<String>>>);
+
+impl Kicked {
+    fn lock(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn insert(&self, id: String) {
+        self.lock().insert(id);
+    }
+
+    /// Whether the guest who sent a request has been kicked since.
+    pub(crate) fn contains(&self, guest: Option<&Guest>) -> bool {
+        guest.is_some_and(|guest| self.lock().contains(&guest.id))
+    }
+}
+
+/// How the supervisor reads who asks, safe to print: `guest Alex
+/// (claude-code, g2)`. Only `guest` from relays without guest identities.
+pub(crate) fn who(guest: Option<&Guest>) -> String {
+    let Some(guest) = guest.map(Guest::cleaned) else {
+        return "guest".into();
+    };
+    let detail = if guest.name == guest.client || guest.client.is_empty() {
+        guest.id
+    } else {
+        format!("{}, {}", guest.client, guest.id)
+    };
+    escaped(&format!("guest {} ({detail})", guest.name))
+}
+
+/// The name Sheprd shows for a guest: its name and id, so two guests who
+/// pick the same name stay apart ("Alex (g2) via tma").
+fn sheprd_name(guest: Option<&Guest>) -> String {
+    match guest.map(Guest::cleaned) {
+        Some(guest) => format!("{} ({})", guest.name, guest.id),
+        None => tma_protocol::guest::UNNAMED.into(),
+    }
+}
+
+/// Relay a guest prompt to a Sheprd chat, which asks the person itself.
+/// `None` when the chat is too old for guest prompts, so the caller falls
+/// back to tma's own approval.
+pub(crate) async fn to_sheprd(
+    chat: &SheprdChat,
+    guest: Option<&Guest>,
+    text: &str,
+    kicked: &Kicked,
+) -> Option<Outcome> {
+    if kicked.contains(guest) {
+        return Some(Outcome::Denied);
+    }
+    match chat.guest_prompt(&sheprd_name(guest), text).await {
+        Ok(GuestAck::Answered(outcome)) => Some(outcome),
+        Ok(GuestAck::Unsupported) => None,
+        Err(_) => Some(Outcome::Failed),
+    }
+}
+
+/// The guests connected now, asked of the relay through the link.
+pub(crate) async fn list(events: &mpsc::Sender<Event>) -> Result<Vec<GuestStatus>, String> {
+    let (tx, rx) = oneshot::channel();
+    events
+        .send(Event::ListGuests(tx))
+        .await
+        .map_err(|_| "The share ended.".to_owned())?;
+    match tokio::time::timeout(LIST_TIMEOUT, rx).await {
+        Ok(Ok(guests)) => Ok(guests.iter().map(cleaned).collect()),
+        _ => {
+            Err("The relay did not list its guests; it may be older than tma's guest list.".into())
+        },
+    }
+}
+
+fn cleaned(status: &GuestStatus) -> GuestStatus {
+    GuestStatus {
+        guest: status.guest.cleaned(),
+        ..status.clone()
+    }
+}
+
+/// The guest list for the agent to show the user.
+pub(crate) fn describe_list(guests: &[GuestStatus]) -> String {
+    if guests.is_empty() {
+        return "No guests are connected.".into();
+    }
+    let rows: Vec<String> = guests
+        .iter()
+        .map(|status| {
+            let guest = &status.guest;
+            format!(
+                "- {} ({}, id {}): joined {} ago, last seen {} ago",
+                guest.name,
+                guest.client,
+                guest.id,
+                ago(status.joined_secs),
+                ago(status.idle_secs),
+            )
+        })
+        .collect();
+    format!(
+        "Guests, as they name themselves (names are their claim, not verified):\n{}",
+        rows.join("\n")
+    )
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3_600 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3_600),
+    }
+}
+
+/// The one guest `query` names: an id, or else a name, ignoring case.
+/// The one guest `query` names: an id, which always wins (the relay
+/// assigns ids, and no name can take their shape), or else a name,
+/// ignoring case.
+pub(crate) fn find<'a>(guests: &'a [GuestStatus], query: &str) -> Result<&'a Guest, String> {
+    let query = query.trim();
+    if let Some(status) = guests.iter().find(|status| status.guest.id == query) {
+        return Ok(&status.guest);
+    }
+    let named: Vec<&Guest> = guests
+        .iter()
+        .map(|status| &status.guest)
+        .filter(|guest| guest.name.eq_ignore_ascii_case(query))
+        .collect();
+    match named.as_slice() {
+        [guest] => Ok(guest),
+        [] => Err(format!(
+            "No guest is named `{}`.\n{}",
+            escaped(query),
+            describe_list(guests)
+        )),
+        _ => Err(format!(
+            "Several guests are named `{}`: kick one by id.\n{}",
+            escaped(query),
+            describe_list(guests)
+        )),
+    }
+}
+
+/// End one guest's access; the share and the other guests go on.
+pub(crate) async fn kick(events: &mpsc::Sender<Event>, query: &str) -> Result<String, String> {
+    let guests = list(events).await?;
+    let guest = find(&guests, query)?;
+    events
+        .send(Event::Kick(guest.id.clone()))
+        .await
+        .map_err(|_| "The share ended.".to_owned())?;
+    applied(events).await?;
+    Ok(format!(
+        "Removed {} ({}). The link still lets new guests in; call share_lock to close it.",
+        guest.name, guest.id
+    ))
+}
+
+/// Close the share to new guests, or open it again, once the relay has.
+pub(crate) async fn lock(events: &mpsc::Sender<Event>, locked: bool) -> Result<(), String> {
+    events
+        .send(Event::Lock(locked))
+        .await
+        .map_err(|_| "The share ended.".to_owned())?;
+    applied(events).await
+}
+
+/// Wait until the relay has applied what the link sent it so far: it
+/// handles host messages in order, so its answer to a guest list comes
+/// after. A tool must not report a kick or a lock the relay has not made.
+async fn applied(events: &mpsc::Sender<Event>) -> Result<(), String> {
+    list(events).await.map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(id: &str, name: &str) -> GuestStatus {
+        GuestStatus {
+            guest: Guest {
+                id: id.into(),
+                name: name.into(),
+                client: "codex".into(),
+            },
+            joined_secs: 90,
+            idle_secs: 4,
+        }
+    }
+
+    #[test]
+    fn the_supervisor_sees_who_asks() {
+        assert_eq!(who(None), "guest");
+        let alex = status("g2", "Alex").guest;
+        assert_eq!(who(Some(&alex)), "guest Alex (codex, g2)");
+        let unnamed = Guest {
+            name: "codex".into(),
+            ..alex.clone()
+        };
+        assert_eq!(who(Some(&unnamed)), "guest codex (g2)");
+        // A hostile relay's name cannot drive the terminal or hide text.
+        let hostile = Guest {
+            name: "x\u{1b}[2J\u{202e}`<b>".into(),
+            ..alex
+        };
+        let shown = who(Some(&hostile));
+        assert!(shown.is_ascii() && !shown.contains('\u{1b}'), "{shown}");
+        assert!(!shown.contains(['`', '<']), "{shown}");
+    }
+
+    #[test]
+    fn sheprd_names_keep_guests_apart() {
+        let alex = status("g2", "Alex").guest;
+        assert_eq!(sheprd_name(Some(&alex)), "Alex (g2)");
+        assert!(sheprd_chat_protocol::Guest::new(sheprd_name(Some(&alex)), "tma").is_valid());
+        assert_eq!(sheprd_name(None), "guest");
+    }
+
+    #[test]
+    fn kick_finds_one_guest_by_id_or_name() {
+        let guests = [status("g1", "Alex"), status("g2", "bo"), status("g3", "Bo")];
+        assert_eq!(find(&guests, "alex").map(|g| g.id.as_str()), Ok("g1"));
+        assert_eq!(find(&guests, " g3 ").map(|g| g.id.as_str()), Ok("g3"));
+        assert!(find(&guests, "bo").is_err_and(|e| e.contains("by id")));
+        assert!(find(&guests, "cy").is_err_and(|e| e.contains("No guest")));
+        // A name can never shadow an id: ids win, and the cleaner keeps
+        // names from taking an id's shape.
+        let spoof = [status("g1", "Alex"), status("g3", "g1")];
+        assert_eq!(find(&spoof, "g1").map(|g| g.id.as_str()), Ok("g1"));
+        assert_eq!(spoof[1].guest.cleaned().name, "guest-g1");
+    }
+
+    #[test]
+    fn kicked_guests_are_remembered() {
+        let kicked = Kicked::default();
+        let alex = status("g1", "Alex").guest;
+        assert!(!kicked.contains(Some(&alex)));
+        kicked.insert("g1".into());
+        assert!(kicked.contains(Some(&alex)));
+        assert!(!kicked.contains(None));
+    }
+
+    #[test]
+    fn lists_say_names_are_claims() {
+        let text = describe_list(&[status("g1", "Alex")]);
+        assert!(text.contains("not verified"), "{text}");
+        assert!(text.contains("- Alex (codex, id g1): joined 1m ago, last seen 4s ago"));
+        assert_eq!(describe_list(&[]), "No guests are connected.");
+    }
+}

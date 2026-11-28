@@ -2,7 +2,8 @@
 //!
 //! Hosts connect on the `/host` WebSocket and stream their terminal. Guests
 //! reach each session through its own MCP endpoint, which exists only while
-//! the session lives and requires the session's bearer token.
+//! the session lives and requires the session's bearer token, then each
+//! guest's own token (`Mcp-Session-Id`).
 
 mod changes;
 mod guest;
@@ -17,7 +18,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use tma_protocol::wire::HOST_PATH;
 use tokio::net::TcpListener;
@@ -60,7 +61,9 @@ pub fn router(config: Config) -> Router {
         .route("/j/{session_id}/{token}", get(invite::page))
         .route(
             "/j/{session_id}/{token}/mcp",
-            post(mcp::handle).get(mcp::no_stream),
+            post(mcp::handle)
+                .get(mcp::no_stream)
+                .merge(delete(mcp::leave)),
         )
         .with_state(state)
 }

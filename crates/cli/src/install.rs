@@ -102,7 +102,7 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
     let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let markdown = |hint: bool| {
         let hint = if hint {
-            "argument-hint: share [read-only|ask|auto|bypass] [minutes] | status | stop | inbox\n"
+            "argument-hint: share [read-only|ask|auto|bypass] [minutes] | status | stop | inbox | guests | kick <name> | lock\n"
         } else {
             ""
         };

@@ -201,6 +201,7 @@ check only refuses early, so a malicious relay cannot type into the host.
 | `send_prompt`     | mode  | Text + Enter into the agent's prompt     |
 | `send_keys`       | mode  | Named keys or characters; critical       |
 | `interrupt`       | mode  | Escape; always critical                  |
+| `set_name`        | any   | Tell the host who you are                |
 
 `tma_protocol::Mode::decide` holds this policy.
 
@@ -222,10 +223,69 @@ On the host side, `tma mcp`'s `share_wait` waits (same limits) for guest
 messages in an inbox share. The stdio server handles one call at a time,
 so other `share_*` calls wait until it returns.
 
+## Guests
+
+Each MCP connection is a guest with its own identity:
+
+- `initialize` on the join link's MCP endpoint admits a new guest: the relay
+  gives it an id (`g1`, `g2`, ...), takes its name from the MCP
+  `clientInfo.name`, and mints a per-guest 128-bit token, sent back as
+  `Mcp-Session-Id` and stored hashed. Every later request must carry it:
+  none is `400`, an unknown or kicked one `404`, and the client has to
+  `initialize` again, as a new guest. `DELETE` ends the guest's session.
+- `set_name` replaces the client name. Names are cleaned like labels, in
+  `tma_protocol::guest::clean_name` (letters, digits, spaces, `-_.`, at most
+  32 bytes), by the relay and again by the host, which trusts neither the
+  guest nor the relay. A name shaped like an id (`g1`) becomes `guest-g1`,
+  so `share_kick` matches ids first and no name can shadow one. A name is the guest's claim, never verified: the
+  supervisor sees it with the client name and id (`guest Alex (codex, g2)`)
+  on every approval question and note, and is told when a guest joins,
+  renames itself, or leaves.
+- The relay keeps per-guest state (id, client, name, joined at, last seen)
+  for at most 16 guests per session; a full session drops a guest idle for
+  five minutes or refuses newcomers. Every `Input`, `ModeRequest`, and
+  `GuestNote` the relay sends the host carries the guest (`guest` is absent
+  from older relays, and the host then says just `guest`).
+- The host controls guests with `share_guests` (list), `share_kick` (by name
+  or id; ambiguous names must use the id), and `share_lock` (close the link
+  to new guests, or reopen it), and `/tma guests`, `/tma kick <name>`,
+  `/tma lock`. Kicking kills that guest's token at the relay without ending
+  the share; the host also refuses the guest's requests still waiting for
+  approval, mode requests included (a yes becomes a no). A prompt already
+  waiting in Sheprd cannot be withdrawn: Sheprd's guest connection may send
+  only guest prompts, and its contract has no withdraw, so the person can
+  still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
+  until the share is locked, so kick then lock to keep someone out.
+
+## Sheprd chats
+
+A share of a Sheprd chat sends guest prompts with Sheprd's guest-prompt
+command (chat protocol revision 6, `docs/chat-guests.md` in Sheprd), named
+`<name> (<id>)` with tool `tma`. Sheprd asks the person on desktop and
+phone, tells the agent the words are an untrusted guest's, names the guest
+in the transcript, and acknowledges only once the person decides.
+
+**Rule: for a Sheprd chat, Sheprd's approval replaces tma's approval of
+prompts.** A prompt the mode does not deny (ask, auto, or bypass) goes
+straight to Sheprd's approval and never to the `tma approve` pane: one
+human check, where the person already is. Read-only still refuses on the
+host, and mode requests still go to the approve pane. tma refuses first
+what Sheprd would: over 16 KiB, or holding control (other than line breaks
+and tabs), invisible, or direction-changing characters. Sheprd's answers map
+to guest outcomes: `denied`, `not_ready`, `hidden_text`, `invalid_guest`
+(`InvalidName`), `queue_full` (`Busy`); `guest_only` and unknown ones are
+`Failed`. The guest's call returns after two minutes; the prompt keeps
+waiting in Sheprd until the person decides.
+
+Only when the chat answers `unsupported` (Sheprd before revision 6) does
+tma fall back to a plain prompt framed as a guest's, and then only through
+tma's own approval as the mode requires, as before guest prompts existed.
+
 ## Host MCP (`tma mcp`)
 
 So that the host's own agent knows how to share ("partage à X"): a stdio MCP
-with `share(mode, ttl)`, `share_status`, `share_stop`. It talks to the local `tma share` process over a socket named
+with `share(mode, ttl)`, `share_status`, `share_stop`, `share_guests`,
+`share_kick`, `share_lock`. It talks to the local `tma share` process over a socket named
 in an env var, so it only works for an agent running under `tma`.
 `share` must still be confirmed by the human: otherwise a prompt
 injection could make the agent leak its own terminal.
@@ -245,8 +305,9 @@ injection could make the agent leak its own terminal.
 - Join links embed a 128-bit token, stored hashed on the relay and scoped to
   one session; 30 minute default TTL, 24 h max. Unknown sessions, wrong
   tokens, and expired links all answer 404, and auth runs before parsing.
-  Later: per-guest identity on first connect, so the host sees who joined
-  and a leaked link can be revoked without ending the session.
+  Each guest then gets its own token on `initialize` (see Guests), so the
+  host sees who joined and can remove one guest, or close a leaked link to
+  newcomers, without ending the session.
 - Default mode is `read-only`. `bypass` should always be time-boxed. Critical
   input is approved by a human unless the guest is in `bypass`.
 - Output is untrusted in both directions: host output can prompt-inject the

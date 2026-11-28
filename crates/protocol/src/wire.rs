@@ -5,7 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Input, Mode};
+use crate::{
+    Input, Mode,
+    guest::{Guest, GuestStatus},
+};
 
 /// Path of the host WebSocket on a relay.
 pub const HOST_PATH: &str = "/host";
@@ -63,6 +66,17 @@ pub enum HostMessage {
         request_id: u64,
         outcome: Outcome,
     },
+    /// Ask for the guest list; the relay answers [`RelayMessage::Guests`].
+    ListGuests,
+    /// End one guest's access, by [`Guest::id`]. The share goes on.
+    Kick {
+        guest: String,
+    },
+    /// Close the share to new guests, or open it again. Guests already in
+    /// keep their access.
+    Lock {
+        locked: bool,
+    },
 }
 
 /// What happened to a guest request. The host decides; the relay relays.
@@ -83,6 +97,16 @@ pub enum Outcome {
     TooLong,
     /// This session cannot take that kind of input (keys in a conversation).
     Unsupported,
+    /// The host's chat cannot take prompts now: read-only, or its agent
+    /// stopped.
+    NotReady,
+    /// The text holds control, invisible, or direction-changing characters
+    /// the supervisor could not review as written.
+    HiddenText,
+    /// The guest's name was refused.
+    InvalidName,
+    /// Too many guest prompts already wait for the supervisor.
+    Busy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,16 +126,43 @@ pub enum RelayMessage {
     Input {
         request_id: u64,
         input: Input,
+        /// Who sent it; absent from relays that predate guest identities.
+        #[serde(default)]
+        guest: Option<Guest>,
     },
     /// A guest asks for a higher mode.
     ModeRequest {
         request_id: u64,
         mode: Mode,
+        #[serde(default)]
+        guest: Option<Guest>,
     },
     /// A side message from a guest to the supervisor.
     GuestNote {
         text: String,
+        #[serde(default)]
+        guest: Option<Guest>,
     },
+    /// A guest joined, renamed itself, or left.
+    GuestChanged {
+        guest: Guest,
+        change: GuestChange,
+    },
+    /// The guests connected now, answering [`HostMessage::ListGuests`].
+    Guests {
+        guests: Vec<GuestStatus>,
+    },
+}
+
+/// What happened to a guest, for [`RelayMessage::GuestChanged`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestChange {
+    Joined,
+    /// It called `set_name`; [`Guest::name`] is the new name.
+    Renamed,
+    /// It ended its MCP session.
+    Left,
 }
 
 /// Path of a session's join link. `GET` returns instructions for humans
@@ -141,6 +192,20 @@ mod tests {
         assert!(json.contains("\"type\":\"open\""));
         assert!(json.contains("\"mode\":\"auto\""));
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, open);
+        Ok(())
+    }
+
+    #[test]
+    fn requests_from_older_relays_have_no_guest() -> Result<(), serde_json::Error> {
+        let old = r#"{"type":"input","request_id":3,"input":{"kind":"interrupt"}}"#;
+        assert_eq!(
+            serde_json::from_str::<RelayMessage>(old)?,
+            RelayMessage::Input {
+                request_id: 3,
+                input: Input::Interrupt,
+                guest: None,
+            }
+        );
         Ok(())
     }
 }

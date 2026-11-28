@@ -126,7 +126,20 @@ async fn run(state: AppState, mut socket: WebSocket) {
                         request_id,
                         outcome,
                     }) => lock(&session).resolve(request_id, outcome),
-                    Ok(HostMessage::Open { .. }) | Err(_) => break,
+                    Ok(HostMessage::ListGuests) => {
+                        let guests = lock(&session).guests.list();
+                        if !send(&mut socket, &RelayMessage::Guests { guests }).await {
+                            break;
+                        }
+                    },
+                    Ok(HostMessage::Kick { guest }) => {
+                        let removed = lock(&session).guests.remove(&guest);
+                        debug!(%session_id, %guest, removed, "guest kicked");
+                    },
+                    Ok(HostMessage::Lock { locked }) => lock(&session).guests.locked = locked,
+                    Ok(HostMessage::Open { .. }) => break,
+                    // A newer host's message: ignore it rather than end the share.
+                    Err(error) => debug!(%session_id, %error, "unknown host message"),
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,

@@ -1,22 +1,33 @@
 //! A Sheprd chat as a share source: its live transcript, read over the
 //! chat's own socket, and guest prompts delivered through it.
 //!
+//! Guest prompts use Sheprd's guest-prompt command (protocol revision 6,
+//! `docs/chat-guests.md` in Sheprd): Sheprd asks the person on desktop and
+//! phone, tells the agent the words are a guest's, and acknowledges only
+//! once the person decides. A chat program older than that answers
+//! `unsupported`; only then does tma fall back to a framed plain prompt,
+//! behind its own approval.
+//!
 //! `tma mcp` runs as the chat agent's child, so it inherits
 //! `SHEPRD_CHAT_ENDPOINT`, the id of the chat it serves.
 
 use std::{
     collections::HashMap,
     os::unix::net::UnixStream,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Context, bail};
 use sheprd_chat_protocol::{
-    AGENT_CHAT_ENV, ClientKind, ClientMessage, Command, CommandId, EndpointId, EntryKind, REVISION,
-    Rejection, ServerMessage, Status, ToolStatus, Transcript, VERSION, endpoint_address,
-    read_frame, write_frame,
+    AGENT_CHAT_ENV, ClientKind, ClientMessage, Command, CommandId, EndpointId, EntryKind,
+    MAX_GUEST_PROMPT_SIZE, REVISION, Rejection, ServerMessage, Status, ToolStatus, Transcript,
+    VERSION, endpoint_address, read_frame, shows_as_written, write_frame,
 };
+use tma_protocol::wire::Outcome;
 use tokio::sync::{oneshot, watch};
 
 use crate::{
@@ -27,6 +38,23 @@ use crate::{
 /// How long a prompt waits for the chat's acknowledgement.
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a guest prompt waits for the person to decide in Sheprd. The
+/// guest stops waiting sooner (the relay's own limit); this only bounds
+/// what tma keeps.
+const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// What tma calls itself in Sheprd's guest labels: "Alex via tma".
+const TOOL: &str = "tma";
+
+/// What the chat did with a guest prompt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GuestAck {
+    /// The chat answered: allowed (`Outcome::Done`) or refused.
+    Answered(Outcome),
+    /// The chat program predates guest prompts.
+    Unsupported,
+}
+
 type Waiting = Arc<Mutex<HashMap<CommandId, oneshot::Sender<Option<Rejection>>>>>;
 
 /// A connection to the chat this process serves.
@@ -34,6 +62,8 @@ type Waiting = Arc<Mutex<HashMap<CommandId, oneshot::Sender<Option<Rejection>>>>
 pub(crate) struct SheprdChat {
     writer: Arc<Mutex<UnixStream>>,
     waiting: Waiting,
+    /// The chat answered `unsupported` to a guest prompt: it is too old.
+    legacy: Arc<AtomicBool>,
 }
 
 /// What connecting returns: the chat, its agent's name, and its
@@ -58,8 +88,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl SheprdChat {
     pub(crate) fn connect(id: &EndpointId) -> anyhow::Result<Connected> {
         let path = endpoint_address(id).context("no directory for Sheprd chat sockets")?;
-        let mut stream = UnixStream::connect(&path)
+        let stream = UnixStream::connect(&path)
             .with_context(|| format!("could not reach the Sheprd chat at {}", path.display()))?;
+        Self::handshake(stream)
+    }
+
+    fn handshake(mut stream: UnixStream) -> anyhow::Result<Connected> {
         let hello = ClientMessage::Hello {
             client: ClientKind::Cli,
             revision: REVISION,
@@ -81,33 +115,140 @@ impl SheprdChat {
             chat: Self {
                 writer: Arc::new(Mutex::new(stream)),
                 waiting,
+                legacy: Arc::default(),
             },
             agent,
             conversation,
         })
     }
 
-    /// Send `text` to the chat as a prompt, queued behind a running turn.
+    /// Whether the chat takes Sheprd guest prompts, as far as we know.
+    pub(crate) fn takes_guests(&self) -> bool {
+        !self.legacy.load(Ordering::Relaxed)
+    }
+
+    /// Relay a guest's prompt. Sheprd asks the person, so this resolves
+    /// only once they decide (or [`GUEST_ACK_TIMEOUT`] passes). `name` is
+    /// already cleaned; text Sheprd would refuse is refused here first.
+    pub(crate) async fn guest_prompt(&self, name: &str, text: &str) -> anyhow::Result<GuestAck> {
+        let guest = sheprd_chat_protocol::Guest::new(name, TOOL);
+        if let Some(outcome) = precheck(&guest, text) {
+            return Ok(GuestAck::Answered(outcome));
+        }
+        let command = Command::GuestPrompt {
+            text: text.to_owned(),
+            guest,
+        };
+        match self.command(command, GUEST_ACK_TIMEOUT).await? {
+            Some(Rejection::Unsupported) => {
+                self.legacy.store(true, Ordering::Relaxed);
+                Ok(GuestAck::Unsupported)
+            },
+            rejection => Ok(GuestAck::Answered(outcome(rejection))),
+        }
+    }
+
+    /// For chats older than guest prompts: send `text` as a plain prompt,
+    /// framed to say a guest wrote it, queued behind a running turn. The
+    /// caller has had tma's supervisor approve it first when needed.
     pub(crate) async fn prompt(&self, text: &str) -> anyhow::Result<()> {
+        let command = Command::Prompt {
+            text: frame_guest_prompt(text),
+            attachments: Vec::new(),
+            origin: None,
+        };
+        match self.command(command, ACK_TIMEOUT).await? {
+            None => Ok(()),
+            Some(rejection) => bail!("the chat refused the prompt: {rejection:?}"),
+        }
+    }
+
+    /// Send a command and wait for its acknowledgement.
+    async fn command(
+        &self,
+        command: Command,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<Rejection>> {
         let id = CommandId::random();
         let (tx, rx) = oneshot::channel();
         lock(&self.waiting).insert(id, tx);
-        let message = ClientMessage::Command {
-            command: Command::Prompt {
-                text: frame_guest_prompt(text),
-                attachments: Vec::new(),
-                origin: None,
-            },
-            id,
-        };
+        let message = ClientMessage::Command { command, id };
         let writer = Arc::clone(&self.writer);
-        tokio::task::spawn_blocking(move || write_frame(&mut *lock(&writer), &message)).await??;
-        match tokio::time::timeout(ACK_TIMEOUT, rx).await {
-            Ok(Ok(None)) => Ok(()),
-            Ok(Ok(Some(rejection))) => bail!("the chat refused the prompt: {rejection:?}"),
-            Ok(Err(_)) => bail!("the chat closed"),
-            Err(_) => bail!("the chat did not acknowledge the prompt"),
+        let written =
+            tokio::task::spawn_blocking(move || write_frame(&mut *lock(&writer), &message)).await;
+        if !matches!(written, Ok(Ok(()))) {
+            lock(&self.waiting).remove(&id);
+            bail!("could not write to the chat");
         }
+        let answer = tokio::time::timeout(timeout, rx).await;
+        lock(&self.waiting).remove(&id);
+        match answer {
+            Ok(Ok(rejection)) => Ok(rejection),
+            Ok(Err(_)) => bail!("the chat closed"),
+            Err(_) => bail!("the chat did not acknowledge the command in time"),
+        }
+    }
+}
+
+/// A chat program for tests: it welcomes tma, then answers every command
+/// with `answer`, reporting each command it got.
+#[cfg(test)]
+pub(crate) fn fake_chat(
+    answer: Option<Rejection>,
+) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
+    let (ours, mut theirs) = UnixStream::pair()?;
+    let (seen, commands) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let welcome = ServerMessage::Welcome {
+            agent: "Claude".into(),
+            pane: None,
+            version: VERSION,
+        };
+        let _ = write_frame(&mut theirs, &welcome);
+        while let Ok(Some(message)) = read_frame::<_, ClientMessage>(&mut theirs) {
+            let ClientMessage::Command { command, id } = message else {
+                continue;
+            };
+            let _ = seen.send(command);
+            let ack = ServerMessage::Ack {
+                id,
+                rejected: answer,
+            };
+            if write_frame(&mut theirs, &ack).is_err() {
+                return;
+            }
+        }
+    });
+    Ok((SheprdChat::handshake(ours)?.chat, commands))
+}
+
+/// Refuse here what Sheprd would refuse, with the same outcome.
+fn precheck(guest: &sheprd_chat_protocol::Guest, text: &str) -> Option<Outcome> {
+    if !guest.is_valid() {
+        return Some(Outcome::InvalidName);
+    }
+    if text.trim().is_empty() {
+        return Some(Outcome::Failed);
+    }
+    if text.len() > MAX_GUEST_PROMPT_SIZE {
+        return Some(Outcome::TooLong);
+    }
+    (!shows_as_written(text)).then_some(Outcome::HiddenText)
+}
+
+/// What the chat's answer to a guest prompt means for the guest.
+fn outcome(rejection: Option<Rejection>) -> Outcome {
+    match rejection {
+        None => Outcome::Done,
+        Some(Rejection::Denied) => Outcome::Denied,
+        Some(Rejection::NotReady) => Outcome::NotReady,
+        Some(Rejection::HiddenText) => Outcome::HiddenText,
+        Some(Rejection::InvalidGuest) => Outcome::InvalidName,
+        Some(Rejection::PromptTooLong) => Outcome::TooLong,
+        Some(Rejection::QueueFull) => Outcome::Busy,
+        // `guest_only` means tma sent the person's command on its guest
+        // connection: a bug here, never the guest's doing.
+        Some(_) => Outcome::Failed,
     }
 }
 
@@ -159,7 +300,18 @@ pub(crate) fn render(transcript: &Transcript) -> String {
     let items: Vec<Item> = transcript.entries[skip..]
         .iter()
         .filter_map(|entry| match &entry.kind {
-            EntryKind::User { text, .. } => Some(Item::Person(text.clone())),
+            EntryKind::User {
+                text, guest: None, ..
+            } => Some(Item::Person(text.clone())),
+            // A guest's prompt the person allowed: never shown as theirs.
+            EntryKind::User {
+                text,
+                guest: Some(guest),
+                ..
+            } => Some(Item::Guest {
+                name: guest.label(),
+                text: text.clone(),
+            }),
             EntryKind::Agent { text } => Some(Item::Agent(text.clone())),
             EntryKind::Tool(tool) => Some(Item::Tool {
                 id: None,
@@ -207,6 +359,16 @@ mod tests {
                     text: "fix the test, café".into(),
                     files: 0,
                     note: None,
+                    guest: None,
+                },
+            ),
+            entry(
+                4,
+                EntryKind::User {
+                    text: "add a test".into(),
+                    files: 0,
+                    note: Some("sheprd note".into()),
+                    guest: Some(sheprd_chat_protocol::Guest::new("Alex (g1)", TOOL)),
                 },
             ),
             entry(
@@ -226,6 +388,61 @@ mod tests {
         assert!(text.contains("### Person\nfix the test, café"), "{text}");
         assert!(text.contains("### Claude\nDone.[2J\n"), "{text}");
         assert!(!text.contains("secret reasoning"), "{text}");
+        assert!(
+            text.contains("### Guest Alex (g1) via tma\nadd a test"),
+            "{text}"
+        );
+        assert!(!text.contains("sheprd note"), "{text}");
         Ok(())
+    }
+
+    #[test]
+    fn sheprd_refusals_map_to_guest_outcomes() {
+        assert_eq!(outcome(None), Outcome::Done);
+        assert_eq!(outcome(Some(Rejection::Denied)), Outcome::Denied);
+        assert_eq!(outcome(Some(Rejection::NotReady)), Outcome::NotReady);
+        assert_eq!(outcome(Some(Rejection::GuestOnly)), Outcome::Failed);
+        assert_eq!(outcome(Some(Rejection::InvalidGuest)), Outcome::InvalidName);
+        assert_eq!(outcome(Some(Rejection::HiddenText)), Outcome::HiddenText);
+        assert_eq!(outcome(Some(Rejection::QueueFull)), Outcome::Busy);
+        assert_eq!(outcome(Some(Rejection::Other)), Outcome::Failed);
+    }
+
+    #[tokio::test]
+    async fn guest_prompts_go_to_sheprd_with_the_guest_named() -> anyhow::Result<()> {
+        let (chat, commands) = fake_chat(Some(Rejection::Denied))?;
+        let ack = chat.guest_prompt("Alex (g1)", "add a test").await?;
+        assert_eq!(ack, GuestAck::Answered(Outcome::Denied));
+        let Command::GuestPrompt { text, guest } = commands.recv()? else {
+            anyhow::bail!("not a guest prompt");
+        };
+        assert_eq!(text, "add a test", "sent as written, not framed");
+        assert_eq!(guest.label(), "Alex (g1) via tma");
+        assert!(chat.takes_guests());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn older_chats_are_remembered_as_such() -> anyhow::Result<()> {
+        let (chat, _commands) = fake_chat(Some(Rejection::Unsupported))?;
+        assert_eq!(
+            chat.guest_prompt("Alex", "hi").await?,
+            GuestAck::Unsupported
+        );
+        assert!(!chat.takes_guests());
+        Ok(())
+    }
+
+    #[test]
+    fn text_sheprd_would_refuse_is_refused_first() {
+        let alex = sheprd_chat_protocol::Guest::new("Alex (g1)", TOOL);
+        assert_eq!(precheck(&alex, "run the tests\nplease"), None);
+        assert_eq!(precheck(&alex, "hi\u{202e}"), Some(Outcome::HiddenText));
+        assert_eq!(precheck(&alex, "hi\r"), Some(Outcome::HiddenText));
+        assert_eq!(precheck(&alex, "  "), Some(Outcome::Failed));
+        let long = "a".repeat(MAX_GUEST_PROMPT_SIZE + 1);
+        assert_eq!(precheck(&alex, &long), Some(Outcome::TooLong));
+        let bad = sheprd_chat_protocol::Guest::new("<b>", TOOL);
+        assert_eq!(precheck(&bad, "hi"), Some(Outcome::InvalidName));
     }
 }

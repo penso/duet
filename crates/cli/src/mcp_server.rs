@@ -15,7 +15,7 @@ use tokio::{
 use crate::{
     approve,
     catalog::{self, MAX_TTL_MINUTES},
-    channel,
+    channel, guests,
     host::{self, Event, Supervisor},
     inbox::Inbox,
     invite,
@@ -170,7 +170,10 @@ async fn call(relay: &str, context: &Context, active: &mut Option<Active>, param
             };
             match create(relay, context, args).await {
                 Ok(share) => {
-                    let approvals = if share.approvals {
+                    let approvals = if share.kind == Kind::SheprdChat {
+                        "Guest prompts wait for the user's approval in Sheprd, on desktop and \
+                         phone; a `tma approve` pane below this one answers mode requests."
+                    } else if share.approvals {
                         "A `tma approve` pane opened below this one for approvals; guests cannot \
                          send what needs approval while nobody is watching it."
                     } else {
@@ -241,7 +244,41 @@ async fn call(relay: &str, context: &Context, active: &mut Option<Active>, param
                 .await;
             ok("Posted for your guests.".into())
         },
-
+        "share_guests" => match active.as_ref() {
+            Some(share) => match guests::list(&share.events).await {
+                Ok(list) => ok(guests::describe_list(&list)),
+                Err(message) => error_result(message),
+            },
+            None => ok("Not shared.".into()),
+        },
+        "share_kick" => {
+            let Some(share) = active.as_ref() else {
+                return ok("Not shared.".into());
+            };
+            let Some(query) = params["arguments"]["guest"].as_str() else {
+                return error_result("Say which guest: a name or an id from share_guests.".into());
+            };
+            match guests::kick(&share.events, query).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
+        },
+        "share_lock" => {
+            let Some(share) = active.as_ref() else {
+                return ok("Not shared.".into());
+            };
+            let locked = params["arguments"]["locked"].as_bool().unwrap_or(true);
+            if let Err(message) = guests::lock(&share.events, locked).await {
+                return error_result(message);
+            }
+            ok(if locked {
+                "Closed to new guests: the link no longer lets anyone new in. Guests already \
+                 connected stay; share_kick removes one."
+            } else {
+                "Open to new guests again: the link works for anyone who has it."
+            }
+            .into())
+        },
         "share_stop" => match active.take() {
             Some(share) => {
                 let _ = share.events.send(Event::Stop).await;
