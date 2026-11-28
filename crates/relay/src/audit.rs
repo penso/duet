@@ -58,12 +58,14 @@ impl Audit {
         tool: Option<GuestTool>,
         outcome: CallOutcome,
         sizes: (usize, usize),
+        path: Option<String>,
     ) {
         let event = AuditEvent::Call {
             tool,
             outcome,
             request_bytes: sizes.0 as u64,
             response_bytes: sizes.1 as u64,
+            path,
         };
         self.record(Some(guest), client, event);
     }
@@ -132,6 +134,7 @@ mod tests {
             Some(GuestTool::SendPrompt),
             CallOutcome::Error,
             (90, 120),
+            None,
         );
         let entries = drain(&mut rx);
         let events: Vec<_> = entries
@@ -150,6 +153,7 @@ mod tests {
                         outcome: CallOutcome::Error,
                         request_bytes: 90,
                         response_bytes: 120,
+                        path: None,
                     }
                 ),
             ],

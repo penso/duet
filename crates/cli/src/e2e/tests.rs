@@ -122,3 +122,78 @@ async fn the_dial_key_alone_is_not_enough() -> anyhow::Result<()> {
     assert!(result.is_err(), "the host accepted a stranger's tunnel key");
     Ok(())
 }
+
+/// Code reads cross the tunnel like any guest call: the host's own
+/// session forwards them, and the host answers from this repository.
+#[tokio::test]
+async fn a_guest_reads_code_end_to_end() -> anyhow::Result<()> {
+    use tma_protocol::{
+        code::CodeAccess,
+        wire::{HostMessage, RelayMessage},
+    };
+
+    use crate::{code::Code, guests::Kicked, surface::Supervisor};
+
+    let endpoint = relay().await?;
+    let opened = tma_relay::local::open(
+        Mode::ReadOnly,
+        Duration::from_secs(60),
+        TermSize { cols: 30, rows: 4 },
+        "claude",
+        View::Screen,
+    );
+    let session = opened.session.clone();
+    session.apply(HostMessage::SetCode {
+        code: CodeAccess::On,
+    });
+    let mut from_guests = opened.from_guests;
+    let answering = session.clone();
+    tokio::spawn(async move {
+        let code = Code::new(CodeAccess::On, &std::env::current_dir().unwrap_or_default()).await;
+        while let Some(message) = from_guests.recv().await {
+            if let RelayMessage::Code {
+                request_id,
+                call,
+                guest,
+            } = message
+            {
+                let served = code
+                    .serve(&guest, call, &Supervisor::default(), &Kicked::default())
+                    .await;
+                answering.apply(HostMessage::CodeResult {
+                    request_id,
+                    result: served.result,
+                });
+            }
+        }
+    });
+    let (_hosted, invite) = host(session, relays::choose(&[endpoint]).await?).await?;
+    let dialed = dial(&super::Invite::parse(&invite.to_string())?).await?;
+    let (read, mut write) = tokio::io::split(dialed.io);
+    let mut reader = BufReader::new(read);
+    write
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"test\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"crates/cli/Cargo.toml\",\"end_line\":3}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"../etc/passwd\"}}}\n",
+        )
+        .await?;
+    let _initialized = read_line(&mut reader).await?;
+    let text = |line: Option<Vec<u8>>| -> anyhow::Result<(String, bool)> {
+        let reply: Value = serde_json::from_slice(&line.context("no answer")?)?;
+        let result = &reply["result"];
+        Ok((
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            result["isError"] == true,
+        ))
+    };
+    let (file, failed) = text(read_line(&mut reader).await?)?;
+    assert!(
+        !failed && file.contains("name") && file.contains("\"tma\""),
+        "{file}"
+    );
+    let (escape, failed) = text(read_line(&mut reader).await?)?;
+    assert!(failed && escape.contains("relative"), "{escape}");
+    Ok(())
+}

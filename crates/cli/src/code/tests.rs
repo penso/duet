@@ -1,0 +1,326 @@
+use std::{path::PathBuf, process::Command};
+
+use tma_protocol::code::DiffScope;
+
+use super::*;
+use crate::surface::tests::live_channel;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+/// A throwaway repository: `main` with a commit, then a `feature` branch
+/// with one more commit, uncommitted changes, a new file, an ignored file,
+/// secrets, and symbolic links.
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()?;
+    if !status.status.success() {
+        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&status.stderr)).into());
+    }
+    Ok(())
+}
+
+fn fixture(name: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("tma-code-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let fixture = Fixture { root: root.clone() };
+    let write = |path: &str, text: &str| -> std::io::Result<()> {
+        let path = root.join(path);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, text)
+    };
+    std::fs::create_dir_all(&root)?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    write("src/lib.rs", "fn one() {}\n")?;
+    write(".gitignore", "target/\n")?;
+    write(".env", "TOKEN=first\n")?;
+    write("deploy/server.pem", "-----BEGIN-----\n")?;
+    git(&root, &["add", "-A"])?;
+    git(&root, &["commit", "-qm", "base"])?;
+    git(&root, &["checkout", "-qb", "feature"])?;
+    write("src/lib.rs", "fn one() {}\nfn branch_change() {}\n")?;
+    write(".env", "TOKEN=branch-secret\n")?;
+    git(&root, &["commit", "-qam", "feature"])?;
+    write(
+        "src/lib.rs",
+        "fn one() {}\nfn branch_change() {}\nfn working_change() {}\n",
+    )?;
+    write(".env", "TOKEN=working-secret\n")?;
+    write("src/new.rs", "fn new() {}\n")?;
+    write("target/out.txt", "build output\n")?;
+    write("big.txt", &"x".repeat(repo::MAX_FILE as usize + 1))?;
+    std::fs::write(root.join("blob.bin"), [0_u8, 1, 2, 0])?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hosts", root.join("hosts.rs"))?;
+        std::os::unix::fs::symlink("..", root.join("up"))?;
+    }
+    Ok(fixture)
+}
+
+async fn repo(fixture: &Fixture) -> Result<Repo, Box<dyn std::error::Error>> {
+    Ok(Repo::find(&fixture.root.join("src"))
+        .await
+        .ok_or("no repo found")?)
+}
+
+#[tokio::test]
+async fn lists_shareable_files_only() -> TestResult {
+    let fixture = fixture("list")?;
+    let repo = repo(&fixture).await?;
+    let files = repo.files().await?;
+    assert!(files.contains(&"src/lib.rs".to_owned()), "{files:?}");
+    assert!(
+        files.contains(&"src/new.rs".to_owned()),
+        "new files: {files:?}"
+    );
+    for hidden in [".env", "deploy/server.pem", "target/out.txt"] {
+        assert!(!files.contains(&hidden.to_owned()), "{hidden}: {files:?}");
+    }
+    assert!(files.iter().all(|path| !path.starts_with(".git/")));
+    let under = repo.list(Some("src/"), 0).await?;
+    assert!(under.starts_with("2 files under src"), "{under}");
+    assert!(repo.list(Some("../.."), 0).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reads_refuse_escapes_secrets_and_ignored_files() -> TestResult {
+    let fixture = fixture("read")?;
+    let repo = repo(&fixture).await?;
+    let read = repo.read("src/lib.rs", Some(2), Some(2)).await?;
+    assert_eq!(
+        read,
+        "src/lib.rs: lines 2-2 of 3\n---\n     2  fn branch_change() {}\n"
+    );
+    let refused = |path: &'static str, wanted: &'static str| {
+        let repo = repo.clone();
+        async move {
+            let message = match repo.read(path, None, None).await {
+                Ok(text) => return Err(format!("{path} was read: {text}")),
+                Err(error) => error.to_string(),
+            };
+            if message.contains(wanted) {
+                Ok(())
+            } else {
+                Err(format!("{path}: {message}"))
+            }
+        }
+    };
+    refused(".env", "secret").await?;
+    refused("deploy/server.pem", "secret").await?;
+    refused("../etc/passwd", "relative").await?;
+    refused("/etc/passwd", "relative").await?;
+    refused("src/../../x", "relative").await?;
+    refused(".git/config", "`.git`").await?;
+    refused("target/out.txt", "not a file git tracks").await?;
+    refused("missing.rs", "not a file git tracks").await?;
+    refused("big.txt", "too large").await?;
+    refused("blob.bin", "binary").await?;
+    #[cfg(unix)]
+    {
+        refused("hosts.rs", "symbolic link").await?;
+        refused("up", "symbolic link").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn diffs_show_changes_without_secrets() -> TestResult {
+    let fixture = fixture("diff")?;
+    let repo = repo(&fixture).await?;
+    let working = repo.diff(DiffScope::Working, 0).await?;
+    assert!(
+        working.starts_with("uncommitted changes, against HEAD"),
+        "{working}"
+    );
+    assert!(working.contains("+fn working_change"), "{working}");
+    assert!(!working.contains("+fn branch_change"), "{working}");
+    assert!(
+        working.contains("src/new.rs"),
+        "new files are named: {working}"
+    );
+    assert!(
+        working.contains("1 secret-looking file(s) left out"),
+        "{working}"
+    );
+    let branch = repo.diff(DiffScope::Branch, 0).await?;
+    assert!(branch.contains("against main ("), "{branch}");
+    assert!(branch.contains("+fn branch_change"), "{branch}");
+    assert!(!branch.contains("working_change"), "{branch}");
+    let all = repo.diff(DiffScope::All, 0).await?;
+    assert!(all.contains("+fn branch_change") && all.contains("+fn working_change"));
+    for diff in [&working, &branch, &all] {
+        assert!(
+            !diff.contains("secret") || !diff.contains("TOKEN"),
+            "{diff}"
+        );
+        assert!(!diff.contains(".env"), "{diff}");
+        assert!(!diff.contains("target/out.txt"), "{diff}");
+        assert!(diff.contains("end of diff"), "{diff}");
+    }
+    Ok(())
+}
+
+fn guest(id: &str) -> Guest {
+    Guest {
+        id: id.into(),
+        name: "Bob".into(),
+        client: "codex".into(),
+    }
+}
+
+fn read_lib() -> CodeCall {
+    CodeCall::ReadFile {
+        path: "src/lib.rs".into(),
+        start_line: None,
+        end_line: Some(1),
+    }
+}
+
+fn is_ok(served: &Served) -> bool {
+    matches!(served.result, CodeResult::Ok { .. })
+}
+
+#[tokio::test]
+async fn ask_asks_once_per_guest_and_the_answer_holds() -> TestResult {
+    let fixture = fixture("ask")?;
+    let code = Arc::new(Code::new(CodeAccess::Ask, &fixture.root).await);
+    assert_eq!(code.on_join(), " (code: you are asked on its first read)");
+    let (surface, mut questions, _notes, _live) = live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let kicked = Kicked::default();
+
+    let first = tokio::spawn({
+        let (code, supervisor, kicked) = (code.clone(), supervisor.clone(), kicked.clone());
+        async move {
+            code.serve(&guest("g1"), read_lib(), &supervisor, &kicked)
+                .await
+        }
+    });
+    let question = questions.recv().await.ok_or("not asked")?;
+    let repo_name = fixture
+        .root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    assert_eq!(
+        question.text,
+        format!(
+            "guest Bob (codex, g1) wants to read this repo's code ({repo_name}), read-only, for \
+             the share"
+        )
+    );
+    let _ = question.reply.send(Answer::Once);
+    assert!(is_ok(&first.await?));
+    // The yes holds: no second question for g1.
+    let again = code
+        .serve(&guest("g1"), read_lib(), &supervisor, &kicked)
+        .await;
+    assert!(is_ok(&again));
+    assert!(questions.try_recv().is_err(), "asked twice");
+
+    // Another guest is asked on its own; a no holds too.
+    let other = tokio::spawn({
+        let (code, supervisor, kicked) = (code.clone(), supervisor.clone(), kicked.clone());
+        async move {
+            code.serve(&guest("g2"), read_lib(), &supervisor, &kicked)
+                .await
+        }
+    });
+    let question = questions.recv().await.ok_or("g2 not asked")?;
+    let _ = question.reply.send(Answer::Deny);
+    let denied = other.await?;
+    assert!(!is_ok(&denied) && !denied.end_share);
+    let again = code
+        .serve(&guest("g2"), read_lib(), &supervisor, &kicked)
+        .await;
+    assert!(!is_ok(&again));
+    assert!(questions.try_recv().is_err(), "a no is not asked again");
+
+    // A kicked guest reads nothing, even after a yes.
+    kicked.insert("g1".into());
+    let removed = code
+        .serve(&guest("g1"), read_lib(), &supervisor, &kicked)
+        .await;
+    assert!(!is_ok(&removed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn nobody_there_is_not_remembered_and_off_never_asks() -> TestResult {
+    let fixture = fixture("off")?;
+    let kicked = Kicked::default();
+    let code = Code::new(CodeAccess::Ask, &fixture.root).await;
+    let nobody = Supervisor::default();
+    let served = code.serve(&guest("g1"), read_lib(), &nobody, &kicked).await;
+    assert!(!is_ok(&served));
+    assert!(code.answers().is_empty(), "no answer is not a no");
+
+    let (surface, mut questions, _notes, _live) = live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let off = Code::new(CodeAccess::Off, &fixture.root).await;
+    assert_eq!(off.on_join(), "");
+    let served = off
+        .serve(&guest("g1"), read_lib(), &supervisor, &kicked)
+        .await;
+    assert!(!is_ok(&served));
+    assert!(questions.try_recv().is_err());
+    let on = Code::new(CodeAccess::On, &fixture.root).await;
+    let served = on
+        .serve(&guest("g1"), read_lib(), &supervisor, &kicked)
+        .await;
+    assert!(is_ok(&served));
+    assert!(questions.try_recv().is_err());
+
+    // Revoke: refused, remembered, and the share ends.
+    let asking = tokio::spawn({
+        let supervisor = supervisor.clone();
+        async move {
+            let code = Code::new(CodeAccess::Ask, &std::env::temp_dir()).await;
+            code.serve(&guest("g1"), read_lib(), &supervisor, &Kicked::default())
+                .await
+        }
+    });
+    // Outside a repository nothing is asked at all.
+    let outside = asking.await?;
+    assert!(!is_ok(&outside) && !outside.end_share);
+    assert!(questions.try_recv().is_err());
+    let code = Arc::new(Code::new(CodeAccess::Ask, &fixture.root).await);
+    let revoked = tokio::spawn({
+        let code = code.clone();
+        async move {
+            code.serve(&guest("g3"), read_lib(), &supervisor, &Kicked::default())
+                .await
+        }
+    });
+    let question = questions.recv().await.ok_or("not asked")?;
+    let _ = question.reply.send(Answer::Revoke);
+    assert!(revoked.await?.end_share);
+    assert_eq!(code.answers().get("g3"), Some(&false));
+    Ok(())
+}

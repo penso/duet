@@ -87,6 +87,7 @@ fn describe(entry: &AuditEntry) -> String {
             outcome,
             request_bytes,
             response_bytes,
+            path,
         } => {
             let tool = tool
                 .and_then(|tool| serde_json::to_value(tool).ok())
@@ -97,7 +98,13 @@ fn describe(entry: &AuditEntry) -> String {
                 CallOutcome::Error => "refused or failed",
                 CallOutcome::Invalid => "invalid",
             };
-            format!("{at} {who} {tool}: {outcome} ({request_bytes} B in, {response_bytes} B out)")
+            let path = path
+                .as_deref()
+                .map(|path| format!(" {}", printable(path, 120)))
+                .unwrap_or_default();
+            format!(
+                "{at} {who} {tool}{path}: {outcome} ({request_bytes} B in, {response_bytes} B out)"
+            )
         },
     }
 }
@@ -135,6 +142,7 @@ mod tests {
             outcome: CallOutcome::Error,
             request_bytes: 90,
             response_bytes: 120,
+            path: None,
         };
         assert_eq!(log.push(entry(4, call)), None);
         let away = AuditEntry {
@@ -161,6 +169,24 @@ mod tests {
             "{report}"
         );
         assert!(!report.contains('\u{1b}'), "{report}");
+    }
+
+    #[test]
+    fn code_reads_name_their_path_escaped() {
+        let log = AuditLog::default();
+        let read = AuditEvent::Call {
+            tool: Some(GuestTool::ReadFile),
+            outcome: CallOutcome::Ok,
+            request_bytes: 70,
+            response_bytes: 900,
+            path: Some("src/lib.rs\u{1b}[2J".into()),
+        };
+        log.push(entry(1, read));
+        let report = log.report();
+        assert!(
+            report.contains("read_file src/lib.rs\\u{1b}[2J: ok (70 B in, 900 B out)"),
+            "{report}"
+        );
     }
 
     #[test]

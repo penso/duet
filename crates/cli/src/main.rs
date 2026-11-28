@@ -3,6 +3,7 @@ mod audit;
 mod catalog;
 mod channel;
 mod client_source;
+mod code;
 mod config;
 mod conn;
 mod conversation;
@@ -33,7 +34,7 @@ mod transcript;
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use tma_protocol::Mode;
+use tma_protocol::{Mode, code::CodeAccess};
 
 /// `tma --version`: the package version and the commit it was built from.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TMA_GIT_COMMIT"), ")");
@@ -102,6 +103,10 @@ enum Command {
         /// How long the link stays valid, in minutes.
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
+        /// Whether guests may read this git repository's code, read-only:
+        /// off, ask (you are asked on each guest's first read), or on.
+        #[arg(long, default_value = "ask")]
+        code: CodeAccess,
         #[command(flatten)]
         route: Route,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
@@ -156,6 +161,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Share {
             mode,
             ttl_minutes,
+            code,
             route,
             agent,
         } => {
@@ -164,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,
+                code,
                 agent,
             })
             .await?;

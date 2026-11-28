@@ -55,6 +55,11 @@ use crate::host::{Answer, Note, Question, describe, escaped, what};
 pub(crate) enum Request {
     Input(Input),
     Mode(Mode),
+    /// Read this repository's code, read-only, for the rest of the share.
+    /// `repo` is its name, already safe to print.
+    Code {
+        repo: String,
+    },
 }
 
 /// A question for the person: who asks (already safe to print) and what.
@@ -71,6 +76,10 @@ impl Asked {
         match &self.request {
             Request::Input(input) => describe(&self.who, input),
             Request::Mode(mode) => Some(format!("{} asks for mode {mode}", self.who)),
+            Request::Code { repo } => Some(format!(
+                "{} wants to read this repo's code ({repo}), read-only, for the share",
+                self.who
+            )),
         }
     }
 
@@ -84,6 +93,11 @@ impl Asked {
             },
             Request::Input(input) => format!("{} via tma wants to {}", self.who, what(input)),
             Request::Mode(mode) => format!("{} via tma asks for mode {mode}", self.who),
+            Request::Code { repo } => format!(
+                "{} via tma wants to read this repo's code ({repo}), read-only, until the \
+                 share ends",
+                self.who
+            ),
         })
     }
 
@@ -94,7 +108,7 @@ impl Asked {
                 describe(&self.who, input)?;
                 Some(format!("delivering for {}: {}", self.who, what(input)))
             },
-            Request::Mode(_) => None,
+            Request::Mode(_) | Request::Code { .. } => None,
         }
     }
 }

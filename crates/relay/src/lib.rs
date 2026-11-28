@@ -8,6 +8,7 @@
 mod audit;
 mod changes;
 mod client;
+mod code;
 mod guard;
 mod guest;
 mod host;

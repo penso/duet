@@ -477,3 +477,81 @@ async fn kicked_guests_lose_access_and_locked_shares_take_no_one() -> Result<(),
     );
     Ok(())
 }
+
+/// Code tools are offered only once the host shares code, and the relay
+/// forwards each read to the host with the guest, returning its answer.
+#[tokio::test]
+async fn code_reads_go_to_the_host() -> Result<(), Error> {
+    use tma_protocol::code::{CodeAccess, CodeCall, CodeResult};
+
+    let addr = start_relay().await?;
+    let (mut host, mcp_url) = open_session(&addr, Mode::ReadOnly).await?;
+    let guest = Guest::join(&mcp_url, "codex").await?;
+    let names = |list: &Value| -> Vec<String> {
+        list["result"]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let list = guest.rpc("tools/list", json!({})).await?;
+    assert!(!names(&list).contains(&"read_file".to_owned()), "{list}");
+    let off = guest.call("read_diff", json!({})).await?;
+    assert_eq!(off["isError"], true, "{off}");
+    assert!(off.to_string().contains("does not share code"), "{off}");
+
+    send(
+        &mut host,
+        &HostMessage::SetCode {
+            code: CodeAccess::Ask,
+        },
+    )
+    .await?;
+    let list = guest.rpc("tools/list", json!({})).await?;
+    for tool in ["read_diff", "list_files", "read_file"] {
+        assert!(names(&list).contains(&tool.to_owned()), "{list}");
+    }
+    let pending = tokio::spawn({
+        let guest = guest.clone();
+        async move {
+            guest
+                .call(
+                    "read_file",
+                    json!({ "path": "src/lib.rs", "start_line": 2 }),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    let message = next_request(&mut host).await?;
+    let RelayMessage::Code {
+        request_id,
+        call,
+        guest: who,
+    } = message
+    else {
+        return Err(format!("unexpected {message:?}").into());
+    };
+    assert_eq!(who.id, "g1");
+    assert_eq!(
+        call,
+        CodeCall::ReadFile {
+            path: "src/lib.rs".into(),
+            start_line: Some(2),
+            end_line: None,
+        }
+    );
+    let result = CodeResult::Ok {
+        text: "2 fn main() {}".into(),
+    };
+    send(&mut host, &HostMessage::CodeResult { request_id, result }).await?;
+    let read = pending.await??;
+    assert_eq!(read["isError"], false, "{read}");
+    assert!(read.to_string().contains("fn main"), "{read}");
+    let bad = guest
+        .call("read_file", json!({ "path": "x", "mode": 1 }))
+        .await;
+    assert!(bad.is_ok(), "bad arguments are a JSON-RPC error");
+    Ok(())
+}

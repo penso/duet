@@ -9,6 +9,7 @@ use std::{
 
 use tma_protocol::{
     Mode,
+    code::CodeAccess,
     wire::{Delivery, HostMessage, MAX_CONVERSATION_BYTES, Outcome, RelayMessage, TermSize, View},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -16,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     audit::Audit,
     changes::{Change, Changes},
+    code::Waiters,
     guest::Guests,
     token::TokenHash,
 };
@@ -64,6 +66,10 @@ pub(crate) struct Session {
     pub(crate) audit: Audit,
     /// Last host message or guest call, for the idle timeout.
     pub(crate) last_active: Instant,
+    /// Whether guests may read code, used to refuse early. The host
+    /// re-checks.
+    pub(crate) code: CodeAccess,
+    pub(crate) code_waiters: Waiters,
     to_host: mpsc::Sender<RelayMessage>,
     pending: HashMap<u64, oneshot::Sender<(Outcome, Delivery)>>,
     next_request: u64,
@@ -98,6 +104,8 @@ impl Session {
             },
             audit: Audit::default(),
             last_active: Instant::now(),
+            code: CodeAccess::Off,
+            code_waiters: Waiters::default(),
             to_host,
             pending: HashMap::new(),
             next_request: 0,
@@ -183,6 +191,10 @@ impl Session {
                 tracing::debug!(%guest, removed, "guest kicked");
             },
             HostMessage::Lock { locked } => self.guests.locked = locked,
+            HostMessage::SetCode { code } => self.code = code,
+            HostMessage::CodeResult { request_id, result } => {
+                self.code_waiters.resolve(request_id, result);
+            },
             HostMessage::Open { .. } => return Applied::End,
         }
         Applied::Continue

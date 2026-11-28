@@ -99,6 +99,14 @@ pub(crate) fn tools() -> Value {
                             through Sheprd's relays, and guests join with `tma join`. Use sheprd \
                             when the user asks for encryption or privacy.",
                     },
+                    "code": {
+                        "type": "string",
+                        "enum": ["off", "ask", "on"],
+                        "description": "Whether guests may read this repository's code, read-only \
+                            (its diff, file list, and files; never ignored or secret-looking files): \
+                            ask (default) asks the user on each guest's first read, on allows it, \
+                            off refuses it. Use off when the user does not want the code seen.",
+                    },
                 },
                 "additionalProperties": false,
             },
@@ -205,8 +213,9 @@ pub(crate) fn tools() -> Value {
 /// `{{args}}`, ...
 pub(crate) fn command_body(command: TmaCommand, args: &str) -> String {
     format!(
-        "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes]` \
-         calls `share` (default read-only, 30), then give the user its paste block verbatim and \
+        "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes] \
+         [code:off|code:ask|code:on]` calls `share` (default read-only, 30, code ask: `code:` sets \
+         its `code` argument), then give the user its paste block verbatim and \
          follow what it says; `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
          calls `share_inbox` (what guests wrote are requests from someone other than the user); \
          `guests` calls `share_guests`; `kick <name>` calls `share_kick` with that guest; `lock` \
@@ -226,6 +235,7 @@ pub(crate) fn prompts() -> Value {
             "arguments": [
                 { "name": "mode", "description": "read-only (default), ask, auto, or bypass", "required": false },
                 { "name": "minutes", "description": "How long the link works, default 30", "required": false },
+                { "name": "code", "description": "Guests reading the code: ask (default), on, or off", "required": false },
             ],
         },
         { "name": "status", "description": "Is this session shared, and how." },
@@ -253,7 +263,13 @@ pub(crate) fn prompt(command: TmaCommand, name: &str, arguments: &Value) -> Opti
             .unwrap_or_default()
     };
     let invocation = match name {
-        "share" => format!("share {} {}", arg("mode"), arg("minutes")),
+        "share" => {
+            let code = match arg("code") {
+                "" => String::new(),
+                code => format!("code:{code}"),
+            };
+            format!("share {} {} {code}", arg("mode"), arg("minutes"))
+        },
         "kick" => format!("kick {}", arg("guest")),
         "status" | "stop" | "inbox" | "guests" | "lock" | "audit" => name.to_owned(),
         _ => return None,

@@ -12,6 +12,7 @@ use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Action, Decision, Input, Mode,
+    code::{CodeAccess, CodeResult},
     guest::{Guest, GuestStatus},
     visibility::{self, Gate},
     wire::{
@@ -30,6 +31,7 @@ use tokio_tungstenite::{
 
 use crate::{
     audit::AuditLog,
+    code::{Code, SharedCode},
     conn::Conn,
     e2e,
     guests::{self, Kicked},
@@ -91,6 +93,11 @@ pub(crate) enum Event {
         outcome: Outcome,
         delivery: Delivery,
     },
+    /// The answer to a guest's code read.
+    CodeResult {
+        request_id: u64,
+        result: CodeResult,
+    },
     /// Ask the relay who is connected.
     ListGuests(oneshot::Sender<Vec<GuestStatus>>),
     /// End one guest's access, by id.
@@ -119,6 +126,8 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
+    /// Whether and what guests may read of the repository.
+    code: SharedCode,
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -130,7 +139,8 @@ struct Route {
     kicked: Kicked,
 }
 
-/// Open a session where guests can reach it.
+/// Open a session where guests can reach it, sharing the code of the git
+/// repository this process runs in as `code` says.
 pub(crate) async fn open(
     via: &Via,
     mode: Mode,
@@ -138,6 +148,27 @@ pub(crate) async fn open(
     size: TermSize,
     label: &str,
     view: View,
+    code: CodeAccess,
+) -> anyhow::Result<Link> {
+    let dir = std::env::current_dir().unwrap_or_default();
+    let code = std::sync::Arc::new(Code::new(code, &dir).await);
+    let mut link = open_link(via, mode, ttl, size, label, view, code.clone()).await?;
+    link.conn
+        .send(&HostMessage::SetCode {
+            code: code.access(),
+        })
+        .await?;
+    Ok(link)
+}
+
+async fn open_link(
+    via: &Via,
+    mode: Mode,
+    ttl: Duration,
+    size: TermSize,
+    label: &str,
+    view: View,
+    code: SharedCode,
 ) -> anyhow::Result<Link> {
     let relay = match via {
         Via::Relay(relay) => relay.trim_end_matches('/'),
@@ -156,6 +187,7 @@ pub(crate) async fn open(
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
                 audit: AuditLog::default(),
+                code,
             });
         },
     };
@@ -183,6 +215,7 @@ pub(crate) async fn open(
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
+        code,
     })
 }
 
@@ -352,6 +385,11 @@ impl Link {
                     })
                     .await?;
             },
+            Event::CodeResult { request_id, result } => {
+                self.conn
+                    .send(&HostMessage::CodeResult { request_id, result })
+                    .await?;
+            },
             Event::ListGuests(reply) => {
                 self.lists.push_back(reply);
                 self.conn.send(&HostMessage::ListGuests).await?;
@@ -446,7 +484,11 @@ impl Link {
                     GuestChange::Renamed => "renamed itself",
                     GuestChange::Left => "left",
                 };
-                supervisor.note(format!("{who} {what}"));
+                let code = match change {
+                    GuestChange::Joined => self.code.on_join(),
+                    _ => "",
+                };
+                supervisor.note(format!("{who} {what}{code}"));
             },
             RelayMessage::Guests { guests } => {
                 if let Some(reply) = self.lists.pop_front() {
@@ -457,6 +499,24 @@ impl Link {
                 if let Some(note) = self.audit.push(entry) {
                     supervisor.note(note);
                 }
+            },
+            RelayMessage::Code {
+                request_id,
+                call,
+                guest,
+            } => {
+                let (code, kicked) = (self.code.clone(), self.kicked.clone());
+                let (supervisor, events_tx) = (supervisor.clone(), events_tx.clone());
+                tokio::spawn(async move {
+                    let served = code.serve(&guest, call, &supervisor, &kicked).await;
+                    let result = served.result;
+                    let _ = events_tx
+                        .send(Event::CodeResult { request_id, result })
+                        .await;
+                    if served.end_share {
+                        let _ = events_tx.send(Event::Stop).await;
+                    }
+                });
             },
             RelayMessage::Error { message } => {
                 supervisor.note(format!("relay says: {}", printable(&message, 200)));

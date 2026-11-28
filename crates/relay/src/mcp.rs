@@ -109,6 +109,9 @@ pub(crate) async fn handle(
     ([(header::CONTENT_TYPE, "application/json")], reply).into_response()
 }
 
+/// Longest path an audit entry keeps, in characters.
+const MAX_AUDIT_PATH: usize = 256;
+
 /// A joined guest's request (not `initialize`, not a notification).
 pub(crate) struct Call<'a> {
     pub(crate) id: Value,
@@ -128,9 +131,11 @@ pub(crate) async fn answer(
 ) -> String {
     let tool_call = call.method == "tools/call";
     let tool = serde_json::from_value::<GuestTool>(call.params["name"].clone()).ok();
+    // Code reads name a path: the audit keeps it, never what was read.
+    let path = audited_path(tool, &call.params["arguments"]);
     let outcome = match call.method {
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools::list() })),
+        "tools/list" => Ok(json!({ "tools": tools::offered(session) })),
         "tools/call" => tools::call(session, guest, call.params).await,
         other => Err((METHOD_NOT_FOUND, format!("unknown method `{other}`"))),
     };
@@ -144,9 +149,21 @@ pub(crate) async fn answer(
         let sizes = (call.size, reply.len());
         lock(session)
             .audit
-            .call(guest, client, tool, audited, sizes);
+            .call(guest, client, tool, audited, sizes, path);
     }
     reply
+}
+
+/// The path a code read named, for the audit log: only `read_file`'s
+/// `path` and `list_files`'s `under`, never another tool's arguments.
+fn audited_path(tool: Option<GuestTool>, arguments: &Value) -> Option<String> {
+    let path = match tool {
+        Some(GuestTool::ReadFile) => arguments.get("path"),
+        Some(GuestTool::ListFiles) => arguments.get("under"),
+        _ => None,
+    };
+    path.and_then(Value::as_str)
+        .map(|path| path.chars().take(MAX_AUDIT_PATH).collect())
 }
 
 /// A guest's request, or the JSON-RPC error answering one that is not.
@@ -290,4 +307,32 @@ fn initialize(session: &SharedSession, guest: &Guest, params: &Value) -> Value {
             info.label, guest.name, info.mode
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_code_reads_put_a_path_in_the_audit() {
+        let arguments = json!({ "path": "src/lib.rs", "under": "src", "text": "hi" });
+        assert_eq!(
+            audited_path(Some(GuestTool::ReadFile), &arguments).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            audited_path(Some(GuestTool::ListFiles), &arguments).as_deref(),
+            Some("src")
+        );
+        for other in [
+            Some(GuestTool::SendMessage),
+            Some(GuestTool::ReadDiff),
+            None,
+        ] {
+            assert_eq!(audited_path(other, &arguments), None, "{other:?}");
+        }
+        let long = json!({ "path": "a".repeat(1_000) });
+        let kept = audited_path(Some(GuestTool::ReadFile), &long).unwrap_or_default();
+        assert_eq!(kept.len(), MAX_AUDIT_PATH);
+    }
 }

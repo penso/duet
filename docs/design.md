@@ -453,8 +453,66 @@ which the extension starts at `session_start` and ends at
 | `send_keys`       | mode  | Named keys or characters; critical       |
 | `interrupt`       | mode  | Escape; always critical                  |
 | `set_name`        | any   | Tell the host who you are                |
+| `read_diff`       | code  | Unified diff: working, branch, or all    |
+| `list_files`      | code  | Repository paths, paged                  |
+| `read_file`       | code  | One text file, numbered, by line range   |
 
-`tma_protocol::Mode::decide` holds this policy.
+`tma_protocol::Mode::decide` holds this policy for input;
+`tma_protocol::code::CodeAccess::decide` holds it for code (see
+[Code access](#code-access)).
+
+## Code access
+
+Guests can review the host's actual changes, read-only, under the
+[Visibility](#visibility) rule: the person decides who reads code, and
+nothing is read from anywhere but the host's own disk, by the host.
+
+- **Setting**: `code: off | ask | on` per share (`tma share --code`, the
+  `share` tool's `code`, `/tma share code:<value>`), default `ask`. The
+  host sends it as `HostMessage::SetCode` right after opening; the relay
+  offers the code tools only once it is not `off`. A session that never
+  says (an older host) is `off` on the relay, so it is never sent a call
+  it cannot answer.
+- **Ask**: the first code read by a guest asks the person on their
+  surfaces, as any question (`Request::Code`: "guest Bob (codex, g2)
+  wants to read this repo's code (tma), read-only, for the share"). Yes or
+  no holds for that guest until the share ends; "end share" ends it; no
+  answer (nobody there) refuses this read and asks again next time. One
+  question at a time, so a burst of reads asks once. Join notes say
+  which access the guest has. A kicked guest reads nothing.
+- **Transport**: the relay forwards each call as `RelayMessage::Code
+  { request_id, call, guest }` and the host answers
+  `HostMessage::CodeResult { request_id, result }` (text, or a refusal
+  for the guest). With `--via sheprd` the same session code runs in the
+  host's process, so both transports share one path. At most 8 reads wait
+  per session, each for two minutes.
+- **Scope**, checked on the host (`crates/cli/src/code/`): the git root
+  (`git rev-parse --show-toplevel`) of the directory the share started
+  in. Paths are relative, without `..`, `.`, empty parts, backslashes, or
+  NUL; `.git` is refused anywhere in a path. A file must be one git lists
+  (`ls-files --cached --others --exclude-standard`), so ignored files are
+  never read; every component is checked not to be a symbolic link, and
+  the resolved path must stay under the root. Secret-looking paths
+  (`tma_protocol::code::is_secret_path`: `.env*`, key and certificate
+  extensions, names holding `key`, `secret`, `credential`, or `password`,
+  `.ssh`, `.aws`, `.netrc`, ...) are refused with a clear message, left
+  out of listings, and excluded from diffs by pathspec (the diff header
+  counts them). The match is on names only, never content: a secret
+  in an ordinarily named file is read like any other, which the README
+  says.
+- **Reads**: `read_diff { scope: working | branch | all, offset }` runs
+  `git diff` with external diff drivers and text conversion off, against
+  `HEAD` (working) or the merge base with the remote's default branch,
+  else `main` or `master`; working and all also name new untracked files.
+  Output is paged by byte offset, cut at line ends, 64 KiB a page; git
+  output past 8 MiB is cut and said so. `list_files { under, offset }`
+  pages 1,000 paths. `read_file { path, start_line, end_line }` reads
+  UTF-8 text up to 4 MiB, numbered, a page at a time. Git runs with a
+  10 s limit, `core.fsmonitor` off, no optional locks, and `GIT_DIR`-style
+  variables removed.
+- **Audit**: code calls are audited like any tool, with the path a
+  `read_file` or `list_files` named (`AuditEvent::Call::path`, at most
+  256 characters), never what was read.
 
 ### Waiting for changes
 

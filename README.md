@@ -270,6 +270,29 @@ Guest tools:
 | `request_mode` | Ask the host for more rights |
 | `send_message` | A note to the human, never typed |
 | `set_name` | Tell the host who you are |
+| `read_diff` | The host's changes as a unified diff: uncommitted, the branch's commits, or both |
+| `list_files` | Paths in the host's repository |
+| `read_file` | One text file of the repository, with line numbers |
+
+### Code access
+
+Guests can review the code your agent works on, read-only: the code tools
+read the git repository of the directory the share started in.
+`tma share --code off|ask|on`, the `share` tool's `code` argument, and
+`/tma share code:off` set it; the default is `ask`: the first time each
+guest reads code you are asked ("guest Bob (codex, g2) wants to read this
+repo's code"), and your answer holds for that guest until the share ends.
+Join notes say which access a guest has.
+
+Your machine decides and serves every read, never the relay. Reads stay
+inside the repository: no `..`, absolute paths, or symbolic links; never
+`.git`, files git ignores, or secret-looking paths (`.env*`, `*.pem`,
+`*key*`, credentials files, and the like), which are also left out of
+listings and diffs. Secrets are recognized by name only: a secret in a
+file with an ordinary name is shared like any other file, so keep code
+access off for repositories that hold such files. Diffs and files come in bounded pages (64 KiB; files
+up to 4 MiB). The audit log records which paths guests read, never their
+content.
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
@@ -326,6 +349,10 @@ tma exposes a live terminal, so it is built to fail closed:
   caps, guests per session, request size, host bandwidth, and an idle
   timeout, with `429` and `Retry-After`. The host sees who joined, from
   where, and every guest call (tool, outcome, size, never content).
+- **Code is read-only, opt-in per guest, and fenced.** With code access
+  on or approved, guests read your repository's diff and files, never
+  ignored, secret-looking, or `.git` files, nothing outside it, and
+  through no symbolic link (see [Code access](#code-access)).
 - **Guest content is untrusted.** Screen text can try to prompt-inject the
   guest agent, and guest text the host; tma tells both sides so.
 

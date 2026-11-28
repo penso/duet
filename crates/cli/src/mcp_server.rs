@@ -12,7 +12,7 @@ use std::{
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tma_protocol::Mode;
+use tma_protocol::{Mode, code::CodeAccess};
 use tokio::{io::BufReader, sync::mpsc, task::JoinHandle};
 
 use crate::{
@@ -51,6 +51,8 @@ struct Active {
     /// The conversation an inbox share shows, written with `share_post`.
     posts: String,
     mode: Mode,
+    /// Whether guests may read the repository's code.
+    code: CodeAccess,
     ttl: Duration,
     link: String,
     audit: AuditLog,
@@ -72,6 +74,7 @@ struct CreateArgs {
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
+    code: Option<CodeAccess>,
 }
 
 pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
@@ -244,8 +247,8 @@ async fn call(
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}) at {}\nHow it works: {}.",
-                share.label, share.mode, share.link, share.about,
+                "Shared as {} ({}, code {}) at {}\nHow it works: {}.",
+                share.label, share.mode, share.code, share.link, share.about,
             ),
             None => "Not shared.".into(),
         }),
@@ -377,6 +380,7 @@ async fn create(
     args: CreateArgs,
 ) -> anyhow::Result<Active> {
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
+    let code = args.code.unwrap_or(CodeAccess::Ask);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
     let client = peer.client();
     let context = Context {
@@ -388,7 +392,16 @@ async fn create(
     };
     let source = Source::detect(&context).await?;
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
-    let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
+    let link = host::open(
+        &via,
+        mode,
+        ttl,
+        source.size,
+        &source.label,
+        source.view,
+        code,
+    )
+    .await?;
     let join_link = link.join_link.clone();
     let audit = link.audit.clone();
 
@@ -460,6 +473,7 @@ async fn create(
         inbox: source.inbox(),
         posts: String::new(),
         mode,
+        code,
         ttl,
         link: join_link,
         audit,

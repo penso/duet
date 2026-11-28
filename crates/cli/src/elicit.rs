@@ -169,6 +169,12 @@ fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, 
     const FROM: &str = "From a guest of your shared session, not from you.";
     match request {
         Request::Mode(_) => ("Give the guest this mode", FROM.into()),
+        Request::Code { .. } => (
+            "Let this guest read the code",
+            "Read-only, for the rest of the share; secret-looking and ignored files stay \
+             hidden. From a guest of your shared session, not from you."
+                .into(),
+        ),
         Request::Input(_) if inbox => (
             "Put it in tma's inbox",
             format!(
