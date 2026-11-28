@@ -9,6 +9,9 @@
 //!
 //! - [`ChannelSurface`] over the `tma share` overlay (the bar on the host
 //!   terminal) and the `tma approve` pane: shows and asks;
+//! - `opencode::FormSurface`, a form in the shared opencode 2 session,
+//!   shown in place of its prompt box: asks; opencode has no way to show
+//!   notes from another process;
 //! - `elicit::Elicitation`, the harness's own dialog through MCP
 //!   `elicitation/create`: asks; its notes go out as `notifications/message`,
 //!   which clients may only log, so it does not count as showing;
@@ -26,8 +29,8 @@
 //!   whole, and will stay long enough to read; anything else is `false`,
 //!   and the host asks instead.
 //! - `reach` must be honest: `shows` only if the person will see the note
-//!   without doing anything (an opencode toast, a pi extension's panel), and
-//!   `asks` only if an answer can come back (an opencode prompt box).
+//!   without doing anything (a pi extension's panel), and `asks` only if an
+//!   answer can come back (an opencode session form).
 //!   Claude Code channel events reach the model, not the person: never a
 //!   surface.
 //! - `show` and `ask` get text that is already safe to print (see

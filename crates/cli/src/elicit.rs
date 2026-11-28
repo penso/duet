@@ -20,7 +20,7 @@ use crate::{
 
 /// How long a question waits for the person: under the relay's two
 /// minutes, so the guest hears the answer rather than a timeout.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(110);
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(110);
 
 /// The field of the form that says yes or no.
 const ALLOW: &str = "allow";

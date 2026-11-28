@@ -17,6 +17,10 @@
 //!    `share_inbox`, and a conversation the agent writes with `share_post`.
 //!
 //! A harness whose session cannot be found falls through to the next step.
+//! opencode 2 starts MCP servers from its background service, whose
+//! terminal pane (if any) is not the person's, so step 2 is skipped there.
+//! opencode 1 has no server API tma reads: guests read what the agent
+//! posts, and guest input is refused (no surface can show it).
 
 use std::time::Duration;
 
@@ -30,7 +34,7 @@ use crate::{
     harness::{self, Harness},
     host::Event,
     inbox::Inbox,
-    opencode::Opencode,
+    opencode::{self, Opencode},
     pane::{self, Pane},
     sheprd::{self, SheprdChat},
     sink::Sink,
@@ -58,6 +62,9 @@ pub(crate) struct Source {
     pub(crate) view: View,
     pub(crate) size: TermSize,
     pub(crate) sink: Sink,
+    /// Whether guest input can be shown to the person at all; when not,
+    /// it is refused, never asked.
+    pub(crate) takes_input: bool,
     /// What guests read, for `share_status`.
     reading: String,
     feed: Feed,
@@ -92,6 +99,7 @@ impl Source {
                 view: View::Conversation,
                 size: CONVERSATION_SIZE,
                 sink: Sink::Client(client.prompts),
+                takes_input: true,
                 feed: Feed::Conversation(client.conversation),
             });
         }
@@ -104,6 +112,7 @@ impl Source {
                     view: View::Conversation,
                     size: CONVERSATION_SIZE,
                     sink: Sink::Sheprd(connected.chat),
+                    takes_input: true,
                     reading: "this Sheprd chat's conversation".into(),
                     feed: Feed::Conversation(connected.conversation),
                 }
@@ -116,6 +125,7 @@ impl Source {
                     view: View::Screen,
                     size,
                     sink: Sink::Pane(found.pane.clone()),
+                    takes_input: true,
                     reading: "this terminal pane's screen".into(),
                     feed: Feed::Screen(found.pane),
                 }
@@ -135,6 +145,7 @@ impl Source {
             view: View::Conversation,
             size: CONVERSATION_SIZE,
             sink: Sink::Inbox(Inbox::default()),
+            takes_input: true,
             reading: "what you post with share_post".into(),
             feed: Feed::Posts,
         }
@@ -150,6 +161,7 @@ impl Source {
             view: View::Conversation,
             size: CONVERSATION_SIZE,
             sink,
+            takes_input: true,
             reading: format!("{name}'s live transcript ({})", following.path.display()),
             feed: Feed::Conversation(following.conversation),
         };
@@ -167,6 +179,10 @@ impl Source {
                 let following = transcript::follow(Codex::new(cwd)?, name)?;
                 Some(transcript(following, Sink::Inbox(Inbox::default())))
             },
+            Harness::Opencode if opencode::is_v1(context.client_version.as_deref()) => Some(Self {
+                takes_input: false,
+                ..Self::inbox_source()
+            }),
             Harness::Opencode => {
                 let connected = Opencode::connect(&cwd.to_string_lossy()).await.ok()?;
                 Some(Self {
@@ -174,7 +190,8 @@ impl Source {
                     label: name.into(),
                     view: View::Conversation,
                     size: CONVERSATION_SIZE,
-                    sink: Sink::Opencode(connected.session),
+                    sink: Sink::Opencode(connected.session.clone()),
+                    takes_input: true,
                     reading: "this opencode session, through opencode's local server".into(),
                     feed: Feed::Conversation(connected.conversation),
                 })
@@ -184,6 +201,12 @@ impl Source {
 
     /// How reading and writing work for this share, in one line.
     pub(crate) fn describe(&self) -> String {
+        if !self.takes_input {
+            return format!(
+                "guests read {}; guest input is refused, since nothing here can show it to the user",
+                self.reading
+            );
+        }
         format!(
             "guests read {}; approved guest input is {}",
             self.reading,
@@ -227,13 +250,23 @@ pub(crate) async fn find() -> Found {
     if let Some(id) = sheprd::endpoint() {
         return Found::Sheprd(id);
     }
-    if let Ok(found) = Pane::current().await {
+    let harness = harness::detect();
+    if let Some(found) = person_pane(harness.as_ref()).await {
         return Found::Pane(found);
     }
-    match harness::detect() {
+    match harness {
         Some(found) => Found::Harness(found),
         None => Found::Inbox,
     }
+}
+
+/// The terminal pane the person watches this agent in, if any: never the
+/// pane of a harness server, which serves other terminals.
+pub(crate) async fn person_pane(harness: Option<&harness::Found>) -> Option<pane::Found> {
+    if harness.is_some_and(harness::Found::is_server) {
+        return None;
+    }
+    Pane::current().await.ok()
 }
 
 /// What sharing the session of `found` would do, without looking for it.
@@ -247,7 +280,10 @@ pub(crate) fn harness_plan(found: &harness::Found) -> String {
              `--dangerously-load-development-channels server:tma` to take them directly)"
         },
         Harness::Codex => "approved guest prompts wait in share_inbox",
-        Harness::Opencode => "guest prompts queued into the session",
+        Harness::Opencode => {
+            "guest prompts asked in opencode's own dialog, then queued into the session \
+             (opencode 2; opencode 1 sessions are read-only)"
+        },
     };
     let reads = match found.harness {
         Harness::Opencode => "its session, through opencode's local server",

@@ -131,8 +131,14 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
        opencode/service.json` gives the URL and password; HTTP basic auth as
        `opencode`, loopback only), the running root session of this
        directory else the one updated last, polled through
-       `/api/session/<id>/message`. The older opencode 1 server API is not
-       supported; such sessions fall back to the inbox.
+       `/api/session/<id>/message`. opencode 2 starts MCP servers from that
+       service (`opencode serve --service`), whose environment is wherever
+       the service started, so its `TMUX_PANE` or Herdr pane is never
+       taken for the person's: neither for the screen nor for an approve
+       pane. The older opencode 1 server API is not supported: an opencode
+       1 client (`clientInfo.version` below 2) gets an inbox share that is
+       read-only for guests, since nothing there can show their input;
+       opencode 1 run in a tmux or Herdr pane shares the pane instead.
      The harness must be `tma mcp`'s parent, directly or through shells
      and launchers (`sh`, `node`, `npx`, `mise`, ...); once a transcript is
      found, a share only moves to another when the harness's own process
@@ -142,7 +148,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
      transcript is read from its last 4 MiB, in bounded chunks, skipping
      lines over 2 MiB.
    Guest prompts reach a transcript session where the harness allows it:
-   opencode queues them through its API; Claude Code takes them as
+   opencode queues them through its API, once the person said yes in a
+   session form (below); Claude Code takes them as
    `notifications/claude/channel` events when its command line loads
    `server:tma` with `--dangerously-load-development-channels` or
    `--channels` (version 2.1.80 or later; events are never acknowledged,
@@ -272,6 +279,7 @@ the first that can ask.
 |---------|-------|------|-------|
 | `tma share` bar | yes | yes | interactive terminals only |
 | `tma approve` pane | while connected | while connected | `tma mcp` in tmux or Herdr |
+| opencode session form (`opencode/form.rs`) | no | if opencode's server takes forms | `tma mcp` in opencode 2 |
 | MCP elicitation (`elicit.rs`) | no | if the client declared form elicitation | `tma mcp` in any harness |
 
 The elicitation surface sends `elicitation/create` with the whole question
@@ -301,8 +309,24 @@ Harness-specific surfaces implement `Surface` and are added in
 `mcp_server::create`, before the approve pane, so the person is asked where
 they already are:
 
-- **opencode**: a toast shows (`shows: true`), its prompt box asks;
-  both through opencode's local server, next to `opencode.rs`.
+- **opencode 2** (`opencode/form.rs`): a form in the shared session,
+  through opencode's local server (`POST /api/session/<id>/form`). The
+  TUI shows it in place of the prompt box: the whole question as its
+  title, then "Let it through to your agent?" with Yes selected, so Enter
+  is the approval; No or Esc (`cancelled`) refuse. tma polls the form's
+  state and deletes the form when the guest stops waiting (110 s, like
+  elicitation), so no stale question is left behind. opencode 2 also
+  declares form elicitation and shows it as the same dialog; the session
+  form is preferred (asked first) because it is bound to the shared
+  session rather than wherever opencode routes an MCP request, it can be
+  taken back (an unanswered elicitation stays on screen after the guest
+  was refused, and a yes then delivers nothing), and it carries no MCP
+  boilerplate. Elicitation remains the fallback when forms are missing.
+  Nothing shows notes: opencode 2's server has no route for TUI toasts or
+  the prompt box (`tui.toast.show` and `tui.prompt.append` are events only
+  the TUI raises, for its own plugins), so this surface never counts as
+  showing and auto mode asks for every guest prompt. Joins and leaves
+  reach the person only through other surfaces.
 - **pi**: done as a client of `tma mcp` (see [pi](#pi)): its extension
   answers elicitation forms with a pi dialog, so pi needs no surface here.
 - **Claude Code channels** deliver to the model, not the person, so they

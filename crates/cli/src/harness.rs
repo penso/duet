@@ -65,6 +65,16 @@ pub(crate) struct Found {
     pub(crate) args: Vec<String>,
 }
 
+impl Found {
+    /// A harness server, such as opencode 2's background service
+    /// (`opencode serve --service`): it starts MCP servers for every
+    /// client, with the environment of wherever it was started, so its
+    /// terminal pane is not the person's.
+    pub(crate) fn is_server(&self) -> bool {
+        self.harness == Harness::Opencode && self.args.iter().any(|arg| arg == "serve")
+    }
+}
+
 /// The harness running this process, if one is found.
 pub(crate) fn detect() -> Option<Found> {
     let mut pid = std::os::unix::process::parent_id();
@@ -160,6 +170,24 @@ mod tests {
         for program in ["cargo", "e2e-1234abcd", "nvim", "tma"] {
             assert!(!is_launcher(program), "{program}");
         }
+    }
+
+    #[test]
+    fn opencode_servers_are_not_the_persons_terminal() {
+        let found = |harness, args: &[&str]| Found {
+            harness,
+            pid: 1,
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        };
+        assert!(
+            found(
+                Harness::Opencode,
+                &["/x/opencode.exe", "serve", "--service"]
+            )
+            .is_server()
+        );
+        assert!(!found(Harness::Opencode, &["opencode", "/repo"]).is_server());
+        assert!(!found(Harness::Codex, &["codex", "serve"]).is_server());
     }
 
     #[test]

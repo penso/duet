@@ -6,6 +6,10 @@
 //! password to `<state>/opencode/service.json`; clients authenticate with
 //! HTTP basic auth as user `opencode`. The session is the one running now
 //! in this working directory, else the one updated last there.
+//!
+//! [`FormSurface`] asks the person in that session's own dialog.
+
+mod form;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -19,6 +23,8 @@ use crate::{
     sink::frame_guest_prompt,
     transcript::tool_title,
 };
+
+pub(crate) use form::FormSurface;
 
 const USER: &str = "opencode";
 const POLL: Duration = Duration::from_secs(1);
@@ -84,6 +90,69 @@ impl Opencode {
         })
     }
 
+    /// A client for `session` of the server at `url`, for tests.
+    #[cfg(test)]
+    pub(crate) fn at(url: &str, session: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            http: reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .build()?,
+            url: url.to_owned(),
+            password: SecretString::from(""),
+            session: session.to_owned(),
+        })
+    }
+
+    /// Whether this server takes forms (opencode 2 does): the session's
+    /// open forms, read and dropped.
+    async fn forms(&self) -> anyhow::Result<()> {
+        self.get(&format!("/api/session/{}/form", self.session), &[])
+            .await
+            .map(drop)
+    }
+
+    /// Show `form` in the session; its id.
+    async fn open_form(&self, form: &Value) -> anyhow::Result<String> {
+        let created: Value = self
+            .http
+            .post(format!("{}/api/session/{}/form", self.url, self.session))
+            .basic_auth(USER, Some(self.password.expose_secret()))
+            .json(form)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        created["data"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .context("opencode gave the form no id")
+    }
+
+    /// A form's `state`: pending, answered, or cancelled.
+    async fn form_state(&self, id: &str) -> anyhow::Result<Value> {
+        let form = self
+            .get(&format!("/api/session/{}/form/{id}", self.session), &[])
+            .await?;
+        Ok(form["data"]["state"].clone())
+    }
+
+    /// Take a form back; nothing happens once it is answered.
+    async fn close_form(&self, id: &str) {
+        let closed = self
+            .http
+            .delete(format!(
+                "{}/api/session/{}/form/{id}",
+                self.url, self.session
+            ))
+            .basic_auth(USER, Some(self.password.expose_secret()))
+            .send()
+            .await;
+        if let Err(error) = closed {
+            tracing::debug!(%error, "could not take the opencode form back");
+        }
+    }
+
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> anyhow::Result<Value> {
         let response = self
             .http
@@ -146,6 +215,15 @@ impl Opencode {
             .context("opencode refused the prompt")?;
         Ok(())
     }
+}
+
+/// Whether the client that started `tma mcp` is opencode 1, from its
+/// `clientInfo.version`: it has none of the server API above.
+pub(crate) fn is_v1(version: Option<&str>) -> bool {
+    let major = version
+        .and_then(|version| version.trim_start_matches('v').split('.').next())
+        .and_then(|major| major.parse::<u32>().ok());
+    major.is_some_and(|major| major < 2)
 }
 
 /// Only a service on this machine gets the password.
@@ -240,7 +318,7 @@ fn assistant(message: &Value, conversation: &mut Conversation) {
 mod tests {
     use super::*;
 
-    const FIXTURE: &str = include_str!("transcript/fixtures/opencode.json");
+    const FIXTURE: &str = include_str!("../transcript/fixtures/opencode.json");
 
     #[test]
     fn renders_an_opencode_session() -> serde_json::Result<()> {
@@ -281,6 +359,18 @@ mod tests {
         );
         assert_eq!(pick_session(&sessions, &json!({}), "/nowhere"), None);
         Ok(())
+    }
+
+    #[test]
+    fn tells_opencode_1_from_2() {
+        assert!(is_v1(Some("1.14.3")));
+        assert!(is_v1(Some("0.15.0")));
+        assert!(!is_v1(Some("2.2.5")));
+        assert!(!is_v1(Some("v2.4.2")));
+        // Unknown versions are tried as opencode 2, which falls back to the
+        // inbox when its server is not found.
+        assert!(!is_v1(None));
+        assert!(!is_v1(Some("dev")));
     }
 
     #[test]
