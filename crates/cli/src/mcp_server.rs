@@ -18,7 +18,7 @@ use tokio::{io::BufReader, sync::mpsc, task::JoinHandle};
 use crate::{
     Route, Transport, approve,
     audit::AuditLog,
-    catalog::{self, MAX_TTL_MINUTES},
+    catalog::{self, MAX_TTL_MINUTES, TmaCommand},
     channel,
     client_source::{self, Feed},
     elicit::Elicitation,
@@ -90,8 +90,10 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
         };
         let result = match request.method.as_str() {
             "initialize" => {
-                peer.set_client(Client::from_initialize(&request.params));
-                Ok(initialize(&request.params))
+                let client = Client::from_initialize(&request.params);
+                let reply = initialize(&request.params, client.command);
+                peer.set_client(client);
+                Ok(reply)
             },
             "ping" => Ok(json!({})),
             "logging/setLevel" => {
@@ -102,7 +104,7 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
             "prompts/list" => Ok(json!({ "prompts": catalog::prompts() })),
             "prompts/get" => {
                 let name = request.params["name"].as_str().unwrap_or_default();
-                catalog::prompt(name, &request.params["arguments"])
+                catalog::prompt(peer.client().command, name, &request.params["arguments"])
                     .ok_or_else(|| format!("unknown prompt `{name}`"))
             },
             "tools/call" => {
@@ -167,7 +169,7 @@ fn protocol_version(requested: Option<&str>) -> &'static str {
         .unwrap_or(PROTOCOL_VERSIONS[0])
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, command: TmaCommand) -> Value {
     let version = protocol_version(params.get("protocolVersion").and_then(Value::as_str));
     json!({
         "protocolVersion": version,
@@ -181,7 +183,7 @@ fn initialize(params: &Value) -> Value {
             "experimental": { (channel::CAPABILITY): {} },
         },
         "serverInfo": { "name": "tma", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": catalog::INSTRUCTIONS,
+        "instructions": catalog::instructions(command),
     })
 }
 
@@ -543,16 +545,32 @@ mod tests {
     #[test]
     fn a_channel_server_never_agrees_to_the_stateless_revision() {
         let version = |requested: &str| {
-            initialize(&json!({ "protocolVersion": requested }))["protocolVersion"].clone()
+            initialize(&json!({ "protocolVersion": requested }), TmaCommand::Slash)["protocolVersion"].clone()
         };
         assert_eq!(version("2025-11-25"), "2025-11-25");
         assert_eq!(version("2025-06-18"), "2025-06-18");
         assert_eq!(version("2026-07-28"), "2025-11-25");
         assert_eq!(version("1999-01-01"), "2025-11-25");
-        assert_eq!(initialize(&json!({}))["protocolVersion"], "2025-11-25");
         assert_eq!(
-            initialize(&json!({}))["capabilities"]["experimental"][channel::CAPABILITY],
+            initialize(&json!({}), TmaCommand::Slash)["protocolVersion"],
+            "2025-11-25"
+        );
+        assert_eq!(
+            initialize(&json!({}), TmaCommand::Slash)["capabilities"]["experimental"]
+                [channel::CAPABILITY],
             json!({})
         );
+    }
+
+    #[test]
+    fn codex_is_told_to_type_its_skill() {
+        let params = json!({ "clientInfo": { "name": "codex-mcp-client", "version": "0.171.0" } });
+        let command = Client::from_initialize(&params).command;
+        let instructions = initialize(&params, command)["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(instructions.contains("`$tma inbox`"), "{instructions}");
+        assert!(!instructions.contains("/tma"), "{instructions}");
     }
 }

@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use tma_protocol::visibility::Reach;
 
 use crate::{
+    catalog::TmaCommand,
     host::Answer,
     mcp_peer::{Peer, PeerError},
     surface::{Asked, Request, Surface},
@@ -139,13 +140,13 @@ impl Surface for Elicitation {
         let (peer, timeout, human_delay) = (self.peer.clone(), self.timeout, self.human_delay);
         let automatic = self.automatic.clone();
         let message = self.message(asked);
-        let (title, description) = after(&asked.request, self.inbox);
+        let (title, description) = after(&asked.request, self.inbox, self.peer.client().command);
         Box::pin(async move {
             let Some(message) = message else {
                 tracing::debug!("question too long to show whole in the harness dialog");
                 return Answer::Unavailable;
             };
-            let params = form(&message, title, description);
+            let params = form(&message, title, &description);
             for _ in 0..ATTEMPTS {
                 let started = Instant::now();
                 let reply = peer
@@ -162,16 +163,20 @@ impl Surface for Elicitation {
     }
 }
 
-/// What a yes does: the field's title and description.
-fn after(request: &Request, inbox: bool) -> (&'static str, &'static str) {
+/// What a yes does: the field's title and description, naming the inbox
+/// command as the person types it in their harness.
+fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, String) {
     const FROM: &str = "From a guest of your shared session, not from you.";
     match request {
-        Request::Mode(_) => ("Give the guest this mode", FROM),
+        Request::Mode(_) => ("Give the guest this mode", FROM.into()),
         Request::Input(_) if inbox => (
             "Put it in tma's inbox",
-            "From a guest, not from you. It waits there until your agent reads it (/tma inbox).",
+            format!(
+                "From a guest, not from you. It waits there until your agent reads it ({}).",
+                command.with("inbox")
+            ),
         ),
-        Request::Input(_) => ("Let it through to your agent", FROM),
+        Request::Input(_) => ("Let it through to your agent", FROM.into()),
     }
 }
 
@@ -320,6 +325,18 @@ mod tests {
             "{inbox}"
         );
         assert!(!inbox.contains("Let it through"), "{inbox}");
+
+        // In Codex the command is a skill, `$tma`.
+        let (surface, client) = inbox_elicitation(true, Duration::from_secs(5), true);
+        surface.peer.set_client(Client {
+            elicitation_form: true,
+            command: TmaCommand::Skill,
+            ..Client::default()
+        });
+        let (_, request) = ask_on(surface, client, &bob_asks("hi"), yes.clone()).await?;
+        let inbox = field(&request);
+        assert!(inbox.contains("($tma inbox)"), "{inbox}");
+        assert!(!inbox.contains("/tma"), "{inbox}");
 
         let (surface, client) = inbox_elicitation(true, Duration::from_secs(5), true);
         let mode = Asked {

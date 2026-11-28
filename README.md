@@ -146,7 +146,9 @@ minutes; in Codex, `$tma share`), or just say *"share this with
 Alex"*: the agent calls tma's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/tma status`,
 `/tma stop`, and `/tma inbox` do what they say; `/tma audit` shows who
-joined and every call guests made.
+joined and every call guests made. In Codex every one of these is `$tma`
+(`$tma inbox`, ...), and tma names them that way in its dialogs and in
+what it tells the agent.
 
 tma finds what to share by itself, first match wins, and `/tma status`
 says how guests read and write:
