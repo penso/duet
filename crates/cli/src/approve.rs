@@ -6,6 +6,10 @@ use std::{
     io::{IsTerminal, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,6 +40,9 @@ enum FromApprover {
     Answer { id: u64, answer: Answer },
     CycleMode,
 }
+
+/// Longest note shown: room for a whole "delivering for ..." note.
+const NOTE_LIMIT: usize = crate::host::REVIEW_LIMIT + 100;
 
 /// Keys this soon after a question appears are ignored, so a keystroke
 /// meant for something else cannot answer it.
@@ -72,13 +79,15 @@ fn owner_of_private_dir(dir: &Path) -> anyhow::Result<u32> {
 }
 
 /// Serve approvals on `path` until the questions channel closes. Questions
-/// asked while no `tma approve` is connected are answered `Unavailable`.
+/// asked while no `tma approve` is connected are answered `Unavailable`;
+/// `live` says whether one is, so the host knows the pane can show and ask.
 pub(crate) async fn serve(
     path: PathBuf,
     link: String,
     mut questions: mpsc::Receiver<Question>,
     mut notes: mpsc::Receiver<String>,
     events: mpsc::Sender<Event>,
+    live: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let dir = path.parent().context("socket path has no directory")?;
     let our_uid = owner_of_private_dir(dir)?;
@@ -114,6 +123,7 @@ pub(crate) async fn serve(
                     send(&mut write, &question).await;
                 }
                 client = Some((BufReader::new(read).lines(), write));
+                live.store(true, Ordering::Relaxed);
             },
             question = questions.recv() => {
                 let Some(Question { text, reply }) = question else { break };
@@ -145,6 +155,7 @@ pub(crate) async fn serve(
                 },
                 Ok(None) | Err(_) => {
                     client = None;
+                    live.store(false, Ordering::Relaxed);
                     for (_, (_, reply)) in std::mem::take(&mut waiting) {
                         let _ = reply.send(Answer::Unavailable);
                     }
@@ -152,6 +163,7 @@ pub(crate) async fn serve(
             },
         }
     }
+    live.store(false, Ordering::Relaxed);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(dir);
     Ok(())
@@ -217,7 +229,8 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
                             escaped(&text)
                         ))?;
                     },
-                    Ok(ToApprover::Note { text }) => say(&mut out, &format!("· {}", printable(&text, 300)))?,
+                    // Notes about delivered input are as long as a question.
+                    Ok(ToApprover::Note { text }) => say(&mut out, &format!("· {}", printable(&text, NOTE_LIMIT)))?,
                     Err(_) => {},
                 }
             },
@@ -286,7 +299,8 @@ mod tests {
         let (questions_tx, questions) = mpsc::channel(4);
         let (_notes_tx, notes) = mpsc::channel(4);
         let (events, _events_rx) = mpsc::channel(4);
-        let server = tokio::spawn(serve(path, "link".into(), questions, notes, events));
+        let live = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn(serve(path, "link".into(), questions, notes, events, live));
         let (reply, answer) = oneshot::channel();
         questions_tx
             .send(Question {
@@ -306,7 +320,15 @@ mod tests {
         let (questions_tx, questions) = mpsc::channel(4);
         let (_notes_tx, notes) = mpsc::channel(4);
         let (events, _events_rx) = mpsc::channel(4);
-        let server = tokio::spawn(serve(path.clone(), "link".into(), questions, notes, events));
+        let live = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn(serve(
+            path.clone(),
+            "link".into(),
+            questions,
+            notes,
+            events,
+            live.clone(),
+        ));
         let mut stream = loop {
             if let Ok(stream) = UnixStream::connect(&path).await {
                 break stream;
@@ -321,6 +343,7 @@ mod tests {
                 .await?
                 .is_some_and(|line| line.contains("hello"))
         );
+        assert!(live.load(Ordering::Relaxed), "a connected pane is live");
         let (reply, answer) = oneshot::channel();
         questions_tx
             .send(Question {

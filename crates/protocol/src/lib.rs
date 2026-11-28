@@ -5,6 +5,7 @@
 mod access;
 pub mod guest;
 mod keys;
+pub mod visibility;
 pub mod wire;
 
 pub use access::{Action, Decision, Input, Mode, UnknownMode, is_invisible};

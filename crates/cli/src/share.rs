@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     io::{IsTerminal, Read, Write},
     path::Path,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -16,10 +17,11 @@ use tma_protocol::{
 use tokio::sync::mpsc;
 
 use crate::{
-    host::{self, Event, Supervisor},
+    host::{self, Event},
     invite,
     overlay::{KeyAction, Overlay},
     sink::Sink,
+    surface::{ChannelSurface, Supervisor},
 };
 
 pub(crate) struct ShareArgs {
@@ -112,15 +114,14 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let (events_tx, events_rx) = mpsc::channel(QUEUE);
     let (questions_tx, mut questions_rx) = mpsc::channel(16);
     let (notes_tx, mut notes_rx) = mpsc::channel(16);
-    let supervisor = Supervisor {
-        // Without a keyboard nobody can answer: questions fail fast.
-        questions: if interactive {
-            questions_tx
-        } else {
-            mpsc::channel(1).0
-        },
-        notes: notes_tx,
-    };
+    // The bar over the agent shows and asks. Without a keyboard nobody is
+    // there: guests can read, but their input is refused.
+    let overlay_surface = ChannelSurface::new(
+        questions_tx,
+        notes_tx,
+        Arc::new(AtomicBool::new(interactive)),
+    );
+    let supervisor = Supervisor::new(vec![Arc::new(overlay_surface)]);
     let mut link_task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),

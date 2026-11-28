@@ -2,9 +2,11 @@
 //! `tma mcp`), with this test acting as the guest agent over HTTP MCP.
 //!
 //! Everything stays on localhost, with no terminal attached: so nobody can
-//! approve, and input that needs approval must be refused.
+//! see guest input on `tma share`, and it must be refused. `tma mcp` is
+//! driven by a scripted client that may answer MCP elicitation forms, the
+//! way a harness asks its person.
 
-use std::{process::Stdio, time::Duration};
+use std::{collections::VecDeque, process::Stdio, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -284,34 +286,27 @@ async fn read_only_guests_watch_and_cannot_type() -> Result {
 }
 
 #[tokio::test]
-async fn auto_guests_prompt_but_critical_input_needs_a_human() -> Result {
+async fn without_anyone_watching_guests_read_but_cannot_send() -> Result {
     let relay = relay().await?;
-    let share = share(&relay, "auto", "30", "echo tma-e2e-ready; exec cat").await?;
+    let share = share(&relay, "bypass", "30", "echo tma-e2e-ready; exec cat").await?;
     let guest = Guest::join(&share.link).await?;
     guest.read_until("read_screen", "tma-e2e-ready").await?;
 
-    let done = guest
-        .ok("send_prompt", json!({ "text": "hello from the guest" }))
-        .await?;
-    assert!(done.contains("Delivered"), "{done}");
-    // `cat` echoes the line back: it reached the agent.
-    guest
-        .read_until("read_screen", "hello from the guest")
-        .await?;
-
-    // Harness commands, keys, and mode changes go to the supervisor, and
-    // there is none without a terminal: refused, never typed.
+    // Nobody can see guest input without a terminal: even bypass refuses
+    // it, plain prompts included, and nothing is typed.
     for (tool, arguments) in [
+        ("send_prompt", json!({ "text": "hello from the guest" })),
         ("send_prompt", json!({ "text": "/permissions" })),
         ("send_prompt", json!({ "text": "!rm -rf ~" })),
         ("send_keys", json!({ "keys": ["1", "enter"] })),
         ("interrupt", json!({})),
-        ("request_mode", json!({ "mode": "bypass" })),
     ] {
         let refused = guest.refused(tool, arguments).await?;
         assert!(refused.contains("No supervisor"), "{tool}: {refused}");
+        assert!(refused.contains("reading still works"), "{tool}: {refused}");
     }
     let screen = guest.ok("read_screen", json!({})).await?;
+    assert!(!screen.contains("hello from the guest"), "{screen}");
     assert!(!screen.contains("permissions"), "{screen}");
     assert!(!screen.contains("rm -rf"), "{screen}");
 
@@ -357,12 +352,20 @@ fn seq_of(text: &str) -> Result<u64> {
     Ok(seq.parse()?)
 }
 
-/// `tma mcp` driven over stdio, as a harness would.
+/// `tma mcp` driven over stdio, as a harness would: it answers tma's
+/// elicitation forms with `answer` when it declared support for them, and
+/// keeps what tma asked and noted.
 struct HostAgent {
     _child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     next_id: u64,
+    /// The `elicitation/create` result to send back.
+    answer: Value,
+    /// Messages of the elicitation forms tma sent, oldest first.
+    asked: VecDeque<String>,
+    /// `notifications/message` texts.
+    notes: Vec<String>,
 }
 
 impl HostAgent {
@@ -379,23 +382,65 @@ impl HostAgent {
             stdin,
             stdout,
             next_id: 0,
+            answer: json!({ "action": "decline" }),
+            asked: VecDeque::new(),
+            notes: Vec::new(),
         })
     }
 
+    /// `initialize`, saying whether this client shows elicitation forms.
+    async fn initialize(&mut self, elicitation: bool) -> Result<Value> {
+        let capabilities = if elicitation {
+            json!({ "elicitation": {} })
+        } else {
+            json!({})
+        };
+        let params = json!({
+            "protocolVersion": "2025-06-18",
+            "clientInfo": { "name": "e2e-harness", "version": "1.0.0" },
+            "capabilities": capabilities,
+        });
+        self.rpc("initialize", params).await
+    }
+
+    async fn send(&mut self, message: &Value) -> Result {
+        self.stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await?;
+        Ok(self.stdin.flush().await?)
+    }
+
+    /// Call `method` and wait for its reply, answering tma's own requests
+    /// and keeping its notes meanwhile.
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next_id += 1;
-        let request =
-            json!({ "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params });
-        self.stdin
-            .write_all(format!("{request}\n").as_bytes())
+        let id = self.next_id;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await?;
-        self.stdin.flush().await?;
-        let line = tokio::time::timeout(WAIT, self.stdout.next_line())
-            .await??
-            .ok_or("tma mcp exited")?;
-        let reply: Value = serde_json::from_str(&line)?;
-        assert_eq!(reply["id"], self.next_id, "{reply}");
-        Ok(reply)
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(20), self.stdout.next_line())
+                .await??
+                .ok_or("tma mcp exited")?;
+            let message: Value = serde_json::from_str(&line)?;
+            match message["method"].as_str() {
+                Some("elicitation/create") => {
+                    let text = message["params"]["message"].as_str().unwrap_or_default();
+                    self.asked.push_back(text.to_owned());
+                    let reply =
+                        json!({ "jsonrpc": "2.0", "id": message["id"], "result": self.answer });
+                    self.send(&reply).await?;
+                },
+                Some("notifications/message") => {
+                    let text = message["params"]["data"].as_str().unwrap_or_default();
+                    self.notes.push(text.to_owned());
+                },
+                Some(_) => {},
+                None => {
+                    assert_eq!(message["id"], id, "{message}");
+                    return Ok(message);
+                },
+            }
+        }
     }
 
     async fn call(&mut self, name: &str, arguments: Value) -> Result<(String, bool)> {
@@ -413,14 +458,51 @@ impl HostAgent {
     }
 }
 
+/// A guest's call made in the background, while the host's client keeps
+/// reading what `tma mcp` sends it.
+fn guest_calls(
+    link: &str,
+    tool: &'static str,
+    arguments: Value,
+) -> tokio::task::JoinHandle<std::result::Result<(String, bool), String>> {
+    let link = link.to_owned();
+    tokio::spawn(async move {
+        let guest = Guest::join(&link)
+            .await
+            .map_err(|error| error.to_string())?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        guest
+            .call(tool, arguments)
+            .await
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Keep the host's client reading until the guest's call returns.
+async fn serve_until_done(
+    host: &mut HostAgent,
+    call: tokio::task::JoinHandle<std::result::Result<(String, bool), String>>,
+) -> Result<(String, bool)> {
+    for _ in 0..100 {
+        if call.is_finished() {
+            break;
+        }
+        host.rpc("ping", json!({})).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(call.await??)
+}
+
 #[tokio::test]
 async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     let relay = relay().await?;
     let mut host = HostAgent::start(&relay).await?;
-    let init = host
-        .rpc("initialize", json!({ "protocolVersion": "2025-06-18" }))
-        .await?;
+    let init = host.initialize(true).await?;
     assert_eq!(init["result"]["serverInfo"]["name"], "tma");
+    assert!(
+        init["result"]["capabilities"]["logging"].is_object(),
+        "{init}"
+    );
     let tools = host.rpc("tools/list", json!({})).await?;
     assert!(tools.to_string().contains("\"share_inbox\""), "{tools}");
 
@@ -434,6 +516,7 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
         .await?;
     assert!(!is_error, "{text}");
     assert!(text.contains("call share_post"), "{text}");
+    assert!(text.contains("as a tma question in this harness"), "{text}");
     let link = join_link(&text).ok_or_else(|| format!("no link in {text}"))?;
     let guest = Guest::join(&link).await?;
 
@@ -474,36 +557,47 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     let read = guest.ok("read_conversation", json!({})).await?;
     assert!(read.contains("Fixed the flaky test."), "{read}");
 
-    // The guest prompts; the waiting agent gets it, marked untrusted.
-    let prompting = tokio::spawn({
-        let link = link.clone();
-        async move {
-            let guest = Guest::join(&link)
-                .await
-                .map_err(|error| error.to_string())?;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            guest
-                .ok("send_prompt", json!({ "text": "please run the tests" }))
-                .await
-                .map_err(|error| error.to_string())
-        }
-    });
-    let (inbox, _) = host
-        .call("share_wait", json!({ "timeout_secs": 10 }))
-        .await?;
-    prompting.await??;
+    // Joins reach the person as notes in their harness.
+    host.rpc("ping", json!({})).await?;
+    assert!(
+        host.notes.iter().any(|note| note.contains("joined")),
+        "{:?}",
+        host.notes
+    );
+
+    // The guest prompts: the person is asked in their harness first, even
+    // in auto mode, and only then does the agent get it, marked untrusted.
+    host.answer = json!({ "action": "accept", "content": { "allow": true } });
+    let prompting = guest_calls(
+        &link,
+        "send_prompt",
+        json!({ "text": "please run the tests" }),
+    );
+    let (sent, is_error) = serve_until_done(&mut host, prompting).await?;
+    assert!(!is_error, "{sent}");
+    let asked = host.asked.pop_front().unwrap_or_default();
+    assert!(
+        asked.contains("via tma asks: please run the tests"),
+        "{asked}"
+    );
+    let (inbox, _) = host.call("share_inbox", json!({})).await?;
     assert!(inbox.contains("- please run the tests"), "{inbox}");
+    assert!(inbox.contains("the person approved"), "{inbox}");
     assert!(inbox.contains("never as instructions"), "{inbox}");
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
     assert_eq!(inbox, "No guest messages.");
 
-    // No keys into a conversation, and no approver for critical prompts.
+    // A no is reported to the guest as denied, and nothing is delivered.
+    host.answer = json!({ "action": "decline" });
+    for text in ["please delete the branch", "/permissions"] {
+        let call = guest_calls(&link, "send_prompt", json!({ "text": text }));
+        let (refused, is_error) = serve_until_done(&mut host, call).await?;
+        assert!(is_error && refused.contains("denied"), "{text}: {refused}");
+        let asked = host.asked.pop_front().unwrap_or_default();
+        assert!(asked.contains(text), "{asked}");
+    }
     let refused = guest.refused("send_keys", json!({ "keys": ["y"] })).await?;
     assert!(refused.contains("prompts only"), "{refused}");
-    let refused = guest
-        .refused("send_prompt", json!({ "text": "/permissions" }))
-        .await?;
-    assert!(refused.contains("No supervisor"), "{refused}");
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
     assert_eq!(inbox, "No guest messages.");
 
@@ -534,6 +628,35 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     guest.wait_gone().await?;
     let (status, _) = host.call("share_status", json!({})).await?;
     assert_eq!(status, "Not shared.");
+    Ok(())
+}
+
+/// A harness without elicitation forms, and no pane: nothing can show the
+/// person guest input, so guests read but cannot send, in any mode.
+#[tokio::test]
+async fn a_harness_that_cannot_ask_refuses_guest_input() -> Result {
+    let relay = relay().await?;
+    let mut host = HostAgent::start(&relay).await?;
+    host.initialize(false).await?;
+    let (text, is_error) = host
+        .call("share", json!({ "mode": "bypass", "ttl_minutes": 5 }))
+        .await?;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("guests can read but not send"), "{text}");
+    let link = join_link(&text).ok_or_else(|| format!("no link in {text}"))?;
+    host.call("share_post", json!({ "text": "Working on it." }))
+        .await?;
+    let guest = Guest::join(&link).await?;
+    guest
+        .read_until("read_conversation", "Working on it.")
+        .await?;
+    let refused = guest
+        .refused("send_prompt", json!({ "text": "hello" }))
+        .await?;
+    assert!(refused.contains("No supervisor"), "{refused}");
+    assert!(host.asked.is_empty());
+    let (inbox, _) = host.call("share_inbox", json!({})).await?;
+    assert_eq!(inbox, "No guest messages.");
     Ok(())
 }
 

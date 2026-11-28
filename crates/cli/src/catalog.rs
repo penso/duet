@@ -33,7 +33,8 @@ pub(crate) fn tools() -> Value {
                         "type": "string",
                         "enum": ["read-only", "ask", "auto", "bypass"],
                         "description": "What guests may do: read-only (default) watches; ask needs \
-                            approval for every input; auto lets plain prompts through.",
+                            approval for every input; auto lets plain prompts through once the user has \
+                            seen them. Nothing reaches this session unless the user saw it.",
                     },
                     "ttl_minutes": {
                         "type": "integer",
@@ -104,8 +105,9 @@ pub(crate) fn tools() -> Value {
         },
         {
             "name": "share_inbox",
-            "description": "Messages guests sent, when the share cannot deliver them into this \
-                session directly. Check it while sharing, and when the user asks what guests said.",
+            "description": "Guest messages the user approved, when the share cannot deliver \
+                them into this session directly. Check it while sharing, and when the user asks \
+                what guests said.",
             "inputSchema": no_args,
         },
         {

@@ -10,8 +10,8 @@
 //!    - Codex: its live rollout JSONL; prompts go to the inbox;
 //!    - opencode: its session through opencode's local server, which also
 //!      takes the prompts;
-//! 4. anything else: an inbox the agent reads with `share_inbox`, and a
-//!    conversation the agent writes with `share_post`.
+//! 4. anything else: an inbox of approved prompts the agent reads with
+//!    `share_inbox`, and a conversation the agent writes with `share_post`.
 //!
 //! A harness whose session cannot be found falls through to the next step.
 
@@ -223,10 +223,10 @@ pub(crate) fn harness_plan(found: &harness::Found) -> String {
             "guest prompts through tma's channel"
         },
         Harness::ClaudeCode => {
-            "guest prompts wait in share_inbox (start Claude Code with \
+            "approved guest prompts wait in share_inbox (start Claude Code with \
              `--dangerously-load-development-channels server:tma` to take them directly)"
         },
-        Harness::Codex => "guest prompts wait in share_inbox",
+        Harness::Codex => "approved guest prompts wait in share_inbox",
         Harness::Opencode => "guest prompts queued into the session",
     };
     let reads = match found.harness {
