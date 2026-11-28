@@ -403,6 +403,7 @@ impl Link {
                 self.conn.send(&HostMessage::ListGuests).await?;
             },
             Event::Kick(guest) => {
+                self.rights.forget(&guest);
                 self.kicked.insert(guest.clone());
                 self.conn.send(&HostMessage::Kick { guest }).await?;
             },
@@ -522,6 +523,9 @@ impl Link {
                     GuestChange::Renamed => "renamed itself",
                     GuestChange::Left => "left",
                 };
+                if change == GuestChange::Left {
+                    self.rights.forget(&guest.id);
+                }
                 supervisor.note(format!("{who} {what}"));
             },
             RelayMessage::Guests { guests } => {

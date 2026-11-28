@@ -565,7 +565,11 @@ still holds.
 a limit left out is none. A prompt counts when the host takes it up,
 before anyone approves it, so a budget also bounds how often the person
 is asked; refused input counts nothing. Characters are counted over all a
-guest's prompts. Requests from relays without guest ids share one count.
+guest's prompts. Keys are charged for what they type: their characters,
+and a prompt when they press Enter, so `send_keys` cannot type a prompt
+past the budget. Requests from relays without guest ids share one count,
+and so do new ids once 64 guests are counted (ids come from the untrusted
+relay); a guest that leaves or is kicked is forgotten.
 Budgets are per connection: a guest that reconnects joins as a new guest,
 with a new id and a fresh budget (the host is told it joined). To keep
 someone to a budget, lock the share once they are in (`share_lock`).
@@ -586,16 +590,18 @@ rules of 256 bytes. Each is a string (named `deny-1`, `allow-1`, ...) or
   `have`, `can`, `could`, `would`, `will`, and `please` are left out, since
   "do the refactor" and "could you delete it?" are edit requests, and a
   second sentence (`.`, `;`, `!`, `&`, `|`, a line or paragraph separator)
-  is refused. Keys and interrupts are refused. A heuristic, advisory only:
+  is refused, as is any control character. Keys and interrupts are refused. A heuristic, advisory only:
   the person still sees what passes.
 - An allow list, when set, refuses input that matches none of it.
 
 Rules see what an input types: a prompt's text, or the characters keys
 type (Enter as a line break), without the invisible characters a terminal
 does not draw, so a zero-width space cannot split a word a rule looks for.
-Keys that edit or recall text (Backspace, arrows) leave on the line
-something other than what they type, so while deny or allow rules are set
-they are refused as `no-editing-keys`.
+Keys that edit, recall, or complete text (Backspace, arrows, Tab, Escape)
+and control characters (other than a line break, in prompts and key
+characters alike) leave on the line something other than what was typed,
+so while deny or allow rules are set they are refused as
+`no-editing-keys`: rules check exactly the text the terminal receives.
 They see each input alone: rules are a tripwire, not a sandbox, and the
 visibility rule still holds for everything they let through.
 

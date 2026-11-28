@@ -51,7 +51,6 @@ struct Active {
     inbox: Option<Inbox>,
     /// The conversation an inbox share shows, written with `share_post`.
     posts: String,
-    mode: Mode,
     ttl: Duration,
     link: String,
     audit: AuditLog,
@@ -221,7 +220,12 @@ async fn call(
             if let Some(share) = active.as_ref() {
                 return ok(format!(
                     "Already shared.\n{}",
-                    invite::banner(&share.label, share.mode, share.ttl, &share.link)
+                    invite::banner(
+                        &share.label,
+                        share.rights.share_mode(),
+                        share.ttl,
+                        &share.link
+                    )
                 ));
             }
             let arguments = params
@@ -236,7 +240,12 @@ async fn call(
                 Ok(share) => {
                     let text = format!(
                         "{}\nShared: {}.\n{}\nGive the user this block to send.{}",
-                        invite::banner(&share.label, share.mode, share.ttl, &share.link),
+                        invite::banner(
+                            &share.label,
+                            share.rights.share_mode(),
+                            share.ttl,
+                            &share.link
+                        ),
                         share.about,
                         share.approvals,
                         match (share.kind, share.inbox.is_some()) {
@@ -506,7 +515,6 @@ async fn create(
         approvals: approvals(source.kind, source.takes_input, elicits, pane),
         inbox: source.inbox(),
         posts: String::new(),
-        mode,
         ttl,
         link: join_link,
         audit,

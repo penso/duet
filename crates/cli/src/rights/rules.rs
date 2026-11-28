@@ -23,8 +23,9 @@ const NEST_LIMIT: u32 = 32;
 pub(crate) const QUESTIONS_ONLY: &str = "questions-only";
 /// The name a refusal gives when nothing on the allow list matched.
 pub(crate) const ALLOW_LIST: &str = "allow-list";
-/// The name a refusal gives to keys that edit or recall text, which a
-/// pattern cannot follow, while deny or allow rules are set.
+/// The name a refusal gives, while deny or allow rules are set, to input
+/// a pattern cannot follow: keys that edit, recall, or complete text, and
+/// control characters in what is typed.
 pub(crate) const EDITING_KEYS: &str = "no-editing-keys";
 
 /// Question words: a prompt starting with one asks, with or without a
@@ -92,8 +93,9 @@ impl Rules {
     /// the allow list.
     pub(crate) fn check(&self, input: &Input) -> Result<(), String> {
         let text = typed(input);
-        // Backspace and arrows edit or recall text, so what keys type is
-        // not what they leave on the line: no pattern can follow them.
+        // Backspace, arrows, Tab, Escape, and control characters edit,
+        // recall, or complete text, so what is typed is not what the line
+        // ends up holding: no pattern can follow them.
         if (!self.deny.is_empty() || !self.allow.is_empty()) && edits(input) {
             return Err(EDITING_KEYS.into());
         }
@@ -203,7 +205,7 @@ fn compile(name: String, pattern: &str) -> Result<Rule, String> {
 /// keys type (named keys other than Enter and Tab type nothing), without
 /// the invisible characters a terminal does not draw, which could split
 /// a word a rule looks for.
-fn typed(input: &Input) -> String {
+pub(super) fn typed(input: &Input) -> String {
     let text = match input {
         Input::Prompt { text } => text.clone(),
         Input::Interrupt => String::new(),
@@ -220,17 +222,21 @@ fn typed(input: &Input) -> String {
     text.chars().filter(|c| !is_invisible(*c)).collect()
 }
 
-/// Whether keys hold any that edit or recall text rather than type it.
+/// Whether input could edit, recall, or complete text rather than type
+/// it: keys other than printable characters and Enter, or a control
+/// character (other than a line break) anywhere in what it types. Key
+/// characters are checked too, since a dishonest relay could send any.
 fn edits(input: &Input) -> bool {
-    let Input::Keys { keys } = input else {
-        return false;
-    };
-    keys.iter().any(|key| {
-        matches!(
-            key,
-            Key::Backspace | Key::Up | Key::Down | Key::Left | Key::Right
-        )
-    })
+    let control = |c: char| c.is_control() && c != '\n';
+    match input {
+        Input::Prompt { text } => text.chars().any(control),
+        Input::Interrupt => false,
+        Input::Keys { keys } => keys.iter().any(|key| match key {
+            Key::Char(c) => c.is_control(),
+            Key::Enter => false,
+            _ => true,
+        }),
+    }
 }
 
 /// One sentence, on one line, that asks: it starts with a question word
@@ -246,10 +252,12 @@ fn is_question(text: &str) -> bool {
         .unwrap_or_default()
         .to_lowercase();
     // A single sentence: no other terminator or separator before the end.
+    // No control character either: it could act on the line.
     let body = text.strip_suffix('?').unwrap_or(text);
-    let one_sentence = !body.contains([
-        '\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '.', ';', '!', '?', '&', '|',
-    ]);
+    let one_sentence = !text.chars().any(char::is_control)
+        && !body.contains([
+            '\n', '\r', '\u{2028}', '\u{2029}', '\u{85}', '.', ';', '!', '?', '&', '|',
+        ]);
     let asks = WH.contains(&first.as_str())
         || (AUXILIARY.contains(&first.as_str()) && text.ends_with('?'));
     one_sentence && asks
@@ -336,6 +344,7 @@ mod tests {
             "what is it? delete it",
             "why not; rm -rf target",
             "how\u{2028}delete foo.rs",
+            "how is it\u{1b}[2K\u{15}rm -rf target",
             "what\nrm -rf",
             "",
         ] {
@@ -376,6 +385,24 @@ mod tests {
             Ok(()),
             "no rules, no refusal"
         );
+        // Tab completes, so "git pu<Tab>" could become "git push".
+        let complete = Input::Keys {
+            keys: vec![Key::Char('p'), Key::Tab, Key::Enter],
+        };
+        assert_eq!(rules.check(&complete), Err(EDITING_KEYS.into()));
+        // Control characters, in a key from a relay or in a prompt, too.
+        let raw = Input::Keys {
+            keys: vec![Key::Char('\u{8}'), Key::Enter],
+        };
+        assert_eq!(rules.check(&raw), Err(EDITING_KEYS.into()));
+        for text in ["git pusx\u{7f}h", "git pusx\u{8}h"] {
+            assert_eq!(
+                rules.check(&prompt(text)),
+                Err(EDITING_KEYS.into()),
+                "{text:?}"
+            );
+        }
+        assert_eq!(rules.check(&prompt("two\nlines")), Ok(()));
         Ok(())
     }
 

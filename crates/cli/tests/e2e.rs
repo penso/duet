@@ -679,7 +679,9 @@ async fn guests_get_their_own_rights_budgets_and_rules() -> Result {
         )
         .await?;
     assert!(!is_error, "{granted}");
+    // The dialog wraps to the terminal's width, whatever runs the test.
     let asked = host.asked.pop_front().unwrap_or_default();
+    let asked = asked.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         asked.contains("your agent wants tma to give guest e2e-guest (g1) mode ask for 5 min"),
         "{asked}"

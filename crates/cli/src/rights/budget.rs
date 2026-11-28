@@ -9,7 +9,7 @@ use std::{
 
 use serde::Deserialize;
 use tma_protocol::{
-    Input,
+    Input, Key,
     wire::{Budget as Kind, Refusal},
 };
 
@@ -126,11 +126,21 @@ impl Usage {
     /// Charge a prompt against the budget, or refuse it, charging nothing.
     /// Charged when the host takes it up, before anyone approves it: the
     /// budget bounds how often the person is asked, not only what passes.
+    /// Keys are charged for what they type: their characters, and a
+    /// prompt when they press Enter, since that submits one.
     pub(crate) fn charge(&mut self, budget: &Budget, input: &Input) -> Result<(), Refusal> {
-        let Input::Prompt { text } = input else {
-            return Ok(());
+        let (prompts, chars) = match input {
+            Input::Prompt { text } => (1, text.chars().count() as u64),
+            Input::Keys { keys } => {
+                let typed = super::rules::typed(input);
+                let submits = keys.contains(&Key::Enter);
+                let chars = typed.chars().filter(|c| *c != '\n').count() as u64;
+                (u32::from(submits), chars)
+            },
+            Input::Interrupt => return Ok(()),
         };
         if let Some(limit) = budget.max_prompts
+            && prompts > 0
             && self.prompts >= limit
         {
             return Err(Refusal::Budget {
@@ -138,7 +148,6 @@ impl Usage {
                 limit: limit.into(),
             });
         }
-        let chars = text.chars().count() as u64;
         if let Some(limit) = budget.max_prompt_chars
             && self.chars + chars > u64::from(limit)
         {
@@ -147,7 +156,7 @@ impl Usage {
                 limit: limit.into(),
             });
         }
-        self.prompts += 1;
+        self.prompts += prompts;
         self.chars += chars;
         Ok(())
     }
@@ -224,6 +233,41 @@ mod tests {
             usage.remaining(&budget, now),
             "0 of 2 prompts left, 0 of 10 prompt characters left"
         );
+    }
+
+    #[test]
+    fn keys_are_charged_for_what_they_type() {
+        let budget = Budget {
+            max_prompts: Some(1),
+            max_prompt_chars: Some(6),
+            requests_per_minute: None,
+        };
+        let mut usage = Usage::default();
+        let keys = |text: &str, enter: bool| {
+            let mut keys: Vec<Key> = text.chars().map(Key::Char).collect();
+            if enter {
+                keys.push(Key::Enter);
+            }
+            Input::Keys { keys }
+        };
+        assert_eq!(usage.charge(&budget, &keys("ab", false)), Ok(()));
+        assert_eq!(usage.charge(&budget, &keys("cd", true)), Ok(()), "a prompt");
+        // Prompts are used up: typing one with keys and Enter is refused.
+        assert_eq!(
+            usage.charge(&budget, &keys("x", true)),
+            Err(Refusal::Budget {
+                budget: Kind::Prompts,
+                limit: 1
+            })
+        );
+        assert_eq!(
+            usage.charge(&budget, &keys("xyz", false)),
+            Err(Refusal::Budget {
+                budget: Kind::PromptChars,
+                limit: 6
+            })
+        );
+        assert_eq!(usage.charge(&budget, &keys("xy", false)), Ok(()));
     }
 
     #[test]

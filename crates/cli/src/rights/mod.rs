@@ -31,6 +31,12 @@ use tma_protocol::{
 /// such requests share one.
 const ANONYMOUS: &str = "";
 
+/// Guests whose use a share counts apart, at most. Ids come from the
+/// relay, which is untrusted: past this, unknown ids share the anonymous
+/// count, so a flood of ids cannot grow memory or get fresh budgets.
+/// Guests that leave or are kicked are forgotten, and a relay holds 16.
+const MAX_COUNTED: usize = 64;
+
 /// A mode a guest has of its own.
 #[derive(Clone, Copy, Debug)]
 struct Lease {
@@ -57,6 +63,21 @@ pub(crate) struct Rights(Arc<Mutex<State>>);
 
 fn key(guest: Option<&Guest>) -> &str {
     guest.map_or(ANONYMOUS, |guest| guest.id.as_str())
+}
+
+impl State {
+    /// The guest's count: its own, or the anonymous one once
+    /// [`MAX_COUNTED`] guests are counted.
+    fn usage(&mut self, guest: Option<&Guest>) -> (&mut Usage, Budget) {
+        let budget = self.budget;
+        let mut key = key(guest);
+        // One place is kept for the anonymous count itself.
+        if key != ANONYMOUS && !self.usage.contains_key(key) && self.usage.len() >= MAX_COUNTED - 1
+        {
+            key = ANONYMOUS;
+        }
+        (self.usage.entry(key.to_owned()).or_default(), budget)
+    }
 }
 
 impl Rights {
@@ -131,6 +152,14 @@ impl Rights {
         above
     }
 
+    /// A guest left or was kicked: its id never comes back, so its mode
+    /// and count go.
+    pub(crate) fn forget(&self, id: &str) {
+        let mut state = self.lock();
+        state.own.remove(id);
+        state.usage.remove(id);
+    }
+
     /// Put a guest back on the share's mode. Returns whether it had one.
     pub(crate) fn clear(&self, id: &str) -> bool {
         self.lock().own.remove(id).is_some()
@@ -149,12 +178,8 @@ impl Rights {
     /// Count one request the host handles against the guest's rate.
     pub(crate) fn request(&self, guest: Option<&Guest>, now: Instant) -> Result<(), Over> {
         let mut state = self.lock();
-        let budget = state.budget;
-        state
-            .usage
-            .entry(key(guest).to_owned())
-            .or_default()
-            .request(&budget, now)
+        let (usage, budget) = state.usage(guest);
+        usage.request(&budget, now)
     }
 
     /// Check guest input against the rules, then charge it to the guest's
@@ -165,12 +190,8 @@ impl Rights {
             .rules
             .check(input)
             .map_err(|rule| Refusal::Rule { rule })?;
-        let budget = state.budget;
-        state
-            .usage
-            .entry(key(guest).to_owned())
-            .or_default()
-            .charge(&budget, input)
+        let (usage, budget) = state.usage(guest);
+        usage.charge(&budget, input)
     }
 
     pub(crate) fn budget(&self) -> Budget {
@@ -392,6 +413,27 @@ mod tests {
             rights.request(None, now).is_err(),
             "anonymous guests share one"
         );
+    }
+
+    #[test]
+    fn counts_are_bounded_and_forgotten() {
+        let rights = Rights::new(Mode::Auto);
+        rights.set_budget(Budget {
+            requests_per_minute: Some(1),
+            ..Budget::default()
+        });
+        let now = Instant::now();
+        for n in 0..MAX_COUNTED + 10 {
+            let _ = rights.request(Some(&guest(&format!("g{n}"))), now);
+        }
+        assert_eq!(rights.lock().usage.len(), MAX_COUNTED);
+        // Past the cap, new ids share one count: the second is refused.
+        let late = guest("g9999");
+        assert!(rights.request(Some(&late), now).is_err());
+        rights.grant("g1", Mode::Bypass, None, now);
+        rights.forget("g1");
+        assert_eq!(rights.mode_of(Some(&guest("g1")), now), Mode::Auto);
+        assert_eq!(rights.lock().usage.len(), MAX_COUNTED - 1);
     }
 
     #[test]
