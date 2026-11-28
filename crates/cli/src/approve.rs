@@ -29,9 +29,20 @@ use crate::{
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ToApprover {
-    Hello { link: String },
-    Question { id: u64, text: String },
-    Note { text: String },
+    Hello {
+        link: String,
+    },
+    Question {
+        id: u64,
+        text: String,
+    },
+    /// Answered elsewhere (the host page): no longer asked here.
+    Withdrawn {
+        id: u64,
+    },
+    Note {
+        text: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -43,6 +54,9 @@ enum FromApprover {
 
 /// Longest note shown: room for a whole "delivering for ..." note.
 const NOTE_LIMIT: usize = crate::host::REVIEW_LIMIT + 100;
+
+/// How often questions answered elsewhere are taken off the pane.
+const PRUNE_EVERY: Duration = Duration::from_millis(500);
 
 /// Keys this soon after a question appears are ignored, so a keystroke
 /// meant for something else cannot answer it.
@@ -101,6 +115,7 @@ pub(crate) async fn serve(
     // Open questions, in order, with the exact text the supervisor sees.
     let mut waiting: BTreeMap<u64, (String, oneshot::Sender<Answer>)> = BTreeMap::new();
     let mut next_id = 0_u64;
+    let mut prune = tokio::time::interval(PRUNE_EVERY);
     loop {
         let line = async {
             match client.as_mut() {
@@ -124,6 +139,19 @@ pub(crate) async fn serve(
                 }
                 client = Some((BufReader::new(read).lines(), write));
                 live.store(true, Ordering::Relaxed);
+            },
+            _ = prune.tick() => {
+                let withdrawn: Vec<u64> = waiting
+                    .iter()
+                    .filter(|(_, (_, reply))| reply.is_closed())
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in withdrawn {
+                    waiting.remove(&id);
+                    if let Some((_, write)) = client.as_mut() {
+                        send(write, &ToApprover::Withdrawn { id }).await;
+                    }
+                }
             },
             question = questions.recv() => {
                 let Some(Question { text, reply }) = question else { break };
@@ -234,6 +262,15 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
                             // long to review, and this is printable ASCII.
                             escaped(&text)
                         ))?;
+                    },
+                    Ok(ToApprover::Withdrawn { id }) => {
+                        if let Some(index) = open.iter().position(|open| *open == id) {
+                            open.remove(index);
+                            if index == 0 {
+                                shown_at = Instant::now();
+                            }
+                            say(&mut out, "  → answered elsewhere")?;
+                        }
                     },
                     // Notes about delivered input are as long as a question.
                     Ok(ToApprover::Note { text }) => say(&mut out, &format!("· {}", printable(&text, NOTE_LIMIT)))?,

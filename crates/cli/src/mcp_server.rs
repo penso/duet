@@ -56,7 +56,7 @@ struct Active {
     /// An owner-only file holding the private host page's link. The link
     /// itself never goes in a tool reply: guests may read this agent's
     /// conversation or screen.
-    host_link_file: Option<std::path::PathBuf>,
+    host_link_file: Option<invite::HostPageFile>,
     audit: AuditLog,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -400,7 +400,7 @@ async fn create(
     let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();
     let host_link_file = match &link.host_link {
-        Some(host_link) => Some(invite::save_host_page(host_link)?),
+        Some(host_link) => Some(invite::HostPageFile::save(host_link)?),
         None => None,
     };
     let audit = link.audit.clone();
@@ -413,9 +413,6 @@ async fn create(
     // all, guest input is refused.
     let mut surfaces: Vec<Arc<dyn Surface>> = Vec::new();
     if source.takes_input {
-        // The host page asks first while open: the person went there to
-        // answer.
-        surfaces.extend(link.page_surface());
         if let Sink::Opencode(session) = &source.sink {
             surfaces.push(Arc::new(FormSurface::new(session.clone()).await));
         }
@@ -461,7 +458,10 @@ async fn create(
         None => false,
     };
     source.start_feed(events_tx.clone());
-    let supervisor = Supervisor::new(surfaces);
+    // The host page, while open, is asked alongside the others; never for
+    // a source that cannot show guest input at all.
+    let page = link.page_surface().filter(|_| source.takes_input);
+    let supervisor = Supervisor::new(surfaces).with_companion(page);
     let task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),
@@ -490,7 +490,8 @@ async fn create(
 fn host_link_note(share: &Active) -> String {
     share
         .host_link_file
-        .as_deref()
+        .as_ref()
+        .map(invite::HostPageFile::path)
         .map_or_else(String::new, |path| {
             format!(
                 "\n\nThe user's private host page (watch and approve guests from any browser or \

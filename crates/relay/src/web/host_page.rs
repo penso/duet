@@ -169,7 +169,8 @@ pub(crate) struct AnswerBody {
     allow: bool,
 }
 
-/// A posted body, read only after the link was authenticated. Only JSON
+/// A posted body (bounded by the relay's body limit), parsed only after the
+/// link was authenticated. Only JSON
 /// is taken, so a cross-site form, which cannot send it, cannot post.
 fn body<T: DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<T, StatusCode> {
     let json = headers

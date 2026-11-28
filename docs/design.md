@@ -463,7 +463,8 @@ the HTML (the label, the agent instructions) is escaped.
   `RelayMessage::Opened { host_path }` (older hosts and relays: none). The
   host token is 128 bits, separate from the guest token, stored hashed,
   compared in constant time, never logged; a guest token (or anything
-  else) answers 404 there, authentication before the body is read. It ends
+  else) answers 404 there; posted bodies are bounded by the relay's body
+  limit and parsed only after authentication. It ends
   with the share, or for good when the page posts `revoke`. `tma share`
   prints it on its own stderr, before the agent starts and outside the
   shared PTY; `tma mcp` never puts it in a tool reply (guests may read the
@@ -480,15 +481,26 @@ them as its own keys, except bypass, which it refuses from the page with a
 note: input unasked is granted only on this machine, never through a link
 that could leak), and
 `PagePresence { open }`. The page closes its stream while hidden, so
-"open" means in front of someone; at most 4 pages per session. While open,
-it is asked before every other surface, since the person went there to
-answer; hidden, the next surface asks. An answer within 0.6 s of the
+"open" means in front of someone (keep-alive comments every 4 s free a
+closed page's slot quickly); at most 4 pages per session, and a refused
+page retries with backoff while its link still answers. While open, it is
+the supervisor's companion (`Supervisor::with_companion`): asked alongside
+the first surface that can ask, never instead of it, so a page left open
+on another device takes nothing from the terminal. The first answer other
+than "nobody there" wins; the other question is withdrawn (`PageForget`;
+the bar and the approve pane drop a question whose asker is gone; an
+opencode form is deleted; an elicitation dialog stays, and its yes then
+delivers nothing). An answer within 0.6 s of the
 question is ignored, and the page arms its buttons after 0.6 s too. A
 delivery note counts as shown only when a visible page confirms it drew it
 (3 s). The page is served by the relay, so a malicious relay could answer
 in the person's place: the host page extends to approvals the trust the
-person already gives that relay with the session. End-to-end shares have
-no host page.
+person already gives that relay with the session. So it can be turned
+off: `--no-host-page` on `tma share` and `tma mcp`, `TMA_NO_HOST_PAGE`, or
+`host_page = false` in the config file; the host then asks for none
+(`Open { host_page: false }`) and the relay mints no host token. Bypass is
+never granted from the page either way. End-to-end shares have no host
+page.
 
 ## Guest MCP tools
 

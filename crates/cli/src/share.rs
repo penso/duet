@@ -21,7 +21,7 @@ use crate::{
     invite,
     overlay::{KeyAction, Overlay},
     sink::Sink,
-    surface::{ChannelSurface, Supervisor, Surface},
+    surface::{ChannelSurface, Supervisor},
 };
 
 pub(crate) struct ShareArgs {
@@ -124,13 +124,9 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         notes_tx,
         Arc::new(AtomicBool::new(interactive)),
     );
-    // The host page asks first while open: the person went there to answer.
-    let surfaces = link
-        .page_surface()
-        .into_iter()
-        .chain([Arc::new(overlay_surface) as Arc<dyn Surface>])
-        .collect();
-    let supervisor = Supervisor::new(surfaces);
+    // The host page, while open, is asked alongside the bar.
+    let supervisor =
+        Supervisor::new(vec![Arc::new(overlay_surface)]).with_companion(link.page_surface());
     let mut link_task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),

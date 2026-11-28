@@ -126,11 +126,18 @@ reply names an owner-only file holding it instead.
 Open it on your phone to see each guest request in full, who sent it and
 when, with **Allow** and **Deny**; the guest list with **Remove**; close
 the share to newcomers; and change the guests' mode (except to bypass,
-which only your terminal can grant). While the page is in
-front of you it is asked first; hide it and your terminal asks again. Its
-token is separate from the guest link, ends with the share, and the page
-can revoke it. The page is served by the relay, so it trusts the relay as
-the shared session does; `--via sheprd` shares have no host page.
+which only your terminal can grant). While the page is in front of you,
+each request is asked there **and** where you would be asked anyway (the
+terminal bar, the approve pane, your harness's dialog): the first answer
+wins and the other question goes away, so a tab left open elsewhere takes
+nothing from you. Its token is separate from the guest link, ends with the
+share, and the page can revoke it.
+
+The page is served by the relay, so a relay you do not trust could answer
+there in your place. To keep every approval on your machine, turn it off
+with `--no-host-page` (for `tma share` and `tma mcp`), `TMA_NO_HOST_PAGE=1`,
+or `host_page = false` in `~/.config/tma/config.toml`. `--via sheprd`
+shares never have one.
 
 ### End-to-end encrypted, through Sheprd's relays
 

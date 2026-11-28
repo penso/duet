@@ -137,6 +137,17 @@ impl Overlay {
 
     /// Drop an expired note, and show the next one waiting.
     pub(crate) fn tick(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        // A question answered elsewhere (the host page) is withdrawn.
+        let front = self.questions.front().map(|q| q.text.clone());
+        let before = self.questions.len();
+        self.questions
+            .retain(|question| !question.reply.is_closed());
+        if self.questions.len() != before {
+            if self.questions.front().map(|q| q.text.clone()) != front {
+                self.shown_at = (!self.questions.is_empty()).then(Instant::now);
+            }
+            self.draw(out)?;
+        }
         if self
             .note
             .as_ref()
@@ -340,6 +351,27 @@ mod tests {
         assert_eq!(
             overlay.key(&mut out, b"x")?,
             KeyAction::Forward(b"x".to_vec())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_question_answered_elsewhere_leaves_the_bar() -> Result<(), Box<dyn std::error::Error>> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        let answer = question(&mut overlay, &mut out)?;
+        overlay.tick(&mut out)?;
+        assert_eq!(
+            overlay.key(&mut out, b"x")?,
+            KeyAction::Nothing,
+            "still asked"
+        );
+        drop(answer);
+        overlay.tick(&mut out)?;
+        assert_eq!(
+            overlay.key(&mut out, b"x")?,
+            KeyAction::Forward(b"x".to_vec()),
+            "the keyboard is the agent's again"
         );
         Ok(())
     }

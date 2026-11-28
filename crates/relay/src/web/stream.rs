@@ -11,6 +11,9 @@ use tokio::sync::watch;
 /// and a kicked or revoked page notices.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// How often an idle stream sends a comment.
+const KEEP_ALIVE: Duration = Duration::from_secs(4);
+
 /// After a change, let a burst of output settle, so a redraw is one event.
 const SETTLE: Duration = Duration::from_millis(200);
 
@@ -85,5 +88,7 @@ where
             Some((Ok(event), (state, wakes, step, phase)))
         },
     );
-    Sse::new(events).keep_alive(KeepAlive::default())
+    // Frequent comments, so a page that went away frees its slot (and the
+    // host stops counting it) within seconds.
+    Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
 }

@@ -127,17 +127,33 @@ pub(crate) trait Surface: Send + Sync {
 #[derive(Clone, Default)]
 pub(crate) struct Supervisor {
     surfaces: Vec<Arc<dyn Surface>>,
+    /// A surface asked alongside the others, not instead of them: the host
+    /// page, which the person may have left open on another device.
+    companion: Option<Arc<dyn Surface>>,
 }
 
 impl Supervisor {
     pub(crate) fn new(surfaces: Vec<Arc<dyn Surface>>) -> Self {
-        Self { surfaces }
+        Self {
+            surfaces,
+            companion: None,
+        }
+    }
+
+    /// Also ask `companion` whenever it can ask: the first real answer
+    /// wins, and the other question is withdrawn.
+    pub(crate) fn with_companion(mut self, companion: Option<Arc<dyn Surface>>) -> Self {
+        self.companion = companion;
+        self
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Arc<dyn Surface>> {
+        self.surfaces.iter().chain(self.companion.iter())
     }
 
     /// What the surfaces can do together, now.
     pub(crate) fn reach(&self) -> Reach {
-        self.surfaces
-            .iter()
+        self.all()
             .map(|surface| surface.reach())
             .fold(Reach::default(), |all, one| Reach {
                 shows: all.shows || one.shows,
@@ -148,7 +164,7 @@ impl Supervisor {
     /// A note for every surface: joins, leaves, mode changes.
     pub(crate) fn note(&self, text: impl Into<String>) {
         let text = text.into();
-        for surface in &self.surfaces {
+        for surface in self.all() {
             surface.show(&text);
         }
     }
@@ -157,20 +173,48 @@ impl Supervisor {
     /// showed it whole.
     pub(crate) async fn show(&self, text: &str) -> bool {
         let mut shown = false;
-        for surface in self.surfaces.iter().filter(|s| s.reach().shows) {
+        for surface in self.all().filter(|s| s.reach().shows) {
             shown |= surface.show_input(text).await;
         }
         shown
     }
 
-    /// Ask on the first surface that can ask this question whole;
-    /// `Unavailable` if none can. The question is sent before this returns,
-    /// so questions keep their order.
+    /// Ask on the first surface that can ask this question whole, and on
+    /// the companion too when it can; `Unavailable` if none can. The first
+    /// answer that is not `Unavailable` wins, and dropping the other
+    /// question withdraws it. Questions are sent before this returns, so
+    /// they keep their order.
     pub(crate) fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
-        match self.surfaces.iter().find(|s| s.can_ask(asked)) {
-            Some(surface) => surface.ask(asked),
-            None => Box::pin(async { Answer::Unavailable }),
+        let first = self
+            .surfaces
+            .iter()
+            .find(|s| s.can_ask(asked))
+            .map(|s| s.ask(asked));
+        let companion = self
+            .companion
+            .as_ref()
+            .filter(|s| s.can_ask(asked))
+            .map(|s| s.ask(asked));
+        match (first, companion) {
+            (Some(one), Some(other)) => Box::pin(first_answer(one, other)),
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => Box::pin(async { Answer::Unavailable }),
         }
+    }
+}
+
+/// The first of two answers from someone; the loser is dropped.
+async fn first_answer(
+    one: BoxFuture<'static, Answer>,
+    other: BoxFuture<'static, Answer>,
+) -> Answer {
+    use futures_util::future::{Either, select};
+    let (answer, rest) = match select(one, other).await {
+        Either::Left((answer, rest)) | Either::Right((answer, rest)) => (answer, rest),
+    };
+    match answer {
+        Answer::Unavailable => rest.await,
+        answer => answer,
     }
 }
 

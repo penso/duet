@@ -267,6 +267,7 @@
     source = new EventSource(`${base}/events`);
     source.addEventListener('state', (event) => {
       setStatus('Live');
+      backoff = 1000;
       try {
         render(JSON.parse(event.data));
       } catch (error) {
@@ -276,11 +277,38 @@
     source.addEventListener('end', (event) => end(String(event.data)));
     source.addEventListener('error', () => {
       if (source && source.readyState === EventSource.CLOSED) {
-        end('Disconnected: the share ended or this link no longer works.');
+        disconnect();
+        recover();
       } else {
         setStatus('Reconnecting…');
       }
     });
+  }
+
+  // The stream was refused: the link is gone, or the relay was busy (too
+  // many pages open at once, say). Ask the page itself which, and retry
+  // with a growing pause while the link still answers.
+  let backoff = 1000;
+  async function recover() {
+    let status = 0;
+    try {
+      const response = await fetch(base, {
+        cache: 'no-store',
+        credentials: 'omit',
+        headers: { Accept: 'text/html' },
+        referrerPolicy: 'no-referrer',
+      });
+      status = response.status;
+    } catch (error) {
+      status = 0;
+    }
+    if (status === 404 || status === 403) {
+      end('Disconnected: the share ended or this link no longer works.');
+      return;
+    }
+    setStatus(`Reconnecting in ${Math.round(backoff / 1000)} s…`);
+    setTimeout(connect, backoff);
+    backoff = Math.min(backoff * 2, 15000);
   }
 
   if (role === 'host') setupHost();

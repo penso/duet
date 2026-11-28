@@ -104,8 +104,10 @@ pub(crate) enum Event {
 /// Where a share's guests reach it.
 #[derive(Clone, Debug)]
 pub(crate) enum Via {
-    /// A tma relay at this URL, which sees the session in plain text.
-    Relay(String),
+    /// A tma relay, which sees the session in plain text. With
+    /// `host_page`, it also serves the person's private host page, and so
+    /// can answer guest requests in their place.
+    Relay { url: String, host_page: bool },
     /// Sheprd's relays, end to end encrypted: these endpoints, or Sheprd's
     /// own list when there are none.
     Sheprd(Vec<String>),
@@ -145,8 +147,8 @@ pub(crate) async fn open(
     label: &str,
     view: View,
 ) -> anyhow::Result<Link> {
-    let relay = match via {
-        Via::Relay(relay) => relay.trim_end_matches('/'),
+    let (relay, host_page) = match via {
+        Via::Relay { url, host_page } => (url.trim_end_matches('/'), *host_page),
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
             let opened = tma_relay::local::open(mode, ttl, size, label, view);
@@ -174,7 +176,7 @@ pub(crate) async fn open(
         size,
         label: label.to_owned(),
         view,
-        host_page: true,
+        host_page,
     };
     send(&mut socket, &open).await?;
     let (join_path, host_path) = match socket.next().await {
@@ -286,8 +288,8 @@ async fn send(socket: &mut Socket, message: &HostMessage) -> anyhow::Result<()> 
 }
 
 impl Link {
-    /// The host page as a surface, when the relay serves one. Put it first:
-    /// while open, the person chose to answer there.
+    /// The host page as a surface, when the relay serves one: the
+    /// supervisor's companion, asked alongside the other surfaces.
     pub(crate) fn page_surface(&self) -> Option<Arc<dyn Surface>> {
         self.page
             .as_ref()

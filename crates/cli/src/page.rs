@@ -4,8 +4,10 @@
 //!
 //! It is a [`Surface`] while a page is open and in front of someone (the
 //! page closes its stream when hidden, and the relay reports
-//! `PagePresence`). It asks before any other surface then: the person
-//! opened it to answer there. Questions carry the whole request, escaped
+//! `PagePresence`). It is the supervisor's companion: asked alongside the
+//! terminal or the harness's dialog, never instead of them, so a page left
+//! open elsewhere takes nothing away; the first answer wins and the other
+//! question is withdrawn. Questions carry the whole request, escaped
 //! as everywhere else; an answer within [`ARM_AFTER`] of the question is
 //! ignored, like keys that early in the approval bar, and only the answer
 //! to a question still open counts. A delivery note counts as shown only
@@ -121,6 +123,19 @@ impl Page {
     }
 }
 
+/// A question on the page, taken off it when dropped.
+struct OpenQuestion {
+    page: Page,
+    id: u64,
+}
+
+impl Drop for OpenQuestion {
+    fn drop(&mut self) {
+        self.page.waiting().asks.remove(&self.id);
+        self.page.send(HostMessage::PageForget { id: self.id });
+    }
+}
+
 impl Surface for Page {
     fn reach(&self) -> Reach {
         let open = self.0.open.load(Ordering::Relaxed);
@@ -177,19 +192,21 @@ impl Surface for Page {
             who: asked.who.clone(),
             text,
         });
-        let page = self.clone();
+        // Answered, given up, or answered elsewhere first: either way, off
+        // the page when this future ends or is dropped.
+        let open = OpenQuestion {
+            page: self.clone(),
+            id,
+        };
         Box::pin(async move {
-            let answer = match sent {
-                true => match tokio::time::timeout(ASK_TIMEOUT, answer).await {
-                    Ok(Ok(answer)) => answer,
-                    _ => Answer::Unavailable,
-                },
-                false => Answer::Unavailable,
-            };
-            page.waiting().asks.remove(&id);
-            // Answered or given up: either way, off the page.
-            page.send(HostMessage::PageForget { id });
-            answer
+            let _open = open;
+            if !sent {
+                return Answer::Unavailable;
+            }
+            match tokio::time::timeout(ASK_TIMEOUT, answer).await {
+                Ok(Ok(answer)) => answer,
+                _ => Answer::Unavailable,
+            }
         })
     }
 }
@@ -199,7 +216,7 @@ mod tests {
     use tma_protocol::{Input, Mode};
 
     use super::*;
-    use crate::surface::Request;
+    use crate::surface::{Request, Supervisor, tests::live_channel};
 
     fn asked() -> Asked {
         Asked {
@@ -294,6 +311,95 @@ mod tests {
         tokio::time::pause();
         let unseen = page.show_input("delivering again");
         assert!(!unseen.await, "a note nobody drew was not shown");
+        Ok(())
+    }
+
+    /// A supervisor with a live terminal bar and an open host page.
+    fn both() -> (
+        Supervisor,
+        Page,
+        mpsc::Receiver<HostMessage>,
+        mpsc::Receiver<crate::host::Question>,
+    ) {
+        let (page, out) = Page::new();
+        page.set_open(true);
+        let (bar, asked, _notes, _live) = live_channel();
+        let companion: Arc<dyn Surface> = Arc::new(page.clone());
+        let supervisor = Supervisor::new(vec![bar]).with_companion(Some(companion));
+        (supervisor, page, out, asked)
+    }
+
+    #[tokio::test]
+    async fn the_terminal_still_asks_and_answers_while_the_page_is_open() -> anyhow::Result<()> {
+        let (supervisor, _page, mut out, mut bar) = both();
+        let answer = supervisor.ask(&asked());
+        let Some(HostMessage::PageAsk { id, .. }) = out.recv().await else {
+            anyhow::bail!("the page was not asked");
+        };
+        let question = bar.try_recv()?;
+        assert!(question.text.contains("run <the> tests"));
+        let _ = question.reply.send(Answer::Once);
+        assert_eq!(answer.await, Answer::Once);
+        assert!(
+            matches!(out.recv().await, Some(HostMessage::PageForget { id: gone }) if gone == id),
+            "answered in the terminal, so taken off the page"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_page_answering_first_withdraws_the_terminal_question() -> anyhow::Result<()> {
+        let (supervisor, page, mut out, mut bar) = both();
+        let answer = tokio::spawn(supervisor.ask(&asked()));
+        let Some(HostMessage::PageAsk { id, .. }) = out.recv().await else {
+            anyhow::bail!("the page was not asked");
+        };
+        let question = bar
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no bar question"))?;
+        tokio::time::sleep(ARM_AFTER).await;
+        page.answered(id, false);
+        assert_eq!(answer.await?, Answer::Deny);
+        assert!(
+            question.reply.is_closed(),
+            "the bar drops it on its next tick"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_page_that_goes_away_leaves_the_question_to_the_terminal() -> anyhow::Result<()> {
+        let (supervisor, page, mut out, mut bar) = both();
+        let answer = tokio::spawn(supervisor.ask(&asked()));
+        let _ = out.recv().await;
+        // The phone locks: the page never answers, the terminal still can.
+        page.set_open(false);
+        let question = bar
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no bar question"))?;
+        let _ = question.reply.send(Answer::Deny);
+        assert_eq!(answer.await?, Answer::Deny);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nobody_at_the_terminal_leaves_the_page_to_answer() -> anyhow::Result<()> {
+        let (supervisor, page, mut out, mut bar) = both();
+        let answer = tokio::spawn(supervisor.ask(&asked()));
+        let Some(HostMessage::PageAsk { id, .. }) = out.recv().await else {
+            anyhow::bail!("the page was not asked");
+        };
+        // The approve pane closed: its question ends as nobody there.
+        let question = bar
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no bar question"))?;
+        let _ = question.reply.send(Answer::Unavailable);
+        tokio::time::sleep(ARM_AFTER).await;
+        page.answered(id, true);
+        assert_eq!(answer.await?, Answer::Once);
         Ok(())
     }
 
