@@ -132,16 +132,21 @@ impl Usage {
         let (prompts, chars) = match input {
             Input::Prompt { text } => (1, text.chars().count() as u64),
             Input::Keys { keys } => {
+                // Every Enter submits a prompt, and so does a line break
+                // sent as a character (a relay could send one).
+                let submits = keys
+                    .iter()
+                    .filter(|key| matches!(key, Key::Enter | Key::Char('\r' | '\n')))
+                    .count();
                 let typed = super::rules::typed(input);
-                let submits = keys.contains(&Key::Enter);
-                let chars = typed.chars().filter(|c| *c != '\n').count() as u64;
-                (u32::from(submits), chars)
+                let chars = typed.chars().filter(|c| !matches!(c, '\r' | '\n')).count() as u64;
+                (u32::try_from(submits).unwrap_or(u32::MAX), chars)
             },
             Input::Interrupt => return Ok(()),
         };
         if let Some(limit) = budget.max_prompts
             && prompts > 0
-            && self.prompts >= limit
+            && self.prompts.saturating_add(prompts) > limit
         {
             return Err(Refusal::Budget {
                 budget: Kind::Prompts,
@@ -156,7 +161,7 @@ impl Usage {
                 limit: limit.into(),
             });
         }
-        self.prompts += prompts;
+        self.prompts = self.prompts.saturating_add(prompts);
         self.chars += chars;
         Ok(())
     }
@@ -268,6 +273,33 @@ mod tests {
             })
         );
         assert_eq!(usage.charge(&budget, &keys("xy", false)), Ok(()));
+        // Several submits in one input are several prompts.
+        let budget = Budget {
+            max_prompts: Some(2),
+            ..Budget::default()
+        };
+        let mut usage = Usage::default();
+        let three = Input::Keys {
+            keys: vec![Key::Char('a'), Key::Enter, Key::Char('\r'), Key::Enter],
+        };
+        assert_eq!(
+            usage.charge(&budget, &three),
+            Err(Refusal::Budget {
+                budget: Kind::Prompts,
+                limit: 2
+            })
+        );
+        let two = Input::Keys {
+            keys: vec![Key::Char('a'), Key::Enter, Key::Char('b'), Key::Enter],
+        };
+        assert_eq!(usage.charge(&budget, &two), Ok(()));
+        assert_eq!(
+            usage.charge(&budget, &keys("c", true)),
+            Err(Refusal::Budget {
+                budget: Kind::Prompts,
+                limit: 2
+            })
+        );
     }
 
     #[test]
