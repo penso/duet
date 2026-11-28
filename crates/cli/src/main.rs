@@ -1,5 +1,6 @@
 mod approve;
 mod catalog;
+mod doctor;
 mod host;
 mod inbox;
 mod install;
@@ -21,9 +22,12 @@ use tokio::net::TcpListener;
 
 const DEFAULT_RELAY: &str = "http://127.0.0.1:7878";
 
+/// `tma --version`: the package version and the commit it was built from.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TMA_GIT_COMMIT"), ")");
+
 /// Share a live agent session with humans and other agents.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -66,6 +70,12 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check the relay, the harnesses tma is installed in, and what
+    /// `tma mcp` would share from this terminal.
+    Doctor {
+        #[arg(long, env = "TMA_RELAY", default_value = DEFAULT_RELAY)]
+        relay: String,
+    },
     /// Answer guest requests for a share started by `tma mcp`.
     Approve {
         #[arg(long)]
@@ -107,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
             relay,
             dry_run,
         } => install::run(&harnesses, relay.as_deref(), dry_run),
+        Command::Doctor { relay } => doctor::run(&relay).await,
         Command::Approve { socket } => approve::client(&socket).await,
         Command::Relay { listen, public_url } => {
             tracing_subscriber::fmt()

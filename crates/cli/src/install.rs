@@ -19,7 +19,7 @@ pub(crate) enum Harness {
     Opencode,
 }
 
-const ALL: [Harness; 4] = [
+pub(crate) const ALL: [Harness; 4] = [
     Harness::Claude,
     Harness::Codex,
     Harness::Gemini,
@@ -27,7 +27,7 @@ const ALL: [Harness; 4] = [
 ];
 
 impl Harness {
-    fn program(self) -> &'static str {
+    pub(crate) fn program(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -97,7 +97,7 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
 }
 
 /// Where a harness keeps the user's slash commands, and the file for `/tma`.
-fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String)> {
+pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String)> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let markdown = |hint: bool| {
@@ -206,7 +206,7 @@ fn opencode(exe: &str, relay: Option<&str>, dry_run: bool) -> anyhow::Result<()>
     Ok(())
 }
 
-fn opencode_config() -> anyhow::Result<PathBuf> {
+pub(crate) fn opencode_config() -> anyhow::Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME") {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
@@ -214,7 +214,7 @@ fn opencode_config() -> anyhow::Result<PathBuf> {
     Ok(base.join("opencode").join("opencode.json"))
 }
 
-fn find_in_path(program: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(program: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())

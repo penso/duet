@@ -141,6 +141,20 @@ async fn connect(relay: &str) -> anyhow::Result<Socket> {
     bail!("started a local relay on {listen}, but it did not answer")
 }
 
+/// Check that a relay answers on its host WebSocket, without opening a
+/// session or starting a local relay.
+pub(crate) async fn probe(relay: &str) -> anyhow::Result<()> {
+    let ws_url = websocket_url(relay.trim_end_matches('/'))?;
+    let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await?;
+    let _ = socket.close(None).await;
+    Ok(())
+}
+
+/// Whether a relay URL is one `tma share` and `tma mcp` start on demand.
+pub(crate) fn starts_on_demand(relay: &str) -> bool {
+    loopback_listen_address(relay.trim_end_matches('/')).is_some()
+}
+
 /// `host:port` for an `http://` relay on this machine.
 fn loopback_listen_address(relay: &str) -> Option<String> {
     let rest = relay.strip_prefix("http://")?;
