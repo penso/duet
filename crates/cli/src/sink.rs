@@ -22,7 +22,8 @@ pub(crate) enum Sink {
     Channel(Channel),
     /// An opencode session, through its server: prompts only.
     Opencode(Opencode),
-    /// Messages the agent reads itself: prompts only.
+    /// Approved messages the agent reads itself, for harnesses that cannot
+    /// take prompts: prompts only. Never a way around approval.
     Inbox(Inbox),
 }
 
@@ -55,7 +56,10 @@ impl Sink {
             Self::Sheprd(_) => "sent to this Sheprd chat as prompts",
             Self::Channel(_) => "pushed into this Claude Code session as tma channel messages",
             Self::Opencode(_) => "queued into this opencode session as prompts",
-            Self::Inbox(_) => "kept in share_inbox until you read it (share_wait waits for it)",
+            Self::Inbox(_) => {
+                "kept in share_inbox once the user approves it, until you read it (share_wait \
+                 waits for it)"
+            },
         }
     }
 

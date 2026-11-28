@@ -141,11 +141,14 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    `notifications/claude/channel` events when its command line loads
    `server:tma` with `--dangerously-load-development-channels` or
    `--channels` (version 2.1.80 or later; events are never acknowledged,
-   so tma does not guess). Otherwise they wait in `share_inbox`. Prompts
-   are prefixed with a note saying they come from a guest.
+   so tma does not guess). Otherwise, once approved, they wait in
+   `share_inbox`. Prompts are prefixed with a note saying they come from a
+   guest. Every one of these is a delivery path only: the person sees or
+   approves the prompt first (see [Visibility](#visibility)).
 4. It returns the join link and paste block to the agent, which gives them to
    the user.
-5. Approvals for guest input open in a side pane (`tma approve`, split
+5. Approvals for guest input appear in the harness itself when it supports
+   MCP elicitation forms, and in a side pane (`tma approve`, split
    automatically in tmux or Herdr), because `tma` does not own the agent's
    terminal there.
 
@@ -166,8 +169,11 @@ Shift-Tab in Claude Code). Only critical input interrupts the human.
 |-------------|---------|----------------|
 | `read-only` | denied  | denied         |
 | `ask`       | ask     | ask            |
-| `auto`      | allowed | ask            |
-| `bypass`    | allowed | allowed        |
+| `auto`      | shown   | ask            |
+| `bypass`    | shown   | shown          |
+
+"Shown" is delivered after a note on a surface that shows without asking,
+else asked; with no surface at all, refused (see [Visibility](#visibility)).
 
 Critical input (`Input::is_critical`):
 
@@ -192,9 +198,10 @@ kept running behind it; the keyboard belongs to tma until it is answered:
 tma > guest wants to press keys '1' enter | y once | n deny | r end share
 ```
 
-Shares started by `tma mcp` show the same prompt in a `tma approve` pane
-opened below the agent. With no approver connected, guest input that needs
-approval is refused, never let through.
+Shares started by `tma mcp` ask in the harness's own dialog when it has
+one, and show the same prompt in a `tma approve` pane opened below the
+agent. With nobody able to see it, guest input is refused, never let
+through.
 
 Requests queue; the guest's MCP call blocks until answered or two minutes
 pass. Ctrl-] m (or `m` in the approve pane) cycles the guests' mode;
@@ -210,6 +217,94 @@ ignored, so typing meant for the agent cannot approve by accident.
 
 The host re-checks every guest request against its own mode: the relay's
 check only refuses early, so a malicious relay cannot type into the host.
+
+## Visibility
+
+**Rule: a guest's input never reaches the host's agent unless the host
+person saw it first, on a surface of their own.** If tma has no way to show
+it, guests can read but not send. There is no silent path: the inbox is
+only where approved prompts wait for a harness that cannot take them.
+
+### Policy
+
+`tma_protocol::Mode::decide` says whether input needs an answer;
+`tma_protocol::visibility::gate` then takes that decision and the host's
+`Reach` (can something show without asking? can something ask?) and says
+what happens: `NotAllowed`, `NoSurface` (refused as `NoSupervisor`),
+`Show` (show a "delivering for ..." note, then deliver), or `Ask`. Both are
+pure and tested as one table, mode by mode.
+
+| Mode      | Nothing | Shows only | Asks only | Both |
+|-----------|---------|------------|-----------|------|
+| read-only | refused | refused    | refused   | refused |
+| ask       | refused | refused    | ask       | ask  |
+| auto, prompt | refused | show    | ask       | show |
+| auto, critical | refused | refused | ask     | ask  |
+| bypass    | refused | show       | ask       | show |
+
+Reach is checked per request. Showing counts only when the surface
+confirms it showed the note whole (`Surface::show_input`): the approve pane
+once the line is written to a connected pane; the `tma share` bar only when
+no question or other delivery note holds it and the note fits the window,
+and then the note stays its full five seconds, other notes waiting behind it
+and a question drawn below it rather than over it. A note not confirmed (a
+full queue, a pane gone, a busy bar) turns into a question, or a refusal
+with nothing to ask. Denials and timeouts reach the
+guest as `Denied` and `NoSupervisor`. Joins, renames, leaves, mode changes,
+and guest messages are notes on every surface. A Sheprd chat is its own
+surface: Sheprd asks for every guest prompt as part of delivering it (see
+[Sheprd chats](#sheprd-chats)).
+
+### Surfaces
+
+A surface (`crates/cli/src/surface.rs`) is where the person sees guest
+activity: `reach()`, `show(note)`, and `ask(question) -> Answer`. The
+`Supervisor` holds a share's surfaces, notes go to all, and questions go to
+the first that can ask.
+
+| Surface | Shows | Asks | Where |
+|---------|-------|------|-------|
+| `tma share` bar | yes | yes | interactive terminals only |
+| `tma approve` pane | while connected | while connected | `tma mcp` in tmux or Herdr |
+| MCP elicitation (`elicit.rs`) | no | if the client declared form elicitation | `tma mcp` in any harness |
+
+The elicitation surface sends `elicitation/create` with the whole question
+("guest Bob (codex, g2) via tma asks: <prompt>", escaped like the approval
+bar, never cut: input too long to review is refused before anything is
+asked) and a one-field form (`allow`, boolean). Accept is a yes unless
+`allow` is false; decline and cancel are a no; no answer within 110 s (under
+the relay's two minutes) or an error means nobody was there. Notes go out as
+`notifications/message` (level `notice`, logger `tma`, following
+`logging/setLevel`); clients may only log those, so this surface never
+counts as showing and auto mode asks there. A question already open when its
+guest is kicked stays in the dialog, but a yes then delivers nothing.
+
+### Two-way MCP
+
+`tma mcp` is a JSON-RPC peer (`crates/cli/src/mcp_peer.rs`), not only a
+server: one writer task owns stdout; a reader task hands responses to the
+request waiting for them by id (tma's ids are strings, `tma-N`) and passes
+everything else to the request loop, so answers to tma's questions arrive
+while a tool call such as `share_wait` blocks. `initialize` records the
+client's name, version, and elicitation support. The server declares
+`logging` for its notes.
+
+### Extension points
+
+Harness-specific surfaces implement `Surface` and are added in
+`mcp_server::create`, before the approve pane, so the person is asked where
+they already are:
+
+- **opencode**: a toast shows (`shows: true`), its prompt box asks;
+  both through opencode's local server, next to `opencode.rs`.
+- **pi**: a pi extension that shows and answers tma's questions.
+- **Claude Code channels** deliver to the model, not the person, so they
+  stay a sink and never a surface; Claude Code's elicitation dialog is the
+  surface there.
+
+A surface must report `reach` honestly (`shows` only if the person sees the
+note without acting), take text already safe to print and show it whole or
+answer `Unavailable`, and answer within the relay's two minutes.
 
 ## Guest MCP tools
 
@@ -243,9 +338,11 @@ one wake. At most 8 guests wait per session; more are refused, not queued.
 `session_info`, the MCP instructions, and the invite page tell guests to
 wait instead of sleeping.
 
-On the host side, `tma mcp`'s `share_wait` waits (same limits) for guest
-messages in an inbox share. The stdio server handles one call at a time,
-so other `share_*` calls wait until it returns.
+On the host side, `tma mcp`'s `share_wait` waits (same limits) for
+approved guest messages in an inbox share. The stdio server handles one
+call at a time, so other `share_*` calls wait until it returns; its own
+questions to the client are answered meanwhile (see
+[Two-way MCP](#two-way-mcp)).
 
 ## Guests
 
@@ -429,8 +526,10 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 - CI (`.github/workflows/ci.yml`) runs fmt, clippy, and tests on macOS and
   Linux for every PR and `main`. The tests include an end-to-end run of the
   real binary: relay, `tma share` on a plain command with no terminal (so
-  nobody can approve and critical input must be refused), and `tma mcp`
-  driven over stdio, with the test as the guest over HTTP MCP.
+  nobody can see guest input and all of it must be refused), and `tma mcp`
+  driven over stdio by a scripted client that accepts or declines
+  elicitation forms, or does not support them, with the test as the guest
+  over HTTP MCP.
 - A `v*` tag builds macOS and Linux binaries (arm64 and x86_64) into a
   draft release with checksums; a human publishes it. `install.sh` and a
   Homebrew formula template (`packaging/`) install from published releases.

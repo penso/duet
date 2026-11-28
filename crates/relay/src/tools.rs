@@ -355,7 +355,10 @@ async fn wait(
         Ok(Ok(Outcome::NotAllowed)) => error("Not allowed in the host's current mode.".into()),
         Ok(Ok(Outcome::Denied)) => error("The supervisor denied it.".into()),
         Ok(Ok(Outcome::NoSupervisor)) => error(
-            "No supervisor is watching to approve it; ask the host to open `tma approve`.".into(),
+            "No supervisor can see guest input on the host right now, so it was refused: \
+             reading still works. The host needs `tma approve` open, or a harness that shows \
+             tma's questions."
+                .into(),
         ),
         Ok(Ok(Outcome::Failed)) => error("The host could not deliver it.".into()),
         Ok(Ok(Outcome::Unsupported)) => {

@@ -1,8 +1,10 @@
 //! The host's link to the relay, shared by `tma share` and `tma mcp`.
 //!
 //! The host is the authority on what guests may do: every request from the
-//! relay is checked against the host's own mode, and anything that needs a
-//! human goes to the supervisor (the overlay or the `tma approve` pane).
+//! relay is checked against the host's own mode, then against what the
+//! host's surfaces can show (`tma_protocol::visibility`): nothing reaches
+//! the agent unless the person saw it first, on the overlay, the
+//! `tma approve` pane, or their harness's own dialog (`surface`).
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -11,6 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Action, Decision, Input, Mode,
     guest::{Guest, GuestStatus},
+    visibility::{self, Gate},
     wire::{
         GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage, TermSize, View,
     },
@@ -30,6 +33,7 @@ use crate::{
     e2e,
     guests::{self, Kicked},
     sink::Sink,
+    surface::{Asked, Request, Supervisor},
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -55,6 +59,20 @@ pub(crate) struct Question {
     pub(crate) reply: oneshot::Sender<Answer>,
 }
 
+/// A note for a channel surface, safe to print. With `shown`, the surface
+/// answers whether it really showed it whole: guest input the mode allows
+/// is delivered only on a yes.
+pub(crate) struct Note {
+    pub(crate) text: String,
+    pub(crate) shown: Option<oneshot::Sender<bool>>,
+}
+
+impl Note {
+    pub(crate) fn plain(text: String) -> Self {
+        Self { text, shown: None }
+    }
+}
+
 /// Things the local side and spawned tasks tell the link.
 pub(crate) enum Event {
     Output(Vec<u8>),
@@ -78,12 +96,6 @@ pub(crate) enum Event {
     /// Close the share to new guests, or open it again.
     Lock(bool),
     Stop,
-}
-
-/// The channels a link reports to.
-pub(crate) struct Supervisor {
-    pub(crate) questions: mpsc::Sender<Question>,
-    pub(crate) notes: mpsc::Sender<String>,
 }
 
 /// Where a share's guests reach it.
@@ -112,7 +124,7 @@ pub(crate) struct Link {
 struct Route {
     sink: Sink,
     events: mpsc::Sender<Event>,
-    questions: mpsc::Sender<Question>,
+    supervisor: Supervisor,
     kicked: Kicked,
 }
 
@@ -278,7 +290,7 @@ impl Link {
                         self.on_relay(message, &events_tx, &sink, &supervisor).await?;
                     },
                     None => {
-                        let _ = supervisor.notes.try_send(self.conn.ended().into());
+                        supervisor.note(self.conn.ended());
                         break;
                     },
                 },
@@ -291,9 +303,7 @@ impl Link {
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
         self.mode = mode;
         self.conn.send(&HostMessage::SetMode { mode }).await?;
-        let _ = supervisor
-            .notes
-            .try_send(format!("guests are now in mode {mode}"));
+        supervisor.note(format!("guests are now in mode {mode}"));
         Ok(())
     }
 
@@ -353,7 +363,7 @@ impl Link {
                 } else {
                     "the share is open to new guests again"
                 };
-                let _ = supervisor.notes.try_send(note.into());
+                supervisor.note(note);
             },
             Event::Stop => return Ok(false),
         }
@@ -386,7 +396,7 @@ impl Link {
                 let route = Route {
                     sink: sink.clone(),
                     events: events_tx.clone(),
-                    questions: supervisor.questions.clone(),
+                    supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
                 };
                 tokio::spawn(route.run(request_id, decision, guest, input));
@@ -399,8 +409,10 @@ impl Link {
                 if mode <= self.mode {
                     return self.done(request_id, Outcome::Done).await;
                 }
-                let who = guests::who(guest.as_ref());
-                let answer = ask(&supervisor.questions, format!("{who} asks for mode {mode}"));
+                let answer = supervisor.ask(&Asked {
+                    who: guests::who(guest.as_ref()),
+                    request: Request::Mode(mode),
+                });
                 let events_tx = events_tx.clone();
                 let kicked = self.kicked.clone();
                 tokio::spawn(async move {
@@ -420,9 +432,7 @@ impl Link {
             },
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
-                let _ = supervisor
-                    .notes
-                    .try_send(format!("{who} says: {}", printable(&text, 200)));
+                supervisor.note(format!("{who} says: {}", printable(&text, 200)));
             },
             RelayMessage::GuestChanged { guest, change } => {
                 let who = guests::who(Some(&guest));
@@ -431,7 +441,7 @@ impl Link {
                     GuestChange::Renamed => "renamed itself",
                     GuestChange::Left => "left",
                 };
-                let _ = supervisor.notes.try_send(format!("{who} {what}"));
+                supervisor.note(format!("{who} {what}"));
             },
             RelayMessage::Guests { guests } => {
                 if let Some(reply) = self.lists.pop_front() {
@@ -440,13 +450,11 @@ impl Link {
             },
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
-                    let _ = supervisor.notes.try_send(note);
+                    supervisor.note(note);
                 }
             },
             RelayMessage::Error { message } => {
-                let _ = supervisor
-                    .notes
-                    .try_send(format!("relay says: {}", printable(&message, 200)));
+                supervisor.note(format!("relay says: {}", printable(&message, 200)));
             },
             RelayMessage::Opened { .. } => {},
         }
@@ -460,18 +468,6 @@ impl Link {
                 outcome,
             })
             .await
-    }
-}
-
-/// Ask the supervisor; resolves to `Unavailable` if nobody can answer.
-fn ask(questions: &mpsc::Sender<Question>, text: String) -> impl Future<Output = Answer> + use<> {
-    let (reply, answer) = oneshot::channel();
-    let sent = questions.try_send(Question { text, reply }).is_ok();
-    async move {
-        if !sent {
-            return Answer::Unavailable;
-        }
-        answer.await.unwrap_or(Answer::Unavailable)
     }
 }
 
@@ -503,8 +499,9 @@ async fn finish(request_id: u64, answer: Answer, events_tx: &mpsc::Sender<Event>
 }
 
 impl Route {
-    /// Decide where a guest's input goes, wait for whoever approves it,
-    /// and deliver it. `decision` is the host's, already not `Deny`.
+    /// Decide where a guest's input goes, show it or wait for whoever
+    /// approves it, and deliver it. `decision` is the host's, already not
+    /// `Deny`.
     async fn run(self, request_id: u64, decision: Decision, guest: Option<Guest>, input: Input) {
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for tma's supervisor.
@@ -515,20 +512,45 @@ impl Route {
         {
             return self.done(request_id, outcome).await;
         }
-        if decision == Decision::AskSupervisor {
-            // The supervisor must see exactly what they approve: never a
-            // shortened version.
-            let Some(description) = describe(&guests::who(guest.as_ref()), &input) else {
-                return self.done(request_id, Outcome::TooLong).await;
-            };
-            let answer = ask(&self.questions, description).await;
+        let asked = Asked {
+            who: guests::who(guest.as_ref()),
+            request: Request::Input(input.clone()),
+        };
+        // The person must see exactly what reaches the agent: never a
+        // shortened version, so input too long to show whole is refused.
+        let Some(delivering) = asked.delivering() else {
+            return self.done(request_id, Outcome::TooLong).await;
+        };
+        let mut ask = match visibility::gate(decision, self.supervisor.reach()) {
+            Gate::NotAllowed => return self.done(request_id, Outcome::NotAllowed).await,
+            Gate::NoSurface => return self.done(request_id, Outcome::NoSupervisor).await,
+            Gate::Ask => true,
+            Gate::Show => false,
+        };
+        if !ask {
+            if self.kicked.contains(guest.as_ref()) {
+                return self.done(request_id, Outcome::Denied).await;
+            }
+            // Shown right before delivery, and only a surface's own word
+            // that it showed it whole counts. Otherwise ask; with nothing
+            // to ask either, nobody saw it, so it is refused.
+            if !self.supervisor.show(&delivering).await {
+                if !self.supervisor.reach().asks {
+                    return self.done(request_id, Outcome::NoSupervisor).await;
+                }
+                ask = true;
+            }
+        }
+        if ask {
+            let answer = self.supervisor.ask(&asked).await;
             if answer != Answer::Once {
                 return finish(request_id, answer, &self.events).await;
             }
         }
-        let outcome = if self.kicked.contains(guest.as_ref()) {
-            Outcome::Denied
-        } else if self.sink.deliver(&input).await.is_ok() {
+        if self.kicked.contains(guest.as_ref()) {
+            return self.done(request_id, Outcome::Denied).await;
+        }
+        let outcome = if self.sink.deliver(&input).await.is_ok() {
             Outcome::Done
         } else {
             Outcome::Failed
@@ -554,16 +576,20 @@ pub(crate) const REVIEW_LIMIT: usize = 300;
 /// A terminal-safe description of guest input, complete or not at all:
 /// input too long to show in full is never described in part.
 pub(crate) fn describe(who: &str, input: &Input) -> Option<String> {
-    let text = match input {
+    let question = format!("{who} wants to {}", what(input));
+    (question.len() <= REVIEW_LIMIT).then_some(question)
+}
+
+/// What guest input does, safe to print and whole: `send prompt "hi"`.
+pub(crate) fn what(input: &Input) -> String {
+    match input {
         Input::Prompt { text } => format!("send prompt \"{}\"", escaped(text)),
         Input::Interrupt => "interrupt the agent (Escape)".into(),
         Input::Keys { keys } => {
             let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
             format!("press keys {}", escaped(&keys.join(" ")))
         },
-    };
-    let question = format!("{who} wants to {text}");
-    (question.len() <= REVIEW_LIMIT).then_some(question)
+    }
 }
 
 /// Guest-controlled text made safe to print in the host's terminal, cut
@@ -605,193 +631,4 @@ fn websocket_url(relay: &str) -> anyhow::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use tma_protocol::Key;
-
-    use super::*;
-
-    #[test]
-    fn relay_urls_map_to_websockets() -> anyhow::Result<()> {
-        assert_eq!(
-            websocket_url("http://127.0.0.1:7878")?,
-            "ws://127.0.0.1:7878/host"
-        );
-        assert_eq!(
-            websocket_url("https://tma.example")?,
-            "wss://tma.example/host"
-        );
-        assert!(websocket_url("tma.example").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn refusals_show_status_and_retry() -> anyhow::Result<()> {
-        let response = tokio_tungstenite::tungstenite::http::Response::builder()
-            .status(429)
-            .header("retry-after", "20")
-            .body(Some(
-                b"too many sessions opened from your address\x1b[2J".to_vec(),
-            ))?;
-        assert_eq!(
-            refusal(&response),
-            "the relay refused the session (429 Too Many Requests, retry in 20 s): \
-             too many sessions opened from your address\\u{1b}[2J"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn only_loopback_relays_start_on_demand() {
-        assert_eq!(
-            loopback_listen_address("http://127.0.0.1:7878").as_deref(),
-            Some("127.0.0.1:7878")
-        );
-        assert_eq!(
-            loopback_listen_address("http://localhost:9000/").as_deref(),
-            Some("localhost:9000")
-        );
-        assert_eq!(loopback_listen_address("https://127.0.0.1:7878"), None);
-        assert_eq!(loopback_listen_address("http://relay.example:7878"), None);
-    }
-
-    #[test]
-    fn guest_text_cannot_drive_the_host_terminal() {
-        let shown = printable("hi\x1b[2J\r\u{9b}31m\u{202e}cba", 100);
-        assert!(!shown.chars().any(char::is_control), "{shown:?}");
-        assert!(shown.contains("\\u{202e}"), "{shown:?}");
-        // Wide, combining, and tag characters are escaped too.
-        let shown = printable("ｗ\u{301}\u{e0041}é", 100);
-        assert!(shown.is_ascii(), "{shown:?}");
-        assert_eq!(printable("abcdef", 3), "abc…");
-        assert_eq!(printable("abc", 3), "abc");
-    }
-
-    #[test]
-    fn long_input_is_refused_not_shortened() {
-        let short = Input::Prompt {
-            text: "a".repeat(200),
-        };
-        assert!(describe("guest", &short).is_some_and(|text| text.contains(&"a".repeat(200))));
-        let long = Input::Prompt {
-            text: format!("{}; rm -rf ~", "a".repeat(400)),
-        };
-        assert_eq!(describe("guest", &long), None);
-    }
-
-    /// A route to a fake Sheprd chat answering `answer`, with the
-    /// supervisor's questions and the outcomes it reports.
-    fn sheprd_route(
-        answer: Option<sheprd_chat_protocol::Rejection>,
-    ) -> anyhow::Result<(
-        Route,
-        mpsc::Receiver<Question>,
-        mpsc::Receiver<Event>,
-        std::sync::mpsc::Receiver<sheprd_chat_protocol::Command>,
-    )> {
-        let (chat, commands) = crate::sheprd::fake_chat(answer)?;
-        let (questions, asked) = mpsc::channel(4);
-        let (events, reported) = mpsc::channel(4);
-        let route = Route {
-            sink: Sink::Sheprd(chat),
-            events,
-            questions,
-            kicked: Kicked::default(),
-        };
-        Ok((route, asked, reported, commands))
-    }
-
-    fn alex() -> Guest {
-        Guest {
-            id: "g1".into(),
-            name: "Alex".into(),
-            client: "codex".into(),
-        }
-    }
-
-    fn prompt(text: &str) -> Input {
-        Input::Prompt { text: text.into() }
-    }
-
-    async fn outcome(reported: &mut mpsc::Receiver<Event>) -> Option<Outcome> {
-        match reported.recv().await {
-            Some(Event::Done { outcome, .. }) => Some(outcome),
-            _ => None,
-        }
-    }
-
-    #[tokio::test]
-    async fn sheprd_approves_guest_prompts_instead_of_tma() -> anyhow::Result<()> {
-        let (route, mut asked, mut reported, commands) = sheprd_route(None)?;
-        let ask = Decision::AskSupervisor;
-        route.run(1, ask, Some(alex()), prompt("add a test")).await;
-        assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
-        assert!(asked.try_recv().is_err(), "tma's supervisor was asked too");
-        assert!(matches!(
-            commands.try_recv(),
-            Ok(sheprd_chat_protocol::Command::GuestPrompt { .. })
-        ));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn kicked_guests_prompts_never_reach_sheprd() -> anyhow::Result<()> {
-        let (route, _asked, mut reported, commands) = sheprd_route(None)?;
-        route.kicked.insert("g1".into());
-        route
-            .run(1, Decision::Allow, Some(alex()), prompt("hi"))
-            .await;
-        assert_eq!(outcome(&mut reported).await, Some(Outcome::Denied));
-        assert!(commands.try_recv().is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn older_sheprd_falls_back_to_tma_approval() -> anyhow::Result<()> {
-        use sheprd_chat_protocol::Rejection;
-        let (route, mut asked, mut reported, _commands) =
-            sheprd_route(Some(Rejection::Unsupported))?;
-        let run = tokio::spawn(route.run(1, Decision::AskSupervisor, Some(alex()), prompt("hi")));
-        let question = asked
-            .recv()
-            .await
-            .context("tma's supervisor was not asked")?;
-        assert_eq!(
-            question.text,
-            "guest Alex (codex, g1) wants to send prompt \"hi\""
-        );
-        let _ = question.reply.send(Answer::Deny);
-        run.await?;
-        assert_eq!(outcome(&mut reported).await, Some(Outcome::Denied));
-        Ok(())
-    }
-
-    #[test]
-    fn kicked_guests_cannot_be_granted_a_mode() {
-        let kicked = Kicked::default();
-        let alex = alex();
-        assert_eq!(
-            unless_kicked(Answer::Once, &kicked, Some(&alex)),
-            Answer::Once
-        );
-        kicked.insert("g1".into());
-        assert_eq!(
-            unless_kicked(Answer::Once, &kicked, Some(&alex)),
-            Answer::Deny
-        );
-        assert_eq!(
-            unless_kicked(Answer::Revoke, &kicked, Some(&alex)),
-            Answer::Revoke
-        );
-    }
-
-    #[test]
-    fn descriptions_name_the_keys() {
-        let input = Input::Keys {
-            keys: vec![Key::Char('1'), Key::Enter],
-        };
-        assert_eq!(
-            describe("guest", &input).as_deref(),
-            Some("guest wants to press keys '1' enter")
-        );
-    }
-}
+mod tests;

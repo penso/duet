@@ -1,0 +1,322 @@
+//! Surfaces: where the host person sees guest activity and answers it.
+//!
+//! The rule (see `tma_protocol::visibility`): guest input reaches the
+//! host's agent only after the person saw it on a surface. A surface can
+//! show notes, ask questions, or both, and says which through [`Reach`],
+//! checked again for every request (an approval pane can disconnect).
+//!
+//! Surfaces today:
+//!
+//! - [`ChannelSurface`] over the `tma share` overlay (the bar on the host
+//!   terminal) and the `tma approve` pane: shows and asks;
+//! - `elicit::Elicitation`, the harness's own dialog through MCP
+//!   `elicitation/create`: asks; its notes go out as `notifications/message`,
+//!   which clients may only log, so it does not count as showing;
+//! - Sheprd chats ask the person themselves for every guest prompt, as part
+//!   of delivering it (`guests::to_sheprd`), so they are a sink, not a
+//!   surface here.
+//!
+//! # Adding a harness surface
+//!
+//! Implement [`Surface`] and add it to the [`Supervisor`] that `tma mcp`
+//! builds in `mcp_server::create`, before the approve pane so the person is
+//! asked where they already are:
+//!
+//! - `show_input` answers `true` only once the note is really on screen,
+//!   whole, and will stay long enough to read; anything else is `false`,
+//!   and the host asks instead.
+//! - `reach` must be honest: `shows` only if the person will see the note
+//!   without doing anything (an opencode toast, a pi extension's panel), and
+//!   `asks` only if an answer can come back (an opencode prompt box).
+//!   Claude Code channel events reach the model, not the person: never a
+//!   surface.
+//! - `show` and `ask` get text that is already safe to print (see
+//!   `host::escaped`) and complete: never shorten it; a surface that cannot
+//!   show it whole answers `Answer::Unavailable`.
+//! - `ask` answers `Unavailable` when nobody is there or no answer came in
+//!   time (keep it under the relay's two-minute wait), `Deny` for a no.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use futures_util::future::BoxFuture;
+use tma_protocol::{Input, Mode, visibility::Reach};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::host::{Answer, Note, Question, describe, escaped, what};
+
+/// What a guest asks the person to allow.
+#[derive(Clone, Debug)]
+pub(crate) enum Request {
+    Input(Input),
+    Mode(Mode),
+}
+
+/// A question for the person: who asks (already safe to print) and what.
+#[derive(Clone, Debug)]
+pub(crate) struct Asked {
+    pub(crate) who: String,
+    pub(crate) request: Request,
+}
+
+impl Asked {
+    /// The whole question as one line, safe to print, or `None` when it is
+    /// too long to review in full.
+    pub(crate) fn line(&self) -> Option<String> {
+        match &self.request {
+            Request::Input(input) => describe(&self.who, input),
+            Request::Mode(mode) => Some(format!("{} asks for mode {mode}", self.who)),
+        }
+    }
+
+    /// The question as a harness dialog shows it: "guest Bob (codex, g2) via
+    /// tma asks: <the prompt>". Complete and escaped, like [`Self::line`].
+    pub(crate) fn message(&self) -> Option<String> {
+        self.line()?;
+        Some(match &self.request {
+            Request::Input(Input::Prompt { text }) => {
+                format!("{} via tma asks: {}", self.who, escaped(text))
+            },
+            Request::Input(input) => format!("{} via tma wants to {}", self.who, what(input)),
+            Request::Mode(mode) => format!("{} via tma asks for mode {mode}", self.who),
+        })
+    }
+
+    /// The note shown before input the mode allows is delivered.
+    pub(crate) fn delivering(&self) -> Option<String> {
+        match &self.request {
+            Request::Input(input) => {
+                describe(&self.who, input)?;
+                Some(format!("delivering for {}: {}", self.who, what(input)))
+            },
+            Request::Mode(_) => None,
+        }
+    }
+}
+
+/// Somewhere the host person sees guest activity. See the module docs.
+pub(crate) trait Surface: Send + Sync {
+    /// What it can do right now.
+    fn reach(&self) -> Reach;
+    /// Show a note, safe to print, without waiting: joins, mode changes.
+    fn show(&self, text: &str);
+    /// Show the note that guest input is about to be delivered, and say
+    /// whether it really was shown whole, where the person sees it. Only a
+    /// `true` lets the input through unasked.
+    fn show_input(&self, _text: &str) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
+    }
+    /// Ask the person.
+    fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer>;
+}
+
+/// Every surface of a share.
+#[derive(Clone, Default)]
+pub(crate) struct Supervisor {
+    surfaces: Vec<Arc<dyn Surface>>,
+}
+
+impl Supervisor {
+    pub(crate) fn new(surfaces: Vec<Arc<dyn Surface>>) -> Self {
+        Self { surfaces }
+    }
+
+    /// What the surfaces can do together, now.
+    pub(crate) fn reach(&self) -> Reach {
+        self.surfaces
+            .iter()
+            .map(|surface| surface.reach())
+            .fold(Reach::default(), |all, one| Reach {
+                shows: all.shows || one.shows,
+                asks: all.asks || one.asks,
+            })
+    }
+
+    /// A note for every surface: joins, leaves, mode changes.
+    pub(crate) fn note(&self, text: impl Into<String>) {
+        let text = text.into();
+        for surface in &self.surfaces {
+            surface.show(&text);
+        }
+    }
+
+    /// Show `text` on every surface that shows; whether one confirmed it
+    /// showed it whole.
+    pub(crate) async fn show(&self, text: &str) -> bool {
+        let mut shown = false;
+        for surface in self.surfaces.iter().filter(|s| s.reach().shows) {
+            shown |= surface.show_input(text).await;
+        }
+        shown
+    }
+
+    /// Ask on the first surface that can ask; `Unavailable` if none can.
+    /// The question is sent before this returns, so questions keep their
+    /// order.
+    pub(crate) fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
+        match self.surfaces.iter().find(|s| s.reach().asks) {
+            Some(surface) => surface.ask(asked),
+            None => Box::pin(async { Answer::Unavailable }),
+        }
+    }
+}
+
+/// A surface reached over channels: the `tma share` overlay, or the
+/// `tma approve` pane's socket. It shows and asks while `live` is set.
+pub(crate) struct ChannelSurface {
+    questions: mpsc::Sender<Question>,
+    notes: mpsc::Sender<Note>,
+    live: Arc<AtomicBool>,
+}
+
+impl ChannelSurface {
+    pub(crate) fn new(
+        questions: mpsc::Sender<Question>,
+        notes: mpsc::Sender<Note>,
+        live: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            questions,
+            notes,
+            live,
+        }
+    }
+}
+
+impl Surface for ChannelSurface {
+    fn reach(&self) -> Reach {
+        let live = self.live.load(Ordering::Relaxed);
+        Reach {
+            shows: live,
+            asks: live,
+        }
+    }
+
+    fn show(&self, text: &str) {
+        let _ = self.notes.try_send(Note::plain(text.to_owned()));
+    }
+
+    fn show_input(&self, text: &str) -> BoxFuture<'static, bool> {
+        let (reply, shown) = oneshot::channel();
+        let note = Note {
+            text: text.to_owned(),
+            shown: Some(reply),
+        };
+        // A full channel means it was not shown: never assume it was.
+        let sent = self.notes.try_send(note).is_ok();
+        Box::pin(async move { sent && shown.await.unwrap_or(false) })
+    }
+
+    fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
+        let Some(text) = asked.line() else {
+            return Box::pin(async { Answer::Unavailable });
+        };
+        let (reply, answer) = oneshot::channel();
+        let sent = self.questions.try_send(Question { text, reply }).is_ok();
+        Box::pin(async move {
+            if !sent {
+                return Answer::Unavailable;
+            }
+            answer.await.unwrap_or(Answer::Unavailable)
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A channel surface that is live, and its questions and notes.
+    pub(crate) fn live_channel() -> (
+        Arc<dyn Surface>,
+        mpsc::Receiver<Question>,
+        mpsc::Receiver<Note>,
+        Arc<AtomicBool>,
+    ) {
+        let (questions, asked) = mpsc::channel(4);
+        let (notes, shown) = mpsc::channel(16);
+        let live = Arc::new(AtomicBool::new(true));
+        let surface = ChannelSurface::new(questions, notes, live.clone());
+        (Arc::new(surface), asked, shown, live)
+    }
+
+    fn bob() -> String {
+        "guest Bob (codex, g2)".into()
+    }
+
+    #[test]
+    fn harness_dialogs_show_the_whole_prompt_escaped() {
+        let asked = Asked {
+            who: bob(),
+            request: Request::Input(Input::Prompt {
+                text: "run the tests\n\u{202e}now".into(),
+            }),
+        };
+        assert_eq!(
+            asked.message().as_deref(),
+            Some("guest Bob (codex, g2) via tma asks: run the tests\\n\\u{202e}now")
+        );
+        let long = Asked {
+            who: bob(),
+            request: Request::Input(Input::Prompt {
+                text: "a".repeat(400),
+            }),
+        };
+        assert_eq!(long.message(), None, "too long to review is never cut");
+        assert_eq!(long.delivering(), None);
+    }
+
+    #[tokio::test]
+    async fn the_supervisor_asks_the_first_surface_that_can() -> anyhow::Result<()> {
+        let (first, mut first_asked, _, first_live) = live_channel();
+        let (second, mut second_asked, mut second_notes, _) = live_channel();
+        let supervisor = Supervisor::new(vec![first, second]);
+        first_live.store(false, Ordering::Relaxed);
+        let asked = Asked {
+            who: bob(),
+            request: Request::Mode(Mode::Auto),
+        };
+        let answer = supervisor.ask(&asked);
+        assert!(first_asked.try_recv().is_err());
+        let question = second_asked.try_recv()?;
+        assert_eq!(question.text, "guest Bob (codex, g2) asks for mode auto");
+        let _ = question.reply.send(Answer::Once);
+        assert_eq!(answer.await, Answer::Once);
+        // Notes go everywhere; shows only where someone is.
+        supervisor.note("guest Bob (codex, g2) joined");
+        assert_eq!(
+            second_notes.try_recv()?.text,
+            "guest Bob (codex, g2) joined"
+        );
+        // Showing guest input counts only once the surface confirms it.
+        let showing = tokio::spawn({
+            let supervisor = supervisor.clone();
+            async move { supervisor.show("x").await }
+        });
+        let note = second_notes
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("none"))?;
+        assert_eq!(note.text, "x");
+        let _ = note
+            .shown
+            .ok_or_else(|| anyhow::anyhow!("no ack"))?
+            .send(false);
+        assert!(!showing.await?, "an unconfirmed note counted as shown");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nobody_there_means_unavailable() {
+        let supervisor = Supervisor::default();
+        assert_eq!(supervisor.reach(), Reach::default());
+        let asked = Asked {
+            who: bob(),
+            request: Request::Mode(Mode::Ask),
+        };
+        assert_eq!(supervisor.ask(&asked).await, Answer::Unavailable);
+        assert!(!supervisor.show("x").await);
+    }
+}

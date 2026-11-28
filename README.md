@@ -171,6 +171,13 @@ claude --dangerously-load-development-channels server:tma
 
 Without a relay running, `share` starts one on this machine.
 
+**You always see what guests send, before your agent does.** tma asks in
+your harness itself when it supports MCP elicitation forms (a dialog:
+"guest Bob (codex, g2) via tma asks: ..."), else in the `tma approve` pane
+it opens below in tmux or Herdr. Where it can do neither, guests can read
+but not send. The inbox only holds prompts you approved, for harnesses that
+cannot take them directly.
+
 Every guest has a name (its MCP client's, or one it sets), shown on each
 approval and note. `/tma guests` lists who is connected, `/tma kick <name>`
 removes one guest while the share goes on, and `/tma lock` closes the link
@@ -228,8 +235,12 @@ wait for its guests' messages instead of checking `share_inbox`.
 |---|---|---|
 | `read-only` (default) | refused | refused |
 | `ask` | you approve | you approve |
-| `auto` | allowed | you approve |
-| `bypass` (10 minutes) | allowed | allowed |
+| `auto` | shown to you | you approve |
+| `bypass` (10 minutes) | shown to you | shown to you |
+
+"Shown to you" means delivered after a note on a surface that shows without
+asking (the bar of `tma share`, the `tma approve` pane). A harness dialog
+can only ask, so there `auto` and `bypass` ask too.
 
 Critical input is anything that can change what your agent may do or reach
 outside the conversation: key presses (they can answer your agent's own
@@ -254,8 +265,10 @@ tma exposes a live terminal, so it is built to fail closed:
   shortened, with anything but printable ASCII escaped, and input too long
   to review is refused. Keys pressed in the first 0.6 s after a question
   appears are ignored, so typing meant for your agent cannot approve it.
-- **No supervisor, no typing.** If nobody can answer (no terminal, approve
-  pane closed), input that needs approval is refused.
+- **Nothing reaches your agent unseen.** Every guest input is shown to you
+  or asked of you first, in every mode. If nothing can show it (no
+  terminal, approve pane closed, a harness without elicitation), it is
+  refused; guests can still read.
 - **Links are secrets with a short life.** 128-bit tokens, stored hashed,
   30 minute default, 24 hour cap. Wrong, expired, and unknown links all
   look the same. Each guest then gets its own token, so kicking one ends

@@ -17,6 +17,9 @@ pub(crate) const PREFIX: u8 = 0x1d;
 
 const NOTE_FOR: Duration = Duration::from_secs(5);
 
+/// Notes kept while a delivery note holds the bar.
+const PENDING_NOTES: usize = 16;
+
 /// What a key press meant.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum KeyAction {
@@ -39,6 +42,11 @@ pub(crate) struct Overlay {
     /// When the front question was first shown.
     shown_at: Option<Instant>,
     note: Option<(String, Instant)>,
+    /// The note up is a delivery note ("delivering for ..."): it stays for
+    /// its whole time, and other notes wait behind it.
+    sticky: bool,
+    /// Notes waiting for a delivery note to go.
+    pending: VecDeque<String>,
     prefix: bool,
     /// The agent's screen as the host terminal shows it, to repaint the
     /// rows under the bar when it shrinks or goes away.
@@ -53,6 +61,8 @@ impl Overlay {
             questions: VecDeque::new(),
             shown_at: None,
             note: None,
+            sticky: false,
+            pending: VecDeque::new(),
             prefix: false,
             screen: parser(rows, cols),
             drawn: 0,
@@ -83,11 +93,49 @@ impl Overlay {
     }
 
     pub(crate) fn note(&mut self, out: &mut impl Write, text: String) -> std::io::Result<()> {
+        if self.delivery_note_up() {
+            if self.pending.len() == PENDING_NOTES {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(text);
+            return Ok(());
+        }
         self.note = Some((text, Instant::now() + NOTE_FOR));
+        self.sticky = false;
         self.draw(out)
     }
 
-    /// Drop an expired note.
+    /// Show that guest input is being delivered, and whether it was shown
+    /// whole. It is not while a question or another delivery note holds
+    /// the bar, or when the window is too small: the host then asks.
+    pub(crate) fn show_whole(
+        &mut self,
+        out: &mut impl Write,
+        text: String,
+    ) -> std::io::Result<bool> {
+        if !self.questions.is_empty() || self.delivery_note_up() {
+            return Ok(false);
+        }
+        let (rows, cols) = self.size();
+        let room = usize::from(rows.saturating_sub(1)).max(1);
+        if wrap(&format!("tma > {text}"), usize::from(cols)).len() > room {
+            return Ok(false);
+        }
+        self.note = Some((text, Instant::now() + NOTE_FOR));
+        self.sticky = true;
+        self.draw(out)?;
+        Ok(true)
+    }
+
+    fn delivery_note_up(&self) -> bool {
+        self.sticky
+            && self
+                .note
+                .as_ref()
+                .is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    /// Drop an expired note, and show the next one waiting.
     pub(crate) fn tick(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         if self
             .note
@@ -95,6 +143,10 @@ impl Overlay {
             .is_some_and(|(_, until)| Instant::now() >= *until)
         {
             self.note = None;
+            self.sticky = false;
+            if let Some(next) = self.pending.pop_front() {
+                self.note = Some((next, Instant::now() + NOTE_FOR));
+            }
             self.draw(out)?;
         }
         Ok(())
@@ -173,8 +225,20 @@ impl Overlay {
         let Some(text) = self.text() else {
             return Vec::new();
         };
-        let lines = wrap(&text, usize::from(cols));
+        let mut lines = wrap(&text, usize::from(cols));
         let room = usize::from(rows.saturating_sub(1)).max(1);
+        // A question never hides a delivery note still up: both show, the
+        // note first, when there is room for both whole.
+        if !self.questions.is_empty()
+            && self.delivery_note_up()
+            && let Some((note, _)) = &self.note
+        {
+            let mut both = wrap(&format!("tma > {note}"), usize::from(cols));
+            both.extend(lines.iter().cloned());
+            if both.len() <= room {
+                lines = both;
+            }
+        }
         if lines.len() <= room {
             return lines;
         }
@@ -309,6 +373,40 @@ mod tests {
         // Too small to show it whole: say so rather than cut it.
         let tiny = overlay.lines(3, 40);
         assert!(tiny.concat().contains("does not fit"), "{tiny:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_notes_are_shown_whole_or_refused() -> std::io::Result<()> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        assert!(overlay.show_whole(&mut out, "delivering for guest: send prompt \"hi\"".into())?);
+        // Another note waits instead of replacing it.
+        overlay.note(&mut out, "guest Bob says: look here".into())?;
+        assert!(
+            overlay
+                .text()
+                .is_some_and(|text| text.contains("delivering"))
+        );
+        // A second delivery while it is up is not shown: the host asks.
+        assert!(!overlay.show_whole(&mut out, "delivering for guest: more".into())?);
+        // A question shows below it rather than hiding it.
+        let _answer = question(&mut overlay, &mut out)?;
+        let lines = overlay.lines(24, 80).concat();
+        assert!(
+            lines.contains("delivering") && lines.contains("y once"),
+            "{lines}"
+        );
+        // Too small to show whole: refused, never cut.
+        let mut tiny = Overlay::new(2, 20);
+        assert!(!tiny.show_whole(
+            &mut out,
+            "delivering for guest: send prompt \"hello there\"".into()
+        )?);
+        // While a question holds the bar, nothing new counts as shown.
+        let mut asking = Overlay::new(24, 80);
+        let _answer = question(&mut asking, &mut out)?;
+        assert!(!asking.show_whole(&mut out, "delivering for guest: x".into())?);
         Ok(())
     }
 
