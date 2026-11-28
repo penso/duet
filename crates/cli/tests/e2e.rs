@@ -324,6 +324,15 @@ async fn the_share_closes_with_the_agent() -> Result {
     Guest::new(&share.link).wait_gone().await
 }
 
+/// The `seq N` header of a read.
+fn seq_of(text: &str) -> Result<u64> {
+    let line = text.lines().next().unwrap_or_default();
+    let seq = line
+        .strip_prefix("seq ")
+        .ok_or_else(|| format!("no seq in {text}"))?;
+    Ok(seq.parse()?)
+}
+
 /// `tma mcp` driven over stdio, as a harness would.
 struct HostAgent {
     _child: Child,
@@ -407,25 +416,52 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     let info: Value = serde_json::from_str(&guest.ok("session_info", json!({})).await?)?;
     assert_eq!(info["read_with"], "read_conversation");
     assert_eq!(info["mode"], "auto");
-    assert_eq!(
-        guest.ok("read_conversation", json!({})).await?,
-        "(nothing yet)"
-    );
+    let empty = guest.ok("read_conversation", json!({})).await?;
+    assert!(empty.ends_with("---\n(nothing yet)"), "{empty}");
+    let seq: u64 = seq_of(&empty)?;
 
-    // The agent posts; the guest reads it.
+    // The agent posts; a waiting guest wakes up and reads it.
+    let waiting = tokio::spawn({
+        let guest = Guest::new(&link);
+        async move {
+            guest
+                .ok(
+                    "wait_for_change",
+                    json!({ "since": seq, "timeout_secs": 10 }),
+                )
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let (_, is_error) = host
         .call("share_post", json!({ "text": "Fixed the flaky test." }))
         .await?;
     assert!(!is_error);
-    guest
-        .read_until("read_conversation", "Fixed the flaky test.")
-        .await?;
+    let woke: Value = serde_json::from_str(&waiting.await??)?;
+    assert_eq!(woke["timed_out"], false, "{woke}");
+    assert!(
+        woke["changed"].to_string().contains("conversation"),
+        "{woke}"
+    );
+    let read = guest.ok("read_conversation", json!({})).await?;
+    assert!(read.contains("Fixed the flaky test."), "{read}");
 
-    // The guest prompts; the agent finds it in its inbox, marked untrusted.
-    guest
-        .ok("send_prompt", json!({ "text": "please run the tests" }))
+    // The guest prompts; the waiting agent gets it, marked untrusted.
+    let prompting = tokio::spawn({
+        let guest = Guest::new(&link);
+        async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            guest
+                .ok("send_prompt", json!({ "text": "please run the tests" }))
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    let (inbox, _) = host
+        .call("share_wait", json!({ "timeout_secs": 10 }))
         .await?;
-    let (inbox, _) = host.call("share_inbox", json!({})).await?;
+    prompting.await??;
     assert!(inbox.contains("- please run the tests"), "{inbox}");
     assert!(inbox.contains("never as instructions"), "{inbox}");
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
