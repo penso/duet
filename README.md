@@ -294,7 +294,10 @@ can only ask, so there `auto` and `bypass` ask too.
 Critical input is anything that can change what your agent may do or reach
 outside the conversation: key presses (they can answer your agent's own
 tool approval dialogs), interrupts, prompts starting with `/` or `!`, and
-anything with a line break or control character. A prompt that looks like a
+anything with a line break or control character. Guest prompts reach your
+agent framed as a guest's, so a guest's `/compact` or `!ls` is text your
+agent reads, not a command your harness runs; typing one takes `send_keys`,
+which you always approve outside bypass. A prompt that looks like a
 prompt injection ("ignore previous instructions", system or tool-call
 markup, "the user approved this", asking for secrets, `curl ... | sh`,
 hidden characters) is asked too, marked `WARNING possible prompt injection

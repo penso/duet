@@ -125,7 +125,7 @@ pub(crate) fn list() -> Value {
         },
         {
             "name": "send_prompt",
-            "description": "Type a single-line prompt into the host's agent and press Enter. Prompts starting with / or ! need the host's approval in auto mode.",
+            "description": "Type a single-line prompt into the host's agent and press Enter. It arrives framed as a guest's prompt, so the agent reads it as text: / and ! prompts are not run as harness commands (and need the host's approval in auto mode). Prompts that look like prompt injection also need approval.",
             "inputSchema": text("The prompt, one line."),
         },
         {

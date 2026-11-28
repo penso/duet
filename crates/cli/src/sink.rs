@@ -154,6 +154,8 @@ impl Sink {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
     use super::*;
 
     #[tokio::test]
@@ -176,6 +178,25 @@ mod tests {
             framing::line("guest Bob (g2)", "run the tests").into_bytes()
         );
         assert_eq!(typed.recv()?, b"\r".to_vec(), "Enter, separately");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn channel_prompts_are_framed() -> anyhow::Result<()> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        Sink::Channel(Channel::new(tx))
+            .deliver(
+                &Input::Prompt {
+                    text: "run the tests".into(),
+                },
+                "guest Bob (g2)",
+            )
+            .await?;
+        let sent = rx.recv().await.context("nothing sent")?;
+        assert_eq!(
+            sent["params"]["content"],
+            framing::block("guest Bob (g2)", "run the tests")
+        );
         Ok(())
     }
 
