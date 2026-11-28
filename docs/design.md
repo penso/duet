@@ -233,7 +233,7 @@ injection could make the agent leak its own terminal.
 | Crate          | Role                                         |
 |----------------|----------------------------------------------|
 | `tma-protocol` | Wire types and access policy                 |
-| `tma` (cli)    | `share`, `join`, `mcp`, `relay` commands     |
+| `tma` (cli)    | `share`, `mcp`, `install`, `doctor`, `relay` |
 | `tma-relay`    | Later: axum, WSS for hosts, HTTP MCP, viewer |
 
 Likely dependencies: `tokio`, `portable-pty`, `vt100`, `axum`, `rmcp` (official
@@ -249,6 +249,22 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 5. **M4** revoke, audit log, scrollback; `wait_for_change` (done).
 6. **M5** ACP mode.
 7. **M6** `tma join` and a web viewer for humans; approve from the phone.
+
+## Packaging and checks
+
+- CI (`.github/workflows/ci.yml`) runs fmt, clippy, and tests on macOS and
+  Linux for every PR and `main`. The tests include an end-to-end run of the
+  real binary: relay, `tma share` on a plain command with no terminal (so
+  nobody can approve and critical input must be refused), and `tma mcp`
+  driven over stdio, with the test as the guest over HTTP MCP.
+- A `v*` tag builds macOS and Linux binaries (arm64 and x86_64) into a
+  draft release with checksums; a human publishes it. `install.sh` and a
+  Homebrew formula template (`packaging/`) install from published releases.
+- `tma --version` includes the git commit (`build.rs`, or `TMA_GIT_COMMIT`).
+- `tma doctor` is read-only: it probes the relay's host WebSocket without
+  opening a session or starting a relay, reads each harness's config for a
+  `tma` server and `/tma` command, and reports the source `tma mcp` would
+  pick (`source::find`, the same order `tma mcp` uses).
 
 ## Decisions
 
