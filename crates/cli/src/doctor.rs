@@ -90,6 +90,7 @@ fn config_path(harness: Harness) -> anyhow::Result<PathBuf> {
         },
         Harness::Gemini => home()?.join(".gemini/settings.json"),
         Harness::Opencode => install::opencode_config()?,
+        Harness::Pi => crate::pi::extension_path()?,
     })
 }
 
@@ -99,6 +100,7 @@ fn registers_tma(harness: Harness, text: &str) -> bool {
     match harness {
         Harness::Claude | Harness::Gemini => json()["mcpServers"]["tma"].is_object(),
         Harness::Opencode => json()["mcp"]["tma"].is_object(),
+        Harness::Pi => text.contains(crate::pi::MARKER),
         Harness::Codex => text.lines().any(|line| {
             matches!(
                 line.trim(),

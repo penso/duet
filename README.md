@@ -135,7 +135,7 @@ without remote MCP, and for encrypted shares, which no relay can serve.
 ### Let an agent share its own session
 
 Register `tma mcp` in every harness installed (Claude Code, Codex, Gemini
-CLI, opencode):
+CLI, opencode), and the tma extension in pi:
 
 ```bash
 tma install            # --dry-run to see what it changes
@@ -153,6 +153,7 @@ says how guests read and write:
 
 | Where the agent runs | Guests read | Approved guest prompts |
 |---|---|---|
+| pi, any terminal (its tma extension) | its conversation, sent by the extension | queued into the session as follow-up prompts |
 | Sheprd chat | the chat's conversation | sent to the chat |
 | tmux or Herdr pane | the pane's screen | typed into the pane (approvals in a `tma approve` pane below) |
 | Claude Code, any terminal | its live transcript | its session, through tma's channel when loaded; else the inbox |
@@ -170,6 +171,16 @@ claude --dangerously-load-development-channels server:tma
 ```
 
 Without a relay running, `share` starts one on this machine.
+
+pi has no MCP elicitation, so `tma install --harness pi` writes an
+extension to `~/.pi/agent/extensions/tma.ts` (`PI_CODING_AGENT_DIR` moves
+it) that runs `tma mcp` itself. It adds `/tma share [mode] [minutes]`,
+`/tma status|stop|guests|kick <name>|lock|unlock|audit`, and the same tools
+for the model, whose `share` asks you first. Guest requests show as a pi
+dialog with the whole text and "No, refuse" preselected, joins and leaves
+as notifications, and the footer says while the session is shared. The
+share ends with the pi session (`/new`, `/resume`, `/reload`, quitting).
+To try it without installing: `pi -e crates/cli/assets/pi/tma.ts`.
 
 **You always see what guests send, before your agent does.** tma asks in
 your harness itself when it supports MCP elicitation forms (a dialog:
@@ -296,6 +307,7 @@ and opencode as guests:
 - [x] `tma mcp` + `tma install`: any agent shares itself, `/tma share`
 - [x] Sheprd chats, tmux and Herdr panes, or any terminal (inbox fallback)
 - [x] Claude Code, Codex, and opencode transcripts in any terminal
+- [x] pi, through a tma extension (`tma install --harness pi`)
 - [x] End-to-end encrypted transport over Sheprd's relays (`--via sheprd`)
 - [x] `tma join`: a live read-only viewer and a stdio MCP proxy, any link
 - [x] A relay ready for the internet: limits, audit log, metrics, and

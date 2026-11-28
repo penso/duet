@@ -1,6 +1,9 @@
 //! What `tma mcp` shares, found without configuration. Detection runs in
 //! this order and the first match wins:
 //!
+//! 0. the client itself, when it feeds tma its conversation (the pi
+//!    extension, `client_source`): that conversation, and guest prompts
+//!    handed back to it;
 //! 1. a Sheprd chat (`SHEPRD_CHAT_ENDPOINT`): its conversation, and guest
 //!    prompts delivered into it;
 //! 2. a tmux or Herdr pane: its screen, and guest input typed into it;
@@ -23,6 +26,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
     channel::{self, Channel},
+    client_source,
     harness::{self, Harness},
     host::Event,
     inbox::Inbox,
@@ -43,6 +47,8 @@ pub(crate) struct Context {
     pub(crate) client_version: Option<String>,
     /// Notifications to write to the client, for Claude Code channels.
     pub(crate) notifications: mpsc::Sender<Value>,
+    /// The client's own conversation, when it declared that it feeds it.
+    pub(crate) client_feed: Option<client_source::Connected>,
 }
 
 /// A source ready to share.
@@ -75,6 +81,20 @@ enum Feed {
 
 impl Source {
     pub(crate) async fn detect(context: &Context) -> anyhow::Result<Self> {
+        if let Some(client) = context.client_feed.clone() {
+            return Ok(Self {
+                kind: Kind::Transcript,
+                reading: format!(
+                    "this {} session's conversation, sent by its tma extension",
+                    client.label
+                ),
+                label: client.label,
+                view: View::Conversation,
+                size: CONVERSATION_SIZE,
+                sink: Sink::Client(client.prompts),
+                feed: Feed::Conversation(client.conversation),
+            });
+        }
         Ok(match find().await {
             Found::Sheprd(id) => {
                 let connected = SheprdChat::connect(&id)?;
