@@ -136,14 +136,23 @@ async fn a_conversation_share_records_growth_as_appends() -> anyhow::Result<()> 
         .write(Entry::Conversation("> hi\nagent: hello\n"))
         .await;
     recorder.write(Entry::Event("request 1: denied")).await;
+    // The last line re-rendered: only the change is written.
+    recorder
+        .write(Entry::Conversation("> hi\nagent: hello, world\n"))
+        .await;
     // Compacted: written whole again.
     recorder.write(Entry::Conversation("(compacted)\n")).await;
     recorder.write(Entry::Output(b"no screen here")).await;
     recorder.finish().await;
 
     let text = std::fs::read_to_string(&path)?;
-    assert_eq!(text.lines().count(), 5, "{text}");
+    assert_eq!(text.lines().count(), 6, "{text}");
     assert!(text.contains("\"append\":\"agent: hello\\n\""), "{text}");
+    assert!(text.contains("\"keep\":17"), "{text}");
+    assert!(
+        !text.contains("\"conversation\":\"> hi\\nagent: hello, world"),
+        "{text}"
+    );
     assert!(!text.contains("no screen here"));
     let timeline = Timeline::load(&path)?;
     assert_eq!(timeline.kind, Kind::Conversation);
@@ -151,6 +160,9 @@ async fn a_conversation_share_records_growth_as_appends() -> anyhow::Result<()> 
     let second = timeline.steps[1].0;
     head.seek(&timeline, second);
     assert_eq!(head.conversation(), "> hi\nagent: hello\n");
+    let third = timeline.steps[3].0;
+    head.seek(&timeline, third);
+    assert_eq!(head.conversation(), "> hi\nagent: hello, world\n");
     head.seek(&timeline, timeline.duration());
     assert_eq!(head.conversation(), "(compacted)\n");
     assert_eq!(
@@ -184,31 +196,40 @@ async fn a_recording_stops_at_its_size_limit_and_says_so_once() -> anyhow::Resul
     Ok(())
 }
 
-#[test]
-fn rotation_keeps_a_bounded_number_and_skips_recent_and_other_files() -> anyhow::Result<()> {
+#[tokio::test]
+async fn rotation_keeps_a_bounded_number_and_never_a_live_recording() -> anyhow::Result<()> {
     let temp = TempDir::new("rec-rotate");
     let store = temp.store();
-    store.ensure()?;
-    let old = SystemTime::now() - Duration::from_secs(3_600);
+    // The oldest recording, still being written by a quiet share.
+    let mut live = Recorder::create(&store, "busy", View::Screen, SIZE).await?;
+    let live_name = live
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
     for i in 0..KEEP_COUNT + 2 {
-        let path = store.dir().join(format!("2026-01-01_00-00-{i:02}_x.cast"));
-        let file = std::fs::File::create(&path)?;
-        file.set_modified(old)?;
+        std::fs::write(
+            store.dir().join(format!("2099-01-01_00-00-{i:02}_x.cast")),
+            "",
+        )?;
     }
-    // Recent: possibly another share's open recording.
-    std::fs::write(store.dir().join("2025-01-01_00-00-00_busy.cast"), "")?;
     std::fs::write(store.dir().join("notes.txt"), "mine")?;
-    let removed = store.rotate(SystemTime::now())?;
+    let removed = store.rotate()?;
     assert_eq!(removed.len(), 4, "{removed:?}");
     assert!(
         removed
             .iter()
-            .all(|name| name.starts_with("2026-01-01_00-00-0"))
+            .all(|name| name.starts_with("2099-01-01_00-00-0"))
     );
     let listed = store.list()?;
     assert_eq!(listed.len(), KEEP_COUNT - 1);
-    assert!(listed.iter().any(|entry| entry.name.contains("busy")));
+    assert!(listed.iter().any(|entry| entry.name == live_name));
     assert!(store.dir().join("notes.txt").exists());
+    let refused = store.delete(&live_name).map_err(|error| error.to_string());
+    assert!(refused.is_err_and(|error| error.contains("running share")));
+    live.finish().await;
+    store.delete(&live_name)?;
     Ok(())
 }
 
@@ -360,5 +381,30 @@ async fn the_page_answers_only_this_machine_under_its_path() -> anyhow::Result<(
     assert_eq!(elsewhere.status(), 403, "a rebound name is refused");
     let guessed = client.get(format!("http://{addr}/info")).send().await?;
     assert_eq!(guessed.status(), 404, "only the random path serves");
+    Ok(())
+}
+
+#[test]
+fn kept_prefixes_end_on_a_character() -> anyhow::Result<()> {
+    use super::writer::common_prefix;
+    assert_eq!(common_prefix("abc", "abd"), 2);
+    // "é" and "è" share their first byte: not a place to cut.
+    assert_eq!(common_prefix("aé", "aè"), 1);
+    assert_eq!(common_prefix("", "x"), 0);
+    let timeline = Timeline::parse(
+        "{\"tma_recording\": 1, \"kind\": \"conversation\"}\n\
+         {\"t\": 1, \"conversation\": \"aé\"}\n\
+         {\"t\": 2, \"keep\": 2, \"append\": \"x\"}\n\
+         {\"t\": 3, \"keep\": 99, \"append\": \"y\"}\n",
+    )?;
+    let mut head = Playhead::new(&timeline);
+    head.seek(&timeline, 2.0);
+    assert_eq!(
+        head.conversation(),
+        "ax",
+        "a cut inside a character backs up"
+    );
+    head.seek(&timeline, 3.0);
+    assert_eq!(head.conversation(), "axy");
     Ok(())
 }

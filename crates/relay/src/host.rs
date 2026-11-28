@@ -135,6 +135,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     let opened = RelayMessage::Opened {
         join_path: join_path(&session_id, &guest_token),
         session_id: session_id.clone(),
+        recorded,
     };
     if send(&mut socket, &opened).await {
         debug!(%session_id, ?mode, "session opened");

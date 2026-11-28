@@ -144,6 +144,11 @@ pub enum RelayMessage {
         /// Path of the join link, relative to the relay. It embeds the
         /// guest token, so it is a secret: whoever holds it can join.
         join_path: String,
+        /// The relay tells guests the session is recorded. Absent from
+        /// relays that predate recording, which never tell them: a host
+        /// asked to record then refuses to open.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recorded: bool,
     },
     Error {
         message: String,
@@ -321,6 +326,16 @@ mod tests {
         let json = serde_json::to_string(&recorded)?;
         assert!(json.contains("\"recorded\":true"), "{json}");
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, recorded);
+        // A relay that predates recording never confirms it.
+        let old: RelayMessage =
+            serde_json::from_str(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#)?;
+        assert!(matches!(
+            old,
+            RelayMessage::Opened {
+                recorded: false,
+                ..
+            }
+        ));
         Ok(())
     }
 

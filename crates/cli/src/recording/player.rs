@@ -72,7 +72,7 @@ pub(crate) async fn replay(args: ReplayArgs) -> anyhow::Result<()> {
 /// The state at the playhead as plain text, then the guest events so far.
 pub(crate) fn snapshot(timeline: &Timeline, head: &Playhead) -> String {
     let mut out = match timeline.kind {
-        Kind::Screen => head.screen().contents(),
+        Kind::Screen => clean(&head.screen().contents()),
         Kind::Conversation => clean(head.conversation()),
     };
     if !out.ends_with('\n') {

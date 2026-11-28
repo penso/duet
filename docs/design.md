@@ -65,21 +65,33 @@ locks), plus each guest request as `<guest> request <id>: <what>`
 - **Format** (`crates/cli/src/recording/`): a screen share is an asciinema
   v2 `.cast` (`o` output, `r` resize, `m` markers for events); output cut
   inside a UTF-8 character waits for the next chunk. A conversation share
-  is JSONL: a header (`tma_recording: 1`), then `{t, conversation}`, or
-  `{t, append}` when the text only grew, and `{t, event}`.
+  is JSONL: a header (`tma_recording: 1`), then `{t, conversation}`;
+  `{t, append}` when the text only grew; `{t, keep, append}` when it
+  changed near the end (keep the first `keep` UTF-8 bytes, then append),
+  so a re-rendered last message costs its change, not the whole text; and
+  `{t, event}`. Guest events reach the disk at once; output is flushed at
+  least every second, and when the share ends.
 - **Store**: `$XDG_DATA_HOME/tma/recordings` (else `~/.local/share/...`),
   directory `0700`, files `0600`, named `<UTC start>_<label>.<ext>`.
   Each recording stops at 64 MiB with a final marker and a note to the
   supervisor; a write error stops it the same way. The share goes on
-  either way. Starting one first removes the oldest recordings until
-  fewer than 50 remain and a new one at its largest fits in 1 GiB,
-  skipping any written to in the last minute (another share's). A share
-  that cannot start its recording does not open.
+  either way. A recording holds an exclusive lock (`flock`) on its file
+  while its share runs. Starting one first removes the oldest recordings
+  until fewer than 50 remain and a new one at its largest fits in 1 GiB,
+  skipping locked ones (another share's, however quiet); `tma recordings
+  --delete` refuses them too. A share that cannot start its recording does
+  not open.
 - **Visible**: `HostMessage::Open` carries `recorded` (left out when
   false, so older relays read it as before); `session_info` reports it,
-  and the invite page, the MCP instructions, and `tma join` say so. Like
-  the audit, this is the relay's word to the guest: a dishonest relay
-  could hide it, so it is a courtesy, not a guarantee.
+  and the invite page, the MCP instructions, and `tma join` say so. The
+  relay confirms it in `RelayMessage::Opened { recorded }`: a relay that
+  predates recording leaves it out, and the host then refuses to open a
+  recorded share there (and removes the empty recording) rather than
+  record guests who were never told. A dishonest relay could still claim
+  it told them; like the audit, it is the relay's word.
+- **Ending**: when the agent exits, `tma share` reads its last output for
+  at most 0.5 s (a process the agent left behind may keep writing), then
+  gives the link up to 2 s to send it and close the recording.
 - **Replay**: `tma replay` rebuilds screens with vt100 (at most 400x200)
   and redraws them re-encoded, so recorded escape sequences never reach
   the terminal as written; conversation text and events are cleaned of

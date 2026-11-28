@@ -361,8 +361,8 @@ tma exposes a live terminal, so it is built to fail closed:
 - **Recording is yours, and visible.** A recorded share keeps only what
   guests were sent and what they did, in files only you can read, bounded
   in size and count. Guests are told before they join and in
-  `session_info`; a dishonest relay could hide that from them, but never
-  see the files.
+  `session_info`; a relay too old to tell them gets no recorded share.
+  The relay never sees the files.
 
 - **Or the relay sees nothing.** The tma relay sees the shared screen in
   plain text, as tmate's does. With `--via sheprd`, Sheprd's relays carry

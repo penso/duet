@@ -234,3 +234,40 @@ async fn a_recorded_share_replays_with_its_guest_events() -> Result {
     let _ = std::fs::remove_dir_all(&data);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_share_ends_with_its_agent_even_if_a_child_keeps_writing() -> Result {
+    let mut nonce = [0_u8; 6];
+    getrandom::fill(&mut nonce)?;
+    let data = std::env::temp_dir().join(format!("tma-e2e-drain-{}", hex::encode(nonce)));
+    let mut relay = tma(&data)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
+    let relay_url = line_with(&mut relay_err, |line| {
+        line.strip_prefix("tma relay listening on ")
+            .map(str::to_owned)
+    })
+    .await?;
+    // The agent leaves a process behind that writes to the terminal
+    // every 50 ms, then exits.
+    let mut share = tma(&data)
+        .args(["share", "--record", "--relay", &relay_url, "--"])
+        .args([
+            "sh",
+            "-c",
+            "(while :; do echo tick; sleep 0.05; done) & sleep 1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = tokio::time::timeout(Duration::from_secs(10), share.wait()).await;
+    assert!(
+        status.is_ok_and(|status| status.is_ok()),
+        "tma share kept running after its agent exited"
+    );
+    let _ = relay.kill().await;
+    let _ = std::fs::remove_dir_all(&data);
+    Ok(())
+}

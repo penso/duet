@@ -20,6 +20,7 @@ use crate::{
     host::{self, Event},
     invite,
     overlay::{KeyAction, Overlay},
+    recording::Store,
     sink::Sink,
     surface::{ChannelSurface, Supervisor},
 };
@@ -40,6 +41,9 @@ const TICK: Duration = Duration::from_millis(250);
 
 /// How long to wait for more output once the agent exited.
 const DRAIN: Duration = Duration::from_millis(100);
+
+/// How long, at most, to keep reading output once the agent exited.
+const DRAIN_TOTAL: Duration = Duration::from_millis(500);
 
 /// How long the link gets to finish once the agent exited.
 const CLOSE: Duration = Duration::from_secs(2);
@@ -62,7 +66,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         size,
         &label,
         View::Screen,
-        args.record,
+        args.record.then(Store::open).transpose()?,
     )
     .await?;
     let join_link = link.join_link.clone();
@@ -195,8 +199,15 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
             },
         }
     };
-    // The agent's last words, still on their way from the PTY.
-    while let Ok(Some(chunk)) = tokio::time::timeout(DRAIN, output_rx.recv()).await {
+    // The agent's last words, still on their way from the PTY. Bounded in
+    // total: a background process the agent left may keep writing.
+    let drained = tokio::time::Instant::now() + DRAIN_TOTAL;
+    while let Ok(Some(chunk)) = tokio::time::timeout_at(
+        drained.min(tokio::time::Instant::now() + DRAIN),
+        output_rx.recv(),
+    )
+    .await
+    {
         overlay.output(&mut stdout, &chunk)?;
         if sharing {
             let _ = events_tx.try_send(Event::Output(chunk));

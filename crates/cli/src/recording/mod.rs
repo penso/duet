@@ -13,7 +13,7 @@ mod writer;
 
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use anyhow::{Context, bail};
@@ -32,10 +32,6 @@ const KEEP_COUNT: usize = 50;
 /// Bytes the recordings directory holds, at most, counting a new
 /// recording at its largest.
 const KEEP_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// A recording written to this recently may still be open by another
-/// share: rotation leaves it alone.
-const IN_USE: Duration = Duration::from_secs(60);
 
 /// What a recording holds, by its extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +65,6 @@ pub(crate) struct Listed {
     pub(crate) name: String,
     pub(crate) kind: Kind,
     pub(crate) bytes: u64,
-    modified: SystemTime,
 }
 
 /// The recordings directory.
@@ -128,7 +123,6 @@ impl Store {
                     name,
                     kind,
                     bytes: meta.len(),
-                    modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                 })
             })
             .collect();
@@ -143,13 +137,16 @@ impl Store {
             bail!("`{name}` is not a recording name (see `tma recordings`)");
         }
         let path = self.dir.join(name);
+        if in_use(&path) {
+            bail!("`{name}` is being recorded by a running share");
+        }
         std::fs::remove_file(&path).with_context(|| format!("could not delete {}", path.display()))
     }
 
     /// Make room for one more recording: remove the oldest until fewer
     /// than [`KEEP_COUNT`] remain and a new one at its largest fits in
     /// [`KEEP_BYTES`]. Returns the names removed.
-    fn rotate(&self, now: SystemTime) -> anyhow::Result<Vec<String>> {
+    fn rotate(&self) -> anyhow::Result<Vec<String>> {
         let listed = self.list()?;
         let mut count = listed.len();
         let mut bytes: u64 = listed.iter().map(|entry| entry.bytes).sum();
@@ -158,10 +155,8 @@ impl Store {
             if count < KEEP_COUNT && bytes + MAX_RECORDING_BYTES <= KEEP_BYTES {
                 break;
             }
-            let recent = now
-                .duration_since(entry.modified)
-                .is_ok_and(|age| age < IN_USE);
-            if recent {
+            // Another share's live recording, however quiet, stays.
+            if in_use(&self.dir.join(&entry.name)) {
                 continue;
             }
             if std::fs::remove_file(self.dir.join(&entry.name)).is_ok() {
@@ -178,7 +173,7 @@ impl Store {
     fn create(&self, label: &str, kind: Kind) -> anyhow::Result<(PathBuf, std::fs::File)> {
         self.ensure()?;
         let now = SystemTime::now();
-        let removed = self.rotate(now)?;
+        let removed = self.rotate()?;
         if !removed.is_empty() {
             tracing::debug!(?removed, "removed old recordings");
         }
@@ -194,7 +189,13 @@ impl Store {
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             match options.open(&path) {
-                Ok(file) => return Ok((path, file)),
+                Ok(file) => {
+                    // Held while the share records, so no other tma
+                    // removes it (see `in_use`).
+                    file.try_lock()
+                        .with_context(|| format!("could not lock {}", path.display()))?;
+                    return Ok((path, file));
+                },
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
                 Err(error) => {
                     return Err(error)
@@ -222,6 +223,12 @@ impl Store {
         }
         bail!("no recording `{target}` (see `tma recordings`)")
     }
+}
+
+/// Whether a running share holds this recording's lock.
+fn in_use(path: &Path) -> bool {
+    std::fs::File::open(path)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 /// A plain file name: no separators, no leading dot, nothing to escape.

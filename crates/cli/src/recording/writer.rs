@@ -4,13 +4,19 @@
 //! where it sends), plus the guest events the supervisor is shown. A full
 //! disk or the size limit stops the recording, never the share.
 
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use serde_json::json;
 use tma_protocol::wire::{TermSize, View};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 use super::{Kind, MAX_RECORDING_BYTES, Store};
+
+/// Output is flushed at least this often; guest events at once.
+const FLUSH_EVERY: Duration = Duration::from_secs(1);
 
 /// Room kept below the limit for the marker saying the recording stopped.
 const STOP_ROOM: u64 = 1_024;
@@ -31,6 +37,8 @@ pub(crate) struct Recorder {
     kind: Kind,
     file: Option<BufWriter<tokio::fs::File>>,
     started: Instant,
+    /// When written lines last reached the disk.
+    flushed: Instant,
     written: u64,
     limit: u64,
     /// The end of output cut inside a UTF-8 character, kept for the next
@@ -58,6 +66,7 @@ impl Recorder {
             kind,
             file: Some(BufWriter::new(tokio::fs::File::from_std(file))),
             started: Instant::now(),
+            flushed: Instant::now(),
             written: 0,
             limit: MAX_RECORDING_BYTES,
             partial: Vec::new(),
@@ -81,7 +90,7 @@ impl Recorder {
                 "title": format!("tma share: {label}"),
             }),
         };
-        if let Some(note) = recorder.line(header.to_string()).await {
+        if let Some(note) = recorder.line(header.to_string(), true).await {
             anyhow::bail!("{note}");
         }
         Ok(recorder)
@@ -101,6 +110,8 @@ impl Recorder {
     pub(crate) async fn write(&mut self, entry: Entry<'_>) -> Option<String> {
         self.file.as_ref()?;
         let t = self.elapsed();
+        // Guest events reach the disk at once: they are the audit trail.
+        let urgent = matches!(entry, Entry::Event(_));
         let line = match (self.kind, entry) {
             (Kind::Screen, Entry::Output(bytes)) => {
                 let text = self.take_utf8(bytes);
@@ -114,12 +125,17 @@ impl Recorder {
             },
             (Kind::Screen, Entry::Event(text)) => json!([t, "m", text]),
             (Kind::Conversation, Entry::Conversation(text)) => {
-                let line = match text.strip_prefix(self.conversation.as_str()) {
-                    Some("") => return None,
-                    Some(added) if !self.conversation.is_empty() => {
-                        json!({ "t": t, "append": added })
+                if text == self.conversation {
+                    return None;
+                }
+                let line = match common_prefix(&self.conversation, text) {
+                    0 => json!({ "t": t, "conversation": text }),
+                    keep if keep == self.conversation.len() => {
+                        json!({ "t": t, "append": &text[keep..] })
                     },
-                    _ => json!({ "t": t, "conversation": text }),
+                    // Changed near the end (a message re-rendered): keep
+                    // what is the same, so the file grows by the change.
+                    keep => json!({ "t": t, "keep": keep, "append": &text[keep..] }),
                 };
                 text.clone_into(&mut self.conversation);
                 line
@@ -129,17 +145,27 @@ impl Recorder {
             (Kind::Screen, Entry::Conversation(_))
             | (Kind::Conversation, Entry::Output(_) | Entry::Resize(_)) => return None,
         };
-        self.line(line.to_string()).await
+        self.line(line.to_string(), urgent).await
+    }
+
+    /// Remove a recording that never started: its share did not open.
+    pub(crate) async fn discard(mut self) {
+        self.file = None;
+        let _ = tokio::fs::remove_file(&self.path).await;
     }
 
     /// Flush and close. Called when the share ends.
     pub(crate) async fn finish(&mut self) {
         if let Some(mut file) = self.file.take() {
             let _ = file.flush().await;
+            // Close it now, lock included: tokio would close it later, on
+            // its blocking pool.
+            let file = file.into_inner().into_std().await;
+            let _ = file.unlock();
         }
     }
 
-    async fn line(&mut self, mut line: String) -> Option<String> {
+    async fn line(&mut self, mut line: String, urgent: bool) -> Option<String> {
         line.push('\n');
         let len = line.len() as u64;
         if self.written + len > self.limit.saturating_sub(STOP_ROOM) {
@@ -156,11 +182,15 @@ impl Recorder {
             self.finish().await;
             return Some(format!("{note}; the share goes on"));
         }
+        let flush = urgent || self.flushed.elapsed() >= FLUSH_EVERY;
         let file = self.file.as_mut()?;
         let result = match file.write_all(line.as_bytes()).await {
-            Ok(()) => file.flush().await,
-            Err(error) => Err(error),
+            Ok(()) if flush => file.flush().await,
+            other => other,
         };
+        if flush {
+            self.flushed = Instant::now();
+        }
         match result {
             Ok(()) => {
                 self.written += len;
@@ -213,4 +243,13 @@ impl Recorder {
         self.partial = rest.to_vec();
         out
     }
+}
+
+/// Bytes `a` and `b` start with in common, at a character boundary.
+pub(super) fn common_prefix(a: &str, b: &str) -> usize {
+    let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    (0..=same)
+        .rev()
+        .find(|at| a.is_char_boundary(*at) && b.is_char_boundary(*at))
+        .unwrap_or(0)
 }

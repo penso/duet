@@ -29,8 +29,12 @@ pub(crate) enum Step {
     Event(String),
     /// The whole conversation.
     Conversation(String),
-    /// More conversation, after what is there.
-    Append(String),
+    /// More conversation, after the first `keep` bytes of what is there
+    /// (all of it when `None`).
+    Append {
+        keep: Option<usize>,
+        text: String,
+    },
 }
 
 #[derive(Debug)]
@@ -163,9 +167,13 @@ fn cast_step(value: &Value) -> Option<(f64, Option<Step>)> {
 fn conversation_step(value: &Value) -> Option<(f64, Option<Step>)> {
     let t = value["t"].as_f64().filter(|t| t.is_finite() && *t >= 0.0)?;
     let text = |key: &str| value[key].as_str().map(str::to_owned);
+    let keep = match value.get("keep") {
+        None => None,
+        Some(keep) => Some(usize::try_from(keep.as_u64()?).ok()?),
+    };
     let step = text("conversation")
         .map(Step::Conversation)
-        .or_else(|| text("append").map(Step::Append))
+        .or_else(|| text("append").map(|text| Step::Append { keep, text }))
         .or_else(|| text("event").map(Step::Event))?;
     Some((t, Some(step)))
 }
@@ -216,7 +224,17 @@ impl Playhead {
                 },
                 Step::Event(text) => self.event = Some((*when, text.clone())),
                 Step::Conversation(text) => text.clone_into(&mut self.conversation),
-                Step::Append(text) => self.conversation.push_str(text),
+                Step::Append { keep, text } => {
+                    if let Some(keep) = keep {
+                        // A file could say anything: cut at a character.
+                        let mut at = (*keep).min(self.conversation.len());
+                        while !self.conversation.is_char_boundary(at) {
+                            at -= 1;
+                        }
+                        self.conversation.truncate(at);
+                    }
+                    self.conversation.push_str(text);
+                },
             }
         }
         changed

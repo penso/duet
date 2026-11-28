@@ -383,3 +383,66 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         Some((Outcome::Denied, Delivery::Session))
     );
 }
+
+/// A relay answering `Open` with `opened`, as an older or a current relay
+/// would.
+async fn fake_relay(opened: &'static str) -> anyhow::Result<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        let _open = socket.next().await;
+        let _ = socket.send(Message::Text(opened.into())).await;
+        // Hold the connection until the host closes it.
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    Ok(url)
+}
+
+#[tokio::test]
+async fn a_recorded_share_opens_only_where_guests_are_told() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("tma-host-rec-{}", std::process::id()));
+    let store = || Some(Store::at(dir.clone()));
+    let size = TermSize { cols: 20, rows: 4 };
+    let open_at = |url: String, record| async move {
+        open(
+            &Via::Relay(url),
+            Mode::ReadOnly,
+            Duration::from_secs(60),
+            size,
+            "claude",
+            View::Screen,
+            record,
+        )
+        .await
+    };
+
+    // A relay that predates recording leaves `recorded` out.
+    let old = fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    let refused = open_at(old, store())
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(refused.as_deref(), Some(NOT_TOLD));
+    assert!(
+        Store::at(dir.clone()).list()?.is_empty(),
+        "no recording is left behind"
+    );
+    // Not recording, the same relay is fine.
+    let old = fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    assert!(open_at(old, None).await?.recording.is_none());
+
+    let current =
+        fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t","recorded":true}"#)
+            .await?;
+    let link = open_at(current, store()).await?;
+    assert!(link.recording.as_ref().is_some_and(|path| path.exists()));
+    drop(link);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

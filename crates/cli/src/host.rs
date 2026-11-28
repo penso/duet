@@ -135,8 +135,8 @@ struct Route {
 }
 
 /// Open a session where guests can reach it. With `record`, a recording
-/// starts first (a share that cannot record does not open), and guests are
-/// told the session is recorded.
+/// starts there first (a share that cannot record does not open), and the
+/// session opens only where guests are told it is recorded.
 pub(crate) async fn open(
     via: &Via,
     mode: Mode,
@@ -144,17 +144,49 @@ pub(crate) async fn open(
     size: TermSize,
     label: &str,
     view: View,
-    record: bool,
+    record: Option<Store>,
 ) -> anyhow::Result<Link> {
     let recorder = match record {
-        true => Some(
-            Recorder::create(&Store::open()?, label, view, size)
+        Some(store) => Some(
+            Recorder::create(&store, label, view, size)
                 .await
                 .context("could not start recording")?,
         ),
-        false => None,
+        None => None,
     };
     let recording = recorder.as_ref().map(|recorder| recorder.path().to_owned());
+    let opened = open_session(via, mode, ttl, size, label, view, recorder.is_some()).await;
+    let (conn, join_link) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            if let Some(recorder) = recorder {
+                recorder.discard().await;
+            }
+            return Err(error);
+        },
+    };
+    Ok(Link {
+        conn,
+        join_link,
+        audit: AuditLog::default(),
+        mode,
+        lists: VecDeque::new(),
+        kicked: Kicked::default(),
+        recorder,
+        recording,
+    })
+}
+
+/// The connection to guests, and the join link.
+async fn open_session(
+    via: &Via,
+    mode: Mode,
+    ttl: Duration,
+    size: TermSize,
+    label: &str,
+    view: View,
+    record: bool,
+) -> anyhow::Result<(Conn, String)> {
     let relay = match via {
         Via::Relay(relay) => relay.trim_end_matches('/'),
         Via::Sheprd(endpoints) => {
@@ -162,20 +194,12 @@ pub(crate) async fn open(
             let opened = tma_relay::local::open(mode, ttl, size, label, view);
             opened.session.set_recorded(record);
             let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
-            return Ok(Link {
-                conn: Conn::Local {
-                    session: opened.session,
-                    from_guests: opened.from_guests,
-                    _hosted: hosted,
-                },
-                join_link: invite.to_string(),
-                mode,
-                lists: VecDeque::new(),
-                kicked: Kicked::default(),
-                audit: AuditLog::default(),
-                recorder,
-                recording,
-            });
+            let conn = Conn::Local {
+                session: opened.session,
+                from_guests: opened.from_guests,
+                _hosted: hosted,
+            };
+            return Ok((conn, invite.to_string()));
         },
     };
     let mut socket = connect(relay).await?;
@@ -190,23 +214,31 @@ pub(crate) async fn open(
     send(&mut socket, &open).await?;
     let join_path = match socket.next().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str(&text)? {
-            RelayMessage::Opened { join_path, .. } => join_path,
+            RelayMessage::Opened {
+                join_path,
+                recorded,
+                ..
+            } => {
+                // A relay that predates recording ignores the flag and
+                // never tells guests: recording there would be silent.
+                if record && !recorded {
+                    let _ = socket.close(None).await;
+                    bail!(NOT_TOLD);
+                }
+                join_path
+            },
             RelayMessage::Error { message } => bail!("relay refused the session: {message}"),
             other => bail!("unexpected first message from relay: {other:?}"),
         },
         other => bail!("relay closed before opening the session: {other:?}"),
     };
-    Ok(Link {
-        conn: Conn::Relay(Box::new(socket)),
-        join_link: format!("{relay}{join_path}"),
-        audit: AuditLog::default(),
-        mode,
-        lists: VecDeque::new(),
-        kicked: Kicked::default(),
-        recorder,
-        recording,
-    })
+    Ok((Conn::Relay(Box::new(socket)), format!("{relay}{join_path}")))
 }
+
+/// Why a recorded share did not open on an older relay.
+pub(crate) const NOT_TOLD: &str = "this relay cannot tell guests the share is recorded (it \
+     predates recording), so the share did not open: update the relay, or share without \
+     recording";
 
 /// Reach the relay. With nothing listening on a loopback relay address,
 /// start a relay there first: sharing on this machine needs no setup.

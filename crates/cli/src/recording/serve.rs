@@ -31,10 +31,15 @@ const PAGE: &str = include_str!("../../assets/replay/index.html");
 const SCRIPT: &str = include_str!("../../assets/replay/app.js");
 const STYLE: &str = include_str!("../../assets/replay/app.css");
 
+/// Playheads kept: a few viewers each play on without seeking the
+/// others back to the start.
+const HEADS: usize = 4;
+
 #[derive(Clone)]
 struct Shared {
     timeline: Arc<Timeline>,
-    head: Arc<Mutex<Playhead>>,
+    /// Least recently used first.
+    heads: Arc<Mutex<Vec<Playhead>>>,
 }
 
 pub(crate) async fn run(timeline: Timeline, port: u16) -> anyhow::Result<()> {
@@ -57,10 +62,9 @@ pub(crate) async fn run(timeline: Timeline, port: u16) -> anyhow::Result<()> {
 }
 
 fn router(timeline: Timeline, base: &str) -> Router {
-    let head = Playhead::new(&timeline);
     let shared = Shared {
         timeline: Arc::new(timeline),
-        head: Arc::new(Mutex::new(head)),
+        heads: Arc::new(Mutex::new(Vec::new())),
     };
     Router::new()
         .route(
@@ -153,15 +157,40 @@ async fn frame(
     }
     // Seeking back replays from the start: CPU work, off the runtime.
     tokio::task::spawn_blocking(move || {
-        let mut head = shared
-            .head
+        let mut head = take_head(&shared, at.t);
+        head.seek(&shared.timeline, at.t);
+        let frame = render(&shared.timeline, &head);
+        let mut heads = shared
+            .heads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        head.seek(&shared.timeline, at.t);
-        Json(render(&shared.timeline, &head))
+        if heads.len() >= HEADS {
+            heads.remove(0);
+        }
+        heads.push(head);
+        Json(frame)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// The playhead closest before `t` (the cheapest to move there), else a
+/// new one.
+fn take_head(shared: &Shared, t: f64) -> Playhead {
+    let mut heads = shared
+        .heads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let best = heads
+        .iter()
+        .enumerate()
+        .filter(|(_, head)| head.at() <= t)
+        .max_by(|(_, a), (_, b)| a.at().total_cmp(&b.at()))
+        .map(|(index, _)| index);
+    match best {
+        Some(index) => heads.remove(index),
+        None => Playhead::new(&shared.timeline),
+    }
 }
 
 pub(crate) fn render(timeline: &Timeline, head: &Playhead) -> Value {

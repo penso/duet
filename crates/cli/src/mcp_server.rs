@@ -413,7 +413,10 @@ async fn create(
         source.size,
         &source.label,
         source.view,
-        args.record.unwrap_or(false),
+        args.record
+            .unwrap_or(false)
+            .then(crate::recording::Store::open)
+            .transpose()?,
     )
     .await?;
     let join_link = link.join_link.clone();
