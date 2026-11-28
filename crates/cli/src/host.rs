@@ -349,8 +349,9 @@ impl Link {
                 let who = guests::who(guest.as_ref());
                 let answer = ask(&supervisor.questions, format!("{who} asks for mode {mode}"));
                 let events_tx = events_tx.clone();
+                let kicked = self.kicked.clone();
                 tokio::spawn(async move {
-                    match answer.await {
+                    match unless_kicked(answer.await, &kicked, guest.as_ref()) {
                         Answer::Once => {
                             let _ = events_tx.send(Event::SetMode(mode)).await;
                             let _ = events_tx
@@ -410,6 +411,17 @@ fn ask(questions: &mpsc::Sender<Question>, text: String) -> impl Future<Output =
             return Answer::Unavailable;
         }
         answer.await.unwrap_or(Answer::Unavailable)
+    }
+}
+
+/// A yes to a guest kicked while the question waited becomes a no: the
+/// mode applies to every guest, so a kicked guest's request must not
+/// raise it.
+fn unless_kicked(answer: Answer, kicked: &Kicked, guest: Option<&Guest>) -> Answer {
+    if answer == Answer::Once && kicked.contains(guest) {
+        Answer::Deny
+    } else {
+        answer
     }
 }
 
@@ -674,6 +686,25 @@ mod tests {
         run.await?;
         assert_eq!(outcome(&mut reported).await, Some(Outcome::Denied));
         Ok(())
+    }
+
+    #[test]
+    fn kicked_guests_cannot_be_granted_a_mode() {
+        let kicked = Kicked::default();
+        let alex = alex();
+        assert_eq!(
+            unless_kicked(Answer::Once, &kicked, Some(&alex)),
+            Answer::Once
+        );
+        kicked.insert("g1".into());
+        assert_eq!(
+            unless_kicked(Answer::Once, &kicked, Some(&alex)),
+            Answer::Deny
+        );
+        assert_eq!(
+            unless_kicked(Answer::Revoke, &kicked, Some(&alex)),
+            Answer::Revoke
+        );
     }
 
     #[test]

@@ -250,7 +250,10 @@ Each MCP connection is a guest with its own identity:
   to new guests, or reopen it), and `/tma guests`, `/tma kick <name>`,
   `/tma lock`. Kicking kills that guest's token at the relay without ending
   the share; the host also refuses the guest's requests still waiting for
-  approval. A kicked guest can join again as a new guest through the link
+  approval, mode requests included (a yes becomes a no). A prompt already
+  waiting in Sheprd cannot be withdrawn: Sheprd's guest connection may send
+  only guest prompts, and its contract has no withdraw, so the person can
+  still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
 
 ## Sheprd chats
