@@ -291,6 +291,29 @@ pub(crate) mod tests {
         assert!(Client::from_initialize(&pi).feeds_source);
     }
 
+    #[test]
+    fn codex_declares_forms_and_older_codex_does_not() {
+        // Codex 0.171's TUI, as it sent it on 2026-11-28.
+        let tui = json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {
+                "experimental": { "codex/auth-change": {} },
+                "extensions": { "openai/elicitation": {} },
+                "elicitation": { "form": {}, "url": {} },
+            },
+            "clientInfo": { "name": "codex-mcp-client", "title": "Codex", "version": "0.171.0" },
+        });
+        let client = Client::from_initialize(&tui);
+        assert_eq!(client.name.as_deref(), Some("codex-mcp-client"));
+        assert!(client.elicitation_form);
+        // A Codex that declares no elicitation is never asked.
+        let older = json!({
+            "capabilities": {},
+            "clientInfo": { "name": "codex-mcp-client", "version": "0.40.0" },
+        });
+        assert!(!Client::from_initialize(&older).elicitation_form);
+    }
+
     #[tokio::test]
     async fn requests_match_responses_while_requests_keep_coming() -> anyhow::Result<()> {
         let (peer, mut requests, mut client) = pair();

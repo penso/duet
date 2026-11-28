@@ -180,7 +180,7 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
 |--------------------|------|-------|--------------------|
 | `tma share` PTY    | yes  | yes   | started under tma  |
 | Multiplexer pane   | yes  | yes   | tmux, Herdr, ...   |
-| Harness transcript | yes  | some  | nothing (Claude Code writes need its channel loaded; Codex uses the inbox) |
+| Harness transcript | yes  | some  | nothing (Claude Code writes need its channel loaded; Codex, outside a pane, uses the inbox) |
 | Client-fed (pi)    | yes  | prompts | the tma extension |
 | ACP proxy          | yes  | yes   | ACP-capable client |
 
@@ -293,7 +293,7 @@ the first that can ask that question whole (`Surface::can_ask`, which is
 | `tma share` bar | yes | yes | interactive terminals only |
 | `tma approve` pane | while connected | while connected | `tma mcp` in tmux or Herdr |
 | opencode session form (`opencode/form.rs`) | no | if opencode's server takes forms | `tma mcp` in opencode 2 |
-| MCP elicitation (`elicit.rs`) | no | if the client declared form elicitation | `tma mcp` in any harness |
+| MCP elicitation (`elicit.rs`) | no | if the client declared form elicitation and does not answer by itself | `tma mcp` in any harness |
 
 The elicitation surface sends `elicitation/create` with the whole question
 ("guest Bob (codex, g2) via tma asks: <prompt>", escaped like the approval
@@ -317,6 +317,41 @@ the relay's two minutes) or an error means nobody was there. Notes go out as
 `logging/setLevel`); clients may only log those, so this surface never
 counts as showing and auto mode asks there. A question already open when its
 guest is kicked stays in the dialog, but a yes then delivers nothing.
+
+An answer under 0.6 s (like keys that early in the approval bar) is not
+the person's, whatever it says: the question is asked again once, since
+the person may have been pressing Enter as it appeared, and a second fast
+answer marks the client as answering by itself. It then no longer asks
+for the rest of the share, so questions go to the approve pane or, with
+none, input is refused.
+
+#### Codex
+
+Verified on 2026-11-28 with Codex 0.171 in a live TUI. Codex declares
+`elicitation: { form, url }` and shows tma's form whenever it arrives,
+idle or during a tool call (also under `--approve-for-me`): the boolean is
+a True/False list with the default (False) selected. True, then Enter,
+is `accept` with `allow: true`; Enter on False is `accept` with
+`allow: false`, a no; Esc is `cancel`.
+`codex exec`, and the TUI under `--dangerously-bypass-approvals-and-sandbox`,
+decline every form at once without showing it; with `-a never`, Codex
+refuses the `share` call itself. `harness::Found::answers_questions_itself`
+reads these flags (`--yolo`, `-a never`, `-c approval_policy=never`,
+`mcp_elicitations=false`) from Codex's command line and leaves the
+elicitation surface out; the fast-answer rule above catches the same
+policy set in a config file. A Codex that declares no elicitation is
+never asked.
+
+Codex starts stdio MCP servers with a minimal environment (`HOME`,
+`PATH`, `SHELL`, `TERM`, ...), so `TMUX_PANE` and Herdr's variables never
+reach `tma mcp` unless the server lists them in `env_vars`. `tma install`
+adds that line (`CODEX_ENV_VARS` in `install.rs`) to the
+`[mcp_servers.tma]` table that `codex mcp add` writes, since `mcp add` has
+no option for it. With it, Codex in tmux or Herdr shares the pane and
+approved prompts are typed into it; without it, the transcript and the
+inbox are used. Codex 0.171 has skills instead of custom prompts:
+`tma install` writes `skills/tma/SKILL.md` (`$tma share`) and still
+writes `prompts/tma.md` for older versions.
 
 ### Two-way MCP
 

@@ -142,7 +142,7 @@ tma install            # --dry-run to see what it changes
 ```
 
 Then, in any agent, type `/tma share` (`/tma share auto 60` for a mode and
-minutes; in Codex, `/prompts:tma share`), or just say *"share this with
+minutes; in Codex, `$tma share`), or just say *"share this with
 Alex"*: the agent calls tma's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/tma status`,
 `/tma stop`, and `/tma inbox` do what they say; `/tma audit` shows who
@@ -187,6 +187,30 @@ as notifications, and the footer says while the session is shared. The
 share ends with the pi session (`/new`, `/resume`, `/reload`, quitting).
 To try it without installing: `pi -e crates/cli/assets/pi/tma.ts`.
 
+### Codex
+
+`tma install` registers `tma mcp` with `codex mcp add`, then adds an
+`env_vars` line to its `[mcp_servers.tma]` table: Codex starts MCP servers
+with a minimal environment, and without `TMUX_PANE` (or Herdr's variables)
+tma cannot find the pane Codex runs in and falls back to the inbox. Codex
+0.171 dropped custom prompts for skills, so the command is `$tma share`;
+the `/prompts:tma` file is still written for older versions. To try tma in
+Codex without touching `~/.codex/config.toml`:
+
+```bash
+codex -c 'mcp_servers.tma.command="tma"' -c 'mcp_servers.tma.args=["mcp"]' \
+  -c 'mcp_servers.tma.env_vars=["TMUX","TMUX_PANE","HERDR_PANE_ID","HERDR_SOCKET_PATH"]'
+```
+
+Codex shows tma's questions in its TUI, whether it is idle or running a
+tool: a True/False list with False selected, so Enter alone or Esc
+refuses, and letting a guest through takes Up (True), then Enter. With
+`--dangerously-bypass-approvals-and-sandbox` (or `-a never`), Codex
+declines every question unseen, so tma does not ask there: in tmux or
+Herdr the `tma approve` pane asks instead, else guests can read but not
+send. In any terminal, a prompt you approve waits in tma's inbox, and the
+question says so: ask Codex to check `share_inbox`.
+
 **You always see what guests send, before your agent does.** tma asks in
 your harness itself when it supports MCP elicitation forms (a dialog:
 "guest Bob (codex, g2) via tma asks: ..."; in opencode 2, a form in the
@@ -196,7 +220,9 @@ lets a guest through. Else tma asks in the `tma approve` pane it opens
 below in tmux or Herdr. A prompt too long for Claude Code's dialog goes to that pane
 instead, or is refused without one: it is never shown cut. Where it can do
 neither, guests can read
-but not send. The inbox only holds prompts you approved, for harnesses that
+but not send. An answer faster than a person could give (under 0.6 s) is
+never taken as yours: tma asks once more, and a harness that keeps
+answering by itself is no longer asked. The inbox only holds prompts you approved, for harnesses that
 cannot take them directly.
 
 Every guest has a name (its MCP client's, or one it sets), shown on each

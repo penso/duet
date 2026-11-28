@@ -79,6 +79,9 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
             continue;
         }
         let result = match (harness, harness.command(&exe, relay)) {
+            (Harness::Codex, Some(args)) => run_command(&args, dry_run)
+                .and_then(|()| codex_env_vars(dry_run))
+                .and_then(|()| write_slash_command(harness, dry_run)),
             (_, Some(args)) => {
                 run_command(&args, dry_run).and_then(|()| write_slash_command(harness, dry_run))
             },
@@ -101,8 +104,8 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
     }
     if done > 0 && !dry_run {
         println!(
-            "\nRestart running agents, then type `/tma share` (in Codex, `/prompts:tma share`) \
-             or just ask: \"share this session\". In a running pi, `/reload` loads the extension."
+            "\nRestart running agents, then type `/tma share` (in Codex, `$tma share`) or just \
+             ask: \"share this session\". In a running pi, `/reload` loads the extension."
         );
     }
     Ok(())
@@ -148,12 +151,9 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
                 .join("commands/tma.md"),
             markdown(true),
         ),
-        Harness::Codex => (
-            env_dir("CODEX_HOME")
-                .unwrap_or_else(|| home.join(".codex"))
-                .join("prompts/tma.md"),
-            markdown(true),
-        ),
+        // Codex 0.171 dropped custom prompts (`/prompts:tma`) for skills,
+        // typed `$tma`; older versions get the prompt too (`codex_prompt`).
+        Harness::Codex => (codex_home()?.join("skills/tma/SKILL.md"), codex_skill()),
         Harness::Opencode => (
             opencode_config()?.with_file_name("command").join("tma.md"),
             markdown(false),
@@ -171,16 +171,44 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
     })
 }
 
+/// The `$tma` skill of current Codex versions.
+fn codex_skill() -> String {
+    format!(
+        "---\nname: tma\ndescription: \"{}. Use when the user types $tma or asks to share this \
+         session.\"\n---\n\nThe user's words after `$tma` are the command. Handle {}",
+        catalog::COMMAND_DESCRIPTION,
+        catalog::command_body("<command>").replacen("/tma", "$tma", 1)
+    )
+}
+
+/// `/prompts:tma`, for Codex versions before skills.
+fn codex_prompt() -> anyhow::Result<(PathBuf, String)> {
+    Ok((
+        codex_home()?.join("prompts/tma.md"),
+        format!(
+            "---\ndescription: {}\nargument-hint: share [read-only|ask|auto|bypass] [minutes] | \
+             status | stop | inbox | guests | kick <name> | lock | audit\n---\n\n{}",
+            catalog::COMMAND_DESCRIPTION,
+            catalog::command_body("$ARGUMENTS")
+        ),
+    ))
+}
+
 fn write_slash_command(harness: Harness, dry_run: bool) -> anyhow::Result<()> {
-    let (path, content) = slash_command(harness)?;
-    println!("  write {}", path.display());
-    if dry_run {
-        return Ok(());
+    let mut files = vec![slash_command(harness)?];
+    if harness == Harness::Codex {
+        files.push(codex_prompt()?);
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    for (path, content) in files {
+        println!("  write {}", path.display());
+        if dry_run {
+            continue;
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, content)?;
     }
-    std::fs::write(&path, content)?;
     Ok(())
 }
 
@@ -210,6 +238,76 @@ fn run_command(args: &[String], dry_run: bool) -> anyhow::Result<()> {
         bail!("exited with {status}");
     }
     Ok(())
+}
+
+/// What `tma mcp` reads to find the pane (tmux, Herdr) or Sheprd chat it
+/// runs in, and Codex's own directory. Codex starts MCP servers with a
+/// minimal environment and passes on only the variables a server names.
+const CODEX_ENV_VARS: &[&str] = &[
+    "TMUX",
+    "TMUX_PANE",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SOCKET_PATH",
+    "HC_TERMINAL_ID",
+    "SHEPRD_CHAT_ENDPOINT",
+    "CODEX_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
+/// `codex mcp add` has no option for `env_vars`: add the line to the
+/// `[mcp_servers.tma]` table it just wrote, leaving the rest of the file
+/// as it is.
+fn codex_env_vars(dry_run: bool) -> anyhow::Result<()> {
+    let path = codex_home()?.join("config.toml");
+    println!("  write env_vars for tma in {}", path.display());
+    if dry_run {
+        return Ok(());
+    }
+    let config =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let updated = with_env_vars(&config)
+        .with_context(|| format!("no [mcp_servers.tma] table in {}", path.display()))?;
+    std::fs::write(&path, updated)?;
+    Ok(())
+}
+
+/// `config` with `env_vars` set in its `[mcp_servers.tma]` table, or
+/// `None` without that table.
+fn with_env_vars(config: &str) -> Option<String> {
+    let header = |line: &str| line.trim_start().starts_with('[');
+    let lines: Vec<&str> = config.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.trim() == "[mcp_servers.tma]")?;
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| header(line))
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    let names: Vec<String> = CODEX_ENV_VARS
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    let env_vars = format!("env_vars = [{}]", names.join(", "));
+    let mut out: Vec<&str> = lines[..=start].to_vec();
+    out.push(&env_vars);
+    out.extend(
+        lines[start + 1..end]
+            .iter()
+            .filter(|line| !line.trim_start().starts_with("env_vars"))
+            .copied(),
+    );
+    out.extend_from_slice(&lines[end..]);
+    Some(out.join("\n") + "\n")
+}
+
+fn codex_home() -> anyhow::Result<PathBuf> {
+    match std::env::var_os("CODEX_HOME") {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => {
+            Ok(PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".codex"))
+        },
+    }
 }
 
 /// opencode has no `mcp add`; merge an entry into its global config.
@@ -286,6 +384,20 @@ mod tests {
         assert!(gemini.ends_with(".gemini/commands/tma.toml"));
         assert!(text.contains("`/tma {{args}}`, with"));
         assert!(text.contains("prompt = \"\"\"\n"));
+        let (codex, text) = slash_command(Harness::Codex)?;
+        assert!(
+            codex.ends_with("skills/tma/SKILL.md"),
+            "{}",
+            codex.display()
+        );
+        assert!(
+            text.starts_with("---\nname: tma\ndescription: \""),
+            "{text}"
+        );
+        assert!(text.contains("Handle `$tma <command>`, with"), "{text}");
+        let (prompt, text) = codex_prompt()?;
+        assert!(prompt.ends_with("prompts/tma.md"));
+        assert!(text.contains("`/tma $ARGUMENTS`, with"));
         let (opencode, _) = slash_command(Harness::Opencode)?;
         assert!(
             opencode.ends_with("opencode/command/tma.md"),
@@ -293,6 +405,33 @@ mod tests {
             opencode.display()
         );
         Ok(())
+    }
+
+    #[test]
+    fn codex_gets_the_variables_that_find_its_pane() {
+        // As `codex mcp add tma --env TMA_RELAY=x -- /bin/tma mcp` writes it.
+        let config = "# mine\nmodel = \"x\"\n\n[mcp_servers.tma]\ncommand = \"/bin/tma\"\n\
+                      args = [\"mcp\"]\n\n[mcp_servers.tma.env]\nTMA_RELAY = \"x\"\n";
+        let updated = with_env_vars(config).unwrap_or_default();
+        let parsed: toml::Table = toml::from_str(&updated).unwrap_or_default();
+        let tma = &parsed["mcp_servers"]["tma"];
+        let names: Vec<&str> = tma["env_vars"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str())
+            .collect();
+        assert_eq!(names, CODEX_ENV_VARS);
+        assert_eq!(tma["command"].as_str(), Some("/bin/tma"));
+        assert_eq!(tma["env"]["TMA_RELAY"].as_str(), Some("x"));
+        assert!(updated.starts_with("# mine\nmodel = \"x\"\n"), "{updated}");
+        // Installing again replaces the line rather than adding another.
+        let again = with_env_vars(&updated).unwrap_or_default();
+        assert_eq!(again, updated);
+        assert_eq!(
+            with_env_vars("[mcp_servers.other]\ncommand = \"o\"\n"),
+            None
+        );
     }
 
     #[test]

@@ -5,8 +5,21 @@
 //! Log notifications may only be logged by a client, so this surface asks
 //! but never counts as showing: in auto mode it still asks for every guest
 //! prompt.
+//!
+//! Some clients answer without showing anything: Codex with approvals
+//! bypassed declines every question at once. An answer faster than a
+//! person could give it is never taken as theirs: the question is asked
+//! once more (the person may have been typing), and a second fast answer
+//! marks the client as answering by itself, so it stops counting as a
+//! surface that asks.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -21,6 +34,14 @@ use crate::{
 /// How long a question waits for the person: under the relay's two
 /// minutes, so the guest hears the answer rather than a timeout.
 pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(110);
+
+/// Answers faster than this are not the person's, like keys pressed
+/// within this long of a question appearing in the approval bar.
+const HUMAN_DELAY: Duration = Duration::from_millis(600);
+
+/// How many times a question is asked before fast answers mean the client
+/// answers by itself.
+const ATTEMPTS: usize = 2;
 
 /// The field of the form that says yes or no.
 const ALLOW: &str = "allow";
@@ -47,6 +68,10 @@ pub(crate) struct Elicitation {
     inbox: bool,
     /// Columns per line of the message; `None` reads the terminal's.
     width: Option<usize>,
+    /// Answers sooner than this are not the person's.
+    human_delay: Duration,
+    /// The client answered by itself, too fast for a person.
+    automatic: Arc<AtomicBool>,
 }
 
 impl Elicitation {
@@ -56,9 +81,13 @@ impl Elicitation {
             timeout: ANSWER_TIMEOUT,
             inbox,
             width: None,
+            human_delay: HUMAN_DELAY,
+            automatic: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    /// For tests: answers count however fast they come, unless
+    /// `human_delay` says otherwise.
     #[cfg(test)]
     fn with_timeout(peer: Peer, timeout: Duration, inbox: bool) -> Self {
         Self {
@@ -66,6 +95,8 @@ impl Elicitation {
             timeout,
             inbox,
             width: Some(FALLBACK_WIDTH),
+            human_delay: Duration::ZERO,
+            automatic: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -87,7 +118,7 @@ impl Surface for Elicitation {
     fn reach(&self) -> Reach {
         Reach {
             shows: false,
-            asks: self.peer.client().elicitation_form,
+            asks: self.peer.client().elicitation_form && !self.automatic.load(Ordering::Relaxed),
         }
     }
 
@@ -105,7 +136,8 @@ impl Surface for Elicitation {
     }
 
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
-        let (peer, timeout) = (self.peer.clone(), self.timeout);
+        let (peer, timeout, human_delay) = (self.peer.clone(), self.timeout, self.human_delay);
+        let automatic = self.automatic.clone();
         let message = self.message(asked);
         let (title, description) = after(&asked.request, self.inbox);
         Box::pin(async move {
@@ -113,14 +145,19 @@ impl Surface for Elicitation {
                 tracing::debug!("question too long to show whole in the harness dialog");
                 return Answer::Unavailable;
             };
-            let reply = peer
-                .request(
-                    "elicitation/create",
-                    form(&message, title, description),
-                    timeout,
-                )
-                .await;
-            answer(reply)
+            let params = form(&message, title, description);
+            for _ in 0..ATTEMPTS {
+                let started = Instant::now();
+                let reply = peer
+                    .request("elicitation/create", params.clone(), timeout)
+                    .await;
+                if started.elapsed() >= human_delay {
+                    return answer(reply);
+                }
+            }
+            tracing::debug!("the client answers tma's questions by itself; not asking it again");
+            automatic.store(true, Ordering::Relaxed);
+            Answer::Unavailable
         })
     }
 }
@@ -337,7 +374,7 @@ mod tests {
         assert!(!dialog.can_ask(&long), "would be folded in the dialog");
 
         let (pane, mut pane_asked, _notes, _live) = crate::surface::tests::live_channel();
-        let supervisor = crate::surface::Supervisor::new(vec![std::sync::Arc::new(dialog), pane]);
+        let supervisor = crate::surface::Supervisor::new(vec![Arc::new(dialog), pane]);
         let answer = supervisor.ask(&long);
         let question = pane_asked.try_recv()?;
         assert!(
@@ -405,6 +442,59 @@ mod tests {
         // What a client sends when the person accepts without touching it.
         let untouched = json!({ "action": "accept", "content": { ALLOW: field["default"] } });
         assert_eq!(answer(Ok(untouched)), Answer::Deny);
+        Ok(())
+    }
+
+    /// A surface that takes answers sooner than `human_delay` for the
+    /// client's own.
+    fn timed(human_delay: Duration) -> (Elicitation, FakeClient) {
+        let (mut surface, client) = elicitation(true, Duration::from_secs(5));
+        surface.human_delay = human_delay;
+        (surface, client)
+    }
+
+    async fn reply(client: &mut FakeClient, request: &Value, result: Value) -> anyhow::Result<()> {
+        client
+            .send(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
+            .await
+    }
+
+    #[tokio::test]
+    async fn instant_answers_are_not_the_person() -> anyhow::Result<()> {
+        // Codex with approvals bypassed declines at once, every time; a
+        // client that accepted at once would be no better.
+        for result in [
+            json!({ "action": "decline" }),
+            json!({ "action": "accept", "content": { "allow": true } }),
+        ] {
+            let (surface, mut client) = timed(Duration::from_secs(5));
+            let answer = tokio::spawn(surface.ask(&bob_asks("run the tests")));
+            for _ in 0..ATTEMPTS {
+                let request = client.next().await?;
+                assert_eq!(request["method"], "elicitation/create");
+                reply(&mut client, &request, result.clone()).await?;
+            }
+            assert_eq!(answer.await?, Answer::Unavailable, "{result}");
+            assert!(!surface.reach().asks, "an automatic client still asks");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_fast_answer_asks_again() -> anyhow::Result<()> {
+        // The person may have been pressing Enter when the form appeared.
+        let delay = Duration::from_millis(50);
+        let (surface, mut client) = timed(delay);
+        let answer = tokio::spawn(surface.ask(&bob_asks("run the tests")));
+        let yes = json!({ "action": "accept", "content": { "allow": true } });
+        let first = client.next().await?;
+        reply(&mut client, &first, json!({ "action": "decline" })).await?;
+        let second = client.next().await?;
+        assert_eq!(second["params"], first["params"]);
+        tokio::time::sleep(delay * 2).await;
+        reply(&mut client, &second, yes).await?;
+        assert_eq!(answer.await?, Answer::Once);
+        assert!(surface.reach().asks);
         Ok(())
     }
 
