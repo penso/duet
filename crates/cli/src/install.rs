@@ -92,6 +92,9 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
             Ok(()) => {
                 done += 1;
                 println!("ok   {}", harness.program());
+                if let Some(note) = launch_note(harness) {
+                    println!("{note}");
+                }
             },
             Err(error) => println!("fail {}: {error:#}", harness.program()),
         }
@@ -104,6 +107,23 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
     }
     Ok(())
 }
+
+/// What a harness needs at launch that install cannot set for it.
+fn launch_note(harness: Harness) -> Option<&'static str> {
+    match harness {
+        Harness::Claude => Some(CLAUDE_CHANNEL_NOTE),
+        Harness::Codex | Harness::Gemini | Harness::Opencode | Harness::Pi => None,
+    }
+}
+
+const CLAUDE_CHANNEL_NOTE: &str = "  \
+note: guest prompts you approve reach Claude Code directly only through tma's channel, a
+  research preview (Claude Code 2.1.80 or later). It is a launch flag, not a setting
+  install can make, so start Claude Code with it when you want that:
+    claude --dangerously-load-development-channels server:tma
+  Claude Code asks you to confirm it at startup. Without it, approved prompts wait in
+  tma's inbox until your agent reads them (`/tma inbox`). Either way you approve every
+  guest prompt first, in Claude Code's own dialog.";
 
 /// Where a harness keeps the user's slash commands, and the file for `/tma`.
 pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String)> {
@@ -308,5 +328,28 @@ mod tests {
         assert!(path.ends_with("extensions/tma.ts"), "{}", path.display());
         assert_eq!(path, pi::extension_path()?);
         Ok(())
+    }
+
+    #[test]
+    fn only_claude_is_told_about_its_channel_flag() {
+        let note = launch_note(Harness::Claude).unwrap_or_default();
+        let flag = format!(
+            "claude --dangerously-load-development-channels server:{}",
+            crate::channel::SERVER_NAME
+        );
+        assert!(note.contains(&flag), "{note}");
+        assert!(note.contains("/tma inbox"));
+        let registered = Harness::Claude
+            .command("/bin/tma", None)
+            .unwrap_or_default();
+        assert!(registered.contains(&crate::channel::SERVER_NAME.to_owned()));
+        for other in [
+            Harness::Codex,
+            Harness::Gemini,
+            Harness::Opencode,
+            Harness::Pi,
+        ] {
+            assert!(launch_note(other).is_none());
+        }
     }
 }

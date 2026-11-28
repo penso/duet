@@ -154,8 +154,17 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    `server:tma` with `--dangerously-load-development-channels` or
    `--channels` (version 2.1.80 or later; events are never acknowledged,
    so tma does not guess). Otherwise, once approved, they wait in
-   `share_inbox`. Prompts are prefixed with a note saying they come from a
-   guest. Every one of these is a delivery path only: the person sees or
+   `share_inbox`, the dialog says so ("Put it in tma's inbox"), and every
+   other tma tool reply tells the agent how many wait, since nothing can
+   push to the model without a channel. Prompts are prefixed with a note
+   saying they come from a guest. `tma install` cannot turn the channel on:
+   it is a launch flag, so install prints it. A channel server must connect
+   on MCP 2025-11-25 or older (Claude Code does not register channels on
+   2026-07-28), so `tma mcp` answers `server/discover` with "unknown method"
+   and never agrees to a revision it does not know. Started with
+   `--mcp-config`, Claude Code warns at startup that no server is named
+   `tma`; the channel still works once the server connects (tested on
+   2.1.318). Every one of these is a delivery path only: the person sees or
    approves the prompt first (see [Visibility](#visibility)).
 4. It returns the join link and paste block to the agent, which gives them to
    the user.
@@ -285,7 +294,16 @@ the first that can ask.
 The elicitation surface sends `elicitation/create` with the whole question
 ("guest Bob (codex, g2) via tma asks: <prompt>", escaped like the approval
 bar, never cut: input too long to review is refused before anything is
-asked) and a one-field form (`allow`, boolean). Accept is a yes unless
+asked) and a one-field form (`allow`, boolean) whose title and description
+say what a yes does (let it through, put it in the inbox, or grant a mode)
+and that it comes from a guest. Claude Code draws each message line on one
+row, cutting the rest with an ellipsis, and shows only the first four rows
+("… (+N more lines)"). So the message holds the question alone, wrapped to
+the width of the terminal `tma mcp` shares with its harness (`/dev/tty`,
+less a margin, 20 to 100 columns, 60 when unknown), and a question that
+still needs more than four rows is not asked there (`Unavailable`): the
+person never approves a part. At 100 columns that is about 400 characters,
+more than the review limit. Accept is a yes unless
 `allow` is false; decline and cancel are a no; no answer within 110 s (under
 the relay's two minutes) or an error means nobody was there. Notes go out as
 `notifications/message` (level `notice`, logger `tma`, following

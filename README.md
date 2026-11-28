@@ -165,11 +165,15 @@ says how guests read and write:
 Transcripts show prompts, answers, and tool calls, never the agent's
 private reasoning. Claude Code takes guest prompts directly only when
 started with tma's channel loaded (a research preview, Claude Code 2.1.80
-or later):
+or later). It is a launch flag, so `tma install` cannot set it, and Claude
+Code asks you to confirm it at startup:
 
 ```bash
 claude --dangerously-load-development-channels server:tma
 ```
+
+Without it, a prompt you approve waits in tma's inbox: the dialog says so,
+and the agent hears about it on its next tma call (or `/tma inbox`).
 
 Without a relay running, `share` starts one on this machine.
 
@@ -187,7 +191,8 @@ To try it without installing: `pi -e crates/cli/assets/pi/tma.ts`.
 your harness itself when it supports MCP elicitation forms (a dialog:
 "guest Bob (codex, g2) via tma asks: ..."; in opencode 2, a form in the
 shared session, in place of the prompt box, where Enter lets it through
-and Esc refuses), else in the `tma approve` pane it opens below in tmux or
+and Esc refuses; a prompt too long for Claude Code's dialog is refused,
+never shown cut), else in the `tma approve` pane it opens below in tmux or
 Herdr. Where it can do neither, guests can read
 but not send. The inbox only holds prompts you approved, for harnesses that
 cannot take them directly.
