@@ -119,6 +119,17 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
+    /// Who also hears about guests joining and their notes, whole: a
+    /// specialist's share waits there for its answer.
+    watch: Option<mpsc::Sender<Watched>>,
+}
+
+/// What a share's watcher hears (see [`Link::watch`]).
+#[derive(Debug)]
+pub(crate) enum Watched {
+    Joined,
+    /// A guest's `send_message`, whole and not yet made safe to print.
+    Note(String),
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -156,6 +167,7 @@ pub(crate) async fn open(
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
                 audit: AuditLog::default(),
+                watch: None,
             });
         },
     };
@@ -183,6 +195,7 @@ pub(crate) async fn open(
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
+        watch: None,
     })
 }
 
@@ -271,6 +284,17 @@ async fn send(socket: &mut Socket, message: &HostMessage) -> anyhow::Result<()> 
 }
 
 impl Link {
+    /// Also tell `to` when a guest joins or sends a note.
+    pub(crate) fn watch(&mut self, to: mpsc::Sender<Watched>) {
+        self.watch = Some(to);
+    }
+
+    fn tell_watcher(&self, watched: Watched) {
+        if let Some(watch) = &self.watch {
+            let _ = watch.try_send(watched);
+        }
+    }
+
     /// Serve the session until `Event::Stop`, the relay closes, or a revoke.
     pub(crate) async fn run(
         mut self,
@@ -438,8 +462,12 @@ impl Link {
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
                 supervisor.note(format!("{who} says: {}", printable(&text, 200)));
+                self.tell_watcher(Watched::Note(text));
             },
             RelayMessage::GuestChanged { guest, change } => {
+                if change == GuestChange::Joined {
+                    self.tell_watcher(Watched::Joined);
+                }
                 let who = guests::who(Some(&guest));
                 let what = match change {
                     GuestChange::Joined => "joined",

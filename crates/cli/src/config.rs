@@ -19,13 +19,18 @@ struct Config {
     relay: Option<String>,
 }
 
-/// `$XDG_CONFIG_HOME/tma/config.toml`, else `~/.config/tma/config.toml`.
-fn path() -> Option<PathBuf> {
+/// `$XDG_CONFIG_HOME/tma`, else `~/.config/tma`.
+pub(crate) fn dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
-    Some(base.join("tma").join("config.toml"))
+    Some(base.join("tma"))
+}
+
+/// `$XDG_CONFIG_HOME/tma/config.toml`, else `~/.config/tma/config.toml`.
+fn path() -> Option<PathBuf> {
+    Some(dir()?.join("config.toml"))
 }
 
 fn load(path: &Path) -> anyhow::Result<Config> {

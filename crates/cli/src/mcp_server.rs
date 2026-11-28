@@ -30,6 +30,7 @@ use crate::{
     opencode::FormSurface,
     sink::Sink,
     source::{self, Context, Kind, Source},
+    specialist,
     surface::{ChannelSurface, Supervisor, Surface},
 };
 
@@ -201,6 +202,10 @@ async fn call(
         *active = None;
     }
     let name = params["name"].as_str().unwrap_or_default();
+    if specialist::handles(name) {
+        let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+        return specialist::call(name, relay, peer, || context(peer, feed), arguments).await;
+    }
     match name {
         "share" => {
             if let Some(share) = active.as_ref() {
@@ -370,6 +375,18 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
     }
 }
 
+/// What finding the session to share needs to know about the client.
+fn context(peer: &Peer, feed: &Feed) -> Context {
+    let client = peer.client();
+    Context {
+        client_version: client.version.clone(),
+        notifications: peer.sender(),
+        client_feed: client
+            .feeds_source
+            .then(|| feed.connect(peer.clone(), client_label(&client))),
+    }
+}
+
 async fn create(
     relay: &Route,
     peer: &Peer,
@@ -379,14 +396,7 @@ async fn create(
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
     let client = peer.client();
-    let context = Context {
-        client_version: client.version.clone(),
-        notifications: peer.sender(),
-        client_feed: client
-            .feeds_source
-            .then(|| feed.connect(peer.clone(), client_label(&client))),
-    };
-    let source = Source::detect(&context).await?;
+    let source = Source::detect(&context(peer, feed)).await?;
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
     let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();

@@ -9,7 +9,7 @@
 //! Links are either `tma+sheprd://…` (end to end, through Sheprd's relays)
 //! or a tma relay's `http(s)://…/j/<session>/<token>`.
 
-mod channel;
+pub(crate) mod channel;
 mod http;
 mod proxy;
 mod viewer;

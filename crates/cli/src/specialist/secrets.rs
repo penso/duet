@@ -1,0 +1,152 @@
+//! What never leaves for a specialist: files named like secrets, and text
+//! holding a credential tma can recognise. Checks are deliberately
+//! conservative (well-known token shapes and private keys), so a hit is
+//! almost always real; the person still reviews everything sent.
+
+use std::path::{Component, Path};
+
+/// Directories whose files are secrets wherever they sit.
+const SECRET_DIRS: [&str; 5] = [".ssh", ".aws", ".gnupg", ".docker", ".kube"];
+
+/// File names that hold credentials, matched exactly (lowercase).
+const SECRET_FILES: [&str; 9] = [
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".htpasswd",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+];
+
+/// Extensions of keys and keystores (lowercase).
+const SECRET_EXTENSIONS: [&str; 8] = ["pem", "key", "p12", "pfx", "jks", "keystore", "asc", "kdbx"];
+
+/// Why a file must not be sent, from its path alone.
+pub(crate) fn secret_path(path: &Path) -> Option<&'static str> {
+    let in_secret_dir = path.components().any(|part| match part {
+        Component::Normal(name) => SECRET_DIRS.contains(&name.to_string_lossy().as_ref()),
+        _ => false,
+    });
+    if in_secret_dir {
+        return Some("it is in a credentials directory");
+    }
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    let template = [".example", ".sample", ".template", ".dist"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    if (name == ".env" || name.starts_with(".env.")) && !template {
+        return Some("it is an environment file");
+    }
+    if SECRET_FILES.contains(&name.as_str()) || name.starts_with("id_rsa") {
+        return Some("it is a credentials file");
+    }
+    if name.starts_with("credentials") || name.starts_with("secrets.") {
+        return Some("it is named like a credentials file");
+    }
+    let extension = Path::new(&name)
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    SECRET_EXTENSIONS
+        .contains(&extension.as_str())
+        .then_some("it is a key or keystore")
+}
+
+/// Token prefixes, what they are, and how many token characters must
+/// follow for a match.
+const TOKENS: [(&str, &str, usize); 16] = [
+    ("AKIA", "an AWS access key", 16),
+    ("ASIA", "an AWS access key", 16),
+    ("ghp_", "a GitHub token", 30),
+    ("gho_", "a GitHub token", 30),
+    ("ghu_", "a GitHub token", 30),
+    ("ghs_", "a GitHub token", 30),
+    ("ghr_", "a GitHub token", 30),
+    ("github_pat_", "a GitHub token", 30),
+    ("glpat-", "a GitLab token", 20),
+    ("sk-ant-", "an Anthropic API key", 30),
+    ("sk-proj-", "an OpenAI API key", 30),
+    ("xoxb-", "a Slack token", 20),
+    ("xoxp-", "a Slack token", 20),
+    ("AIza", "a Google API key", 35),
+    ("npm_", "an npm token", 36),
+    ("sk_live_", "a Stripe key", 20),
+];
+
+/// What credential `text` seems to hold, if any.
+pub(crate) fn find_secret(text: &str) -> Option<&'static str> {
+    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
+        return Some("a private key");
+    }
+    TOKENS.iter().find_map(|(prefix, what, length)| {
+        text.match_indices(prefix)
+            .any(|(at, _)| {
+                let starts_word = text[..at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+                let run = text[at + prefix.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    .count();
+                starts_word && run >= *length
+            })
+            .then_some(*what)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_files_are_known_by_name() {
+        for secret in [
+            ".env",
+            "app/.env.production",
+            "deploy/server.pem",
+            "home/.ssh/config",
+            "id_rsa.pub",
+            "id_ed25519",
+            "config/credentials.json",
+            "secrets.yaml",
+            ".npmrc",
+            "CERT.P12",
+        ] {
+            assert!(secret_path(Path::new(secret)).is_some(), "{secret}");
+        }
+        for fine in [
+            "src/main.rs",
+            ".env.example",
+            "docs/keys.md",
+            "crates/relay/src/token.rs",
+            "README.md",
+        ] {
+            assert_eq!(secret_path(Path::new(fine)), None, "{fine}");
+        }
+    }
+
+    #[test]
+    fn known_token_shapes_are_found_and_lookalikes_are_not() {
+        let aws = "key = AKIAIOSFODNN7EXAMPLE\n";
+        assert_eq!(find_secret(aws), Some("an AWS access key"));
+        let github = format!("token: ghp_{}", "a1".repeat(18));
+        assert_eq!(find_secret(&github), Some("a GitHub token"));
+        let anthropic = format!("ANTHROPIC_API_KEY=sk-ant-api03-{}", "x".repeat(40));
+        assert_eq!(find_secret(&anthropic), Some("an Anthropic API key"));
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk=\n";
+        assert_eq!(find_secret(key), Some("a private key"));
+        for fine in [
+            "fn ghp_parse() {}",
+            "let task = TASKAKIAIOSFODNN7EXAMPLE;",
+            "the token is stored hashed",
+            "-----BEGIN PUBLIC KEY-----",
+            "sk-ant- is the prefix",
+        ] {
+            assert_eq!(find_secret(fine), None, "{fine}");
+        }
+    }
+}

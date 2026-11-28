@@ -103,7 +103,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    Claude Code, Codex, opencode, Gemini CLI, and pi through an extension
    (see [pi](#pi)). Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
-   `share_wait`, `share_post`, `share_audit`, plus a `/tma` slash command
+   `share_wait`, `share_post`, `share_audit`, `specialists`, and
+   `ask_specialist` (see [Specialists](#specialists)), plus a `/tma` slash command
    per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
@@ -534,6 +535,102 @@ Only when the chat answers `unsupported` (Sheprd before revision 6) does
 tma fall back to a plain prompt framed as a guest's, and then only through
 tma's own approval as the mode requires, as before guest prompts existed.
 
+## Specialists
+
+The host's agent, when stuck, can ask an expert agent the person set up,
+through tma, always with the person's approval
+(`crates/cli/src/specialist/`).
+
+- **Directory**: `~/.config/tma/specialists.toml` (`XDG_CONFIG_HOME`
+  moves it), kept with `tma specialist add|list|remove`, written `0600`.
+  Each `[[specialist]]` has a `name` (letters, digits, `-_.`, 32 bytes),
+  a one-line `description`, `timeout_secs` (default 300, 30 to 1800), and
+  exactly one of `command` (a program and arguments) or `link` (a join
+  link to a long-lived shared session of a specialist agent). A link is a
+  credential: kept in a `SecretString`, never printed, shown only as its
+  host.
+- **Tools** in `tma mcp`: `specialists` lists them; `ask_specialist {
+  name, question, include_code? }` asks one.
+
+```mermaid
+sequenceDiagram
+    participant A as Host agent
+    participant T as tma mcp
+    participant P as Person (harness dialog)
+    participant S as Specialist
+    A->>T: ask_specialist(name, question, files)
+    Note over T: checks: question ≤ 2,000 chars, no credential;<br/>files tracked, not ignored, not secret, text, bounded
+    T->>P: the whole question, the session it reads, files and sizes
+    P-->>T: yes (a tick on every page)
+    T->>T: open a read-only share for it alone
+    T->>S: briefing (stdin, or a short prompt + briefing share)
+    S->>T: reads the share (locked once it joined)
+    S-->>T: answer (output, or send_message on the share)
+    T->>T: stop the share(s)
+    T-->>A: the answer, labelled untrusted
+```
+
+1. **Checks before asking**: the specialist exists; the question is
+   1 to 2,000 characters with no credential `specialist::secrets`
+   recognises (private keys and well-known token shapes: AWS, GitHub,
+   GitLab, Anthropic, OpenAI, Slack, Google, npm, Stripe). `include_code`
+   takes at most 8 paths, relative to the agent's directory, each inside
+   the git work tree after resolving symlinks, tracked (`git ls-files
+   --error-unmatch`), not matched by ignore rules (`git check-ignore
+   --no-index`, so a tracked but ignored file is refused too), not named
+   like a secret (`.env*` but templates, keys and keystores, `.ssh/`,
+   `.aws/`, `.netrc`, `credentials*`, ...), UTF-8 text, at most 64 KiB
+   each and 128 KiB in all, and holding no credential. One refusal
+   refuses the ask; the agent can ask again without it.
+2. **Approval** in the harness's own dialog only (MCP elicitation;
+   `Elicitation::confirm`): the whole question, the specialist and where
+   it runs, the session it may read (label and view) and for how long, and
+   each file's name and size, escaped like guest input. Claude Code shows
+   four rows per dialog, so the text is cut into pages of four rows, each
+   its own form; every page but the last needs a tick to go on, the last
+   a tick to send, and every form starts unticked, so a stray Enter
+   refuses. More than 8 pages is refused as too long to review. A client
+   without forms, one that answers by itself (`answers_questions_itself`,
+   or two answers under 0.6 s), or no answer means nothing is sent.
+3. **The share**: a new share of the same source `share` would pick,
+   opened in `read-only` on the configured route, with a supervisor whose
+   only surface shows notes and can ask nothing: guest input is refused by
+   the mode, and a mode request finds nobody to ask (`NoSupervisor`).
+   `Link::watch` tells tma when a guest joins (the share is then locked
+   to newcomers) and hands over guest notes whole. Its TTL is the timeout
+   plus 30 s, as a backstop; it is stopped as soon as the ask ends.
+4. **Reaching it**:
+   - **command**: started in a new private directory (`0700`), with the
+     briefing on stdin, `{link}` and `{mcp_config}` in its arguments
+     replaced by the share's link and a `0600` MCP config naming `tma join
+     --mcp <link>`, the same in `TMA_SPECIALIST_LINK` and
+     `TMA_SPECIALIST_MCP_CONFIG`, and without the host's terminal and chat
+     variables (`TMUX*`, Herdr, Zellij, `SHEPRD_CHAT_ENDPOINT`). Its
+     stdout (first 32 KiB, the rest read and dropped) is the answer when
+     it exits successfully; a `send_message` on the share answers first
+     and ends it. It runs as the person: its own permissions decide what
+     else it reaches.
+   - **link**: tma joins the specialist's session as a guest and sends one
+     prompt, short enough for that session's supervisor to review whole
+     (`host::REVIEW_LIMIT`): it names a second read-only share whose
+     conversation is the briefing (at most 64 KiB, the relay's
+     conversation limit). The specialist's own human approves that prompt
+     as any guest prompt. The answer is the first `send_message` on either
+     share (at most 4,000 characters, the relay's limit).
+5. **The answer** goes to the host's agent fenced with a random mark and
+   labelled as another agent's untrusted advice, control characters
+   replaced. Timeouts and failures say the access has ended.
+6. **Audit**: every ask, refused or not, is one JSON line in
+   `$XDG_STATE_HOME/tma/specialists.log` (else `~/.local/state/tma/`,
+   rotated past 1 MiB): time, specialist, question length, file names and
+   sizes, the approval, the outcome, answer length, and how many guests
+   joined; never the question, files, or answer. The share's own relay
+   audit applies as for any share.
+
+The stdio server handles one call at a time, so other tma tools wait while
+an ask runs (up to its timeout), as they do for `share_wait`; the
+person's dialog is answered meanwhile.
+
 ## Host MCP (`tma mcp`)
 
 So that the host's own agent knows how to share ("partage à X"): a stdio MCP
@@ -633,7 +730,7 @@ sequenceDiagram
 | Crate          | Role                                         |
 |----------------|----------------------------------------------|
 | `tma-protocol` | Wire types and access policy                 |
-| `tma` (cli)    | `share`, `join`, `mcp`, `install`, `doctor`, `relay` |
+| `tma` (cli)    | `share`, `join`, `mcp`, `install`, `doctor`, `relay`, `specialist` |
 | `tma-relay`    | axum, WSS for hosts, HTTP MCP, local session |
 
 Likely dependencies: `tokio`, `portable-pty`, `vt100`, `axum`, `rmcp` (official

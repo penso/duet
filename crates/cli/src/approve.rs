@@ -54,6 +54,12 @@ const ARM_AFTER: Duration = Duration::from_millis(600);
 /// The name is random and creation fails if it exists, so another user
 /// cannot plant the directory (or a symlink) in a shared `/tmp` first.
 pub(crate) fn private_socket_path() -> anyhow::Result<PathBuf> {
+    Ok(private_dir()?.join("approve.sock"))
+}
+
+/// A new directory only this user can enter, under `XDG_RUNTIME_DIR` or
+/// the temporary directory.
+pub(crate) fn private_dir() -> anyhow::Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -65,7 +71,7 @@ pub(crate) fn private_socket_path() -> anyhow::Result<PathBuf> {
         .create(&dir)
         .with_context(|| format!("could not create {}", dir.display()))?;
     owner_of_private_dir(&dir)?;
-    Ok(dir.join("approve.sock"))
+    Ok(dir)
 }
 
 /// The owner of `dir`, after checking it is a real directory that only its

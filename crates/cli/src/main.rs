@@ -27,6 +27,7 @@ mod share;
 mod sheprd;
 mod sink;
 mod source;
+mod specialist;
 mod surface;
 mod transcript;
 
@@ -148,6 +149,11 @@ enum Command {
     },
     /// Run a relay.
     Relay(relay::RelayArgs),
+    /// Keep the specialists `tma mcp`'s ask_specialist may consult.
+    Specialist {
+        #[command(subcommand)]
+        command: specialist::Command,
+    },
 }
 
 #[tokio::main]
@@ -179,5 +185,6 @@ async fn main() -> anyhow::Result<()> {
         Command::Doctor { relay } => doctor::run(&config::relay(relay)?).await,
         Command::Approve { socket } => approve::client(&socket).await,
         Command::Relay(args) => relay::run(args).await,
+        Command::Specialist { command } => specialist::run(command),
     }
 }
