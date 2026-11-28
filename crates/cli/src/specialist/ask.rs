@@ -361,27 +361,39 @@ impl Share {
     }
 }
 
-/// Close a share to newcomers once someone joined; notes are answers.
+/// Close a share to newcomers once someone joined. Only that first
+/// guest's notes are answers: a note from anyone else is ignored.
 async fn watch(
     mut watched: mpsc::Receiver<Watched>,
     events: mpsc::Sender<Event>,
     notes: mpsc::Sender<String>,
     joined: Arc<AtomicUsize>,
 ) {
-    let mut first = true;
+    let mut first: Option<String> = None;
     while let Some(event) = watched.recv().await {
         match event {
-            Watched::Joined => {
+            Watched::Joined(guest) => {
                 joined.fetch_add(1, Ordering::Relaxed);
-                if std::mem::take(&mut first) {
+                if first.is_none() {
+                    first = Some(guest);
                     let _ = events.send(Event::Lock(true)).await;
                 }
             },
-            Watched::Note(text) => {
-                let _ = notes.try_send(text);
+            Watched::Note(guest, text) => {
+                if answers_from(first.as_deref(), guest.as_deref()) {
+                    let _ = notes.try_send(text);
+                } else {
+                    tracing::debug!("ignored a note from a guest that is not the specialist");
+                }
             },
         }
     }
+}
+
+/// Whether a note from `guest` counts as the answer: only from the first
+/// guest that joined, named by the relay.
+fn answers_from(first: Option<&str>, guest: Option<&str>) -> bool {
+    first.is_some() && first == guest
 }
 
 /// The specialist's share tells the person what happens (joins, the lock)
@@ -424,6 +436,17 @@ mod tests {
             request: Request::Mode(Mode::Bypass),
         };
         assert_eq!(supervisor.ask(&asked).await, Answer::Unavailable);
+    }
+
+    #[test]
+    fn only_the_first_guest_answers() {
+        assert!(answers_from(Some("g1"), Some("g1")));
+        assert!(!answers_from(Some("g1"), Some("g2")));
+        assert!(
+            !answers_from(Some("g1"), None),
+            "an unnamed note is nobody's"
+        );
+        assert!(!answers_from(None, Some("g1")), "nobody joined yet");
     }
 
     #[test]

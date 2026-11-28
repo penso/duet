@@ -30,8 +30,8 @@ use crate::{Route, mcp_peer::Peer, source::Context};
 pub(crate) enum Command {
     /// Add a specialist: `--link <join link>` for a long-lived shared
     /// session, or a command after `--`, started for each question with it
-    /// on stdin (`{link}` and `{mcp_config}` in its arguments become the
-    /// read-only share's link and an MCP config file for it).
+    /// on stdin (`{mcp_config}` in its arguments becomes an MCP config file
+    /// for the read-only share; its link is in `TMA_SPECIALIST_LINK`).
     Add {
         name: String,
         /// One line: what it knows, so the agent picks the right one.

@@ -40,8 +40,10 @@ pub(crate) enum Ended {
 
 /// Start `command` in a new private directory, give it `briefing` on
 /// stdin, and take its output (or a note on the share) as the answer.
-/// `{link}` and `{mcp_config}` in its arguments become the share's link
-/// and an MCP config file that reaches it through `tma join --mcp`.
+/// `{mcp_config}` in its arguments becomes an MCP config file that reaches
+/// the share through `tma join --mcp`. The link itself is never put in a
+/// command line, where other users of this machine could read it: it is in
+/// `TMA_SPECIALIST_LINK`, and in the config's `env`.
 pub(crate) async fn command(
     command: &[String],
     briefing: &str,
@@ -73,10 +75,7 @@ async fn run_command(
     let config_path = config.to_string_lossy();
     let args: Vec<String> = command
         .iter()
-        .map(|arg| {
-            arg.replace("{link}", link)
-                .replace("{mcp_config}", &config_path)
-        })
+        .map(|arg| arg.replace("{mcp_config}", &config_path))
         .collect();
     let Some((program, rest)) = args.split_first() else {
         return Ended::Failed("the specialist has no command".into());
@@ -149,7 +148,8 @@ async fn read_bounded(pipe: &mut (impl tokio::io::AsyncRead + Unpin)) -> (Vec<u8
 }
 
 /// `{"mcpServers": {"tma": …}}`: the share's guest tools through this
-/// binary's `tma join --mcp`, readable by its owner only.
+/// binary's `tma join --mcp`, the link in its environment
+/// (`TMA_JOIN_LINK`), readable by its owner only.
 fn write_mcp_config(path: &Path, link: &str) -> anyhow::Result<()> {
     use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
     let exe = std::env::current_exe().context("cannot find the tma binary")?;
@@ -158,7 +158,8 @@ fn write_mcp_config(path: &Path, link: &str) -> anyhow::Result<()> {
             "tma": {
                 "type": "stdio",
                 "command": exe.to_string_lossy(),
-                "args": ["join", "--mcp", link],
+                "args": ["join", "--mcp"],
+                "env": { "TMA_JOIN_LINK": link },
             },
         },
     });
@@ -300,7 +301,11 @@ mod tests {
         let config: Value = serde_json::from_str(config).unwrap_or_default();
         assert_eq!(
             config["mcpServers"]["tma"]["args"],
-            json!(["join", "--mcp", "https://r/j/a/b"])
+            json!(["join", "--mcp"])
+        );
+        assert_eq!(
+            config["mcpServers"]["tma"]["env"]["TMA_JOIN_LINK"],
+            "https://r/j/a/b"
         );
         assert!(!Path::new(path.trim()).exists(), "removed after the answer");
     }

@@ -88,6 +88,12 @@ pub(crate) fn approval(
         escaped(session),
         duration(specialist.timeout),
     );
+    if matches!(specialist.reach, super::directory::Reach::Link(_)) {
+        text.push_str(
+            " (anyone else watching that shared session sees the prompt that invites it, and \
+             could read this instead)",
+        );
+    }
     if files.is_empty() {
         text.push_str(", and no files.");
     } else {

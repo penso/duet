@@ -115,7 +115,9 @@ enum Command {
         /// `claude mcp add tma -- tma join --mcp <link>`.
         #[arg(long)]
         mcp: bool,
-        /// A join link: `tma+sheprd://…` or `http(s)://…/j/…`.
+        /// A join link: `tma+sheprd://…` or `http(s)://…/j/…`. From
+        /// `TMA_JOIN_LINK` when left out, so it stays off the command line.
+        #[arg(env = "TMA_JOIN_LINK", hide_env_values = true)]
         link: String,
     },
     /// Serve the stdio MCP an agent uses to share its own session.

@@ -263,9 +263,10 @@ many dialogs as it takes (each starts on the refusal; approving takes a
 tick on every one). On a yes, tma opens a **read-only** share of your
 session for the specialist alone, closed to anyone else once it joins:
 it can read, never type, and cannot ask for more. A command specialist
-gets the question on stdin, `{link}` and `{mcp_config}` in its arguments
-(an MCP config for `tma join --mcp` on that share), starts in an empty
-private directory, and answers with its output. A shared-session
+gets the question on stdin, `{mcp_config}` in its arguments (an MCP
+config for `tma join --mcp` on that share; the link itself stays off
+command lines, in `TMA_SPECIALIST_LINK` and the config's `env`), starts
+in an empty private directory, and answers with its output. A shared-session
 specialist gets a short prompt (its own supervisor approves it) pointing to
 a second read-only share holding the question, and answers with
 `send_message` on your share. Its answer comes back to your agent labelled

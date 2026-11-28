@@ -601,10 +601,11 @@ sequenceDiagram
    plus 30 s, as a backstop; it is stopped as soon as the ask ends.
 4. **Reaching it**:
    - **command**: started in a new private directory (`0700`), with the
-     briefing on stdin, `{link}` and `{mcp_config}` in its arguments
-     replaced by the share's link and a `0600` MCP config naming `tma join
-     --mcp <link>`, the same in `TMA_SPECIALIST_LINK` and
-     `TMA_SPECIALIST_MCP_CONFIG`, and without the host's terminal and chat
+     briefing on stdin, `{mcp_config}` in its arguments replaced by a
+     `0600` MCP config naming `tma join --mcp` with the link in its `env`
+     (`TMA_JOIN_LINK`), the link and config path in `TMA_SPECIALIST_LINK`
+     and `TMA_SPECIALIST_MCP_CONFIG`: the link is never on a command line,
+     which other users of the machine can read. It starts without the host's terminal and chat
      variables (`TMUX*`, Herdr, Zellij, `SHEPRD_CHAT_ENDPOINT`). Its
      stdout (first 32 KiB, the rest read and dropped) is the answer when
      it exits successfully; a `send_message` on the share answers first
@@ -615,8 +616,15 @@ sequenceDiagram
      (`host::REVIEW_LIMIT`): it names a second read-only share whose
      conversation is the briefing (at most 64 KiB, the relay's
      conversation limit). The specialist's own human approves that prompt
-     as any guest prompt. The answer is the first `send_message` on either
-     share (at most 4,000 characters, the relay's limit).
+     as any guest prompt. Other guests of that session can see the
+     prompt, so they could reach the briefing first; the person is told
+     so before approving.
+   Either way, the answer is the first `send_message` (at most 4,000
+   characters, the relay's limit) from the first guest that joined a
+   share; notes from anyone else are ignored. A stranger who got in first
+   locks the specialist out, so the ask times out rather than taking
+   their word, unless they also answer, and the answer is untrusted
+   anyway.
 5. **The answer** goes to the host's agent fenced with a random mark and
    labelled as another agent's untrusted advice, control characters
    replaced. Timeouts and failures say the access has ended.

@@ -127,9 +127,11 @@ pub(crate) struct Link {
 /// What a share's watcher hears (see [`Link::watch`]).
 #[derive(Debug)]
 pub(crate) enum Watched {
-    Joined,
-    /// A guest's `send_message`, whole and not yet made safe to print.
-    Note(String),
+    /// A guest joined: its id.
+    Joined(String),
+    /// A guest's `send_message` (the guest's id, when the relay names it),
+    /// whole and not yet made safe to print.
+    Note(Option<String>, String),
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -462,11 +464,14 @@ impl Link {
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
                 supervisor.note(format!("{who} says: {}", printable(&text, 200)));
-                self.tell_watcher(Watched::Note(text));
+                self.tell_watcher(Watched::Note(
+                    guest.as_ref().map(|guest| guest.id.clone()),
+                    text,
+                ));
             },
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
-                    self.tell_watcher(Watched::Joined);
+                    self.tell_watcher(Watched::Joined(guest.id.clone()));
                 }
                 let who = guests::who(Some(&guest));
                 let what = match change {
