@@ -1,0 +1,364 @@
+use std::time::{Duration, SystemTime};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tma_protocol::wire::{TermSize, View};
+
+use super::{
+    player::{Action, Clock, action, snapshot, wrap},
+    serve::{render, test_router},
+    timeline::{Playhead, Step, Timeline, clock},
+    *,
+};
+
+const SIZE: TermSize = TermSize { cols: 20, rows: 4 };
+
+/// A fresh directory under the system's temp dir, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let mut nonce = [0_u8; 6];
+        let _ = getrandom::fill(&mut nonce);
+        let dir = std::env::temp_dir().join(format!("tma-{name}-{}", hex::encode(nonce)));
+        Self(dir)
+    }
+
+    fn store(&self) -> Store {
+        Store::at(self.0.clone())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn names_start_with_the_utc_time_and_the_label() {
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_795_874_602);
+    assert_eq!(stamp(at), "2026-11-28_14-03-22");
+    let leap = SystemTime::UNIX_EPOCH + Duration::from_secs(1_709_251_199);
+    assert_eq!(stamp(leap), "2024-02-29_23-59-59");
+    assert_eq!(stamp(SystemTime::UNIX_EPOCH), "1970-01-01_00-00-00");
+    assert_eq!(clean_label("claude"), "claude");
+    assert_eq!(clean_label("../../etc/passwd"), "etc-passwd");
+    assert_eq!(clean_label("\u{1b}[2J"), "2J");
+    assert_eq!(clean_label("///"), "share");
+    assert!(valid_name("2026-11-28_14-03-22_claude.cast"));
+    for bad in ["", ".hidden.cast", "a/b.cast", "../x.cast", "x y.cast"] {
+        assert!(!valid_name(bad), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_screen_share_records_a_cast_that_plays_back() -> anyhow::Result<()> {
+    let temp = TempDir::new("rec-screen");
+    let store = temp.store();
+    let mut recorder = Recorder::create(&store, "claude", View::Screen, SIZE).await?;
+    let path = recorder.path().to_owned();
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("cast"));
+    // "é" split across two chunks still records as one character.
+    let e = "é".as_bytes();
+    assert_eq!(recorder.write(Entry::Output(b"hello ")).await, None);
+    assert_eq!(recorder.write(Entry::Output(&e[..1])).await, None);
+    assert_eq!(recorder.write(Entry::Output(&e[1..])).await, None);
+    recorder
+        .write(Entry::Event("guest Bob (codex, g2) joined"))
+        .await;
+    recorder
+        .write(Entry::Resize(TermSize { cols: 30, rows: 5 }))
+        .await;
+    // A screen share records no conversation.
+    recorder.write(Entry::Conversation("ignored")).await;
+    recorder.finish().await;
+
+    let text = std::fs::read_to_string(&path)?;
+    let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap_or_default())?;
+    assert_eq!(header["version"], 2);
+    assert_eq!(header["width"], 20);
+    assert!(!text.contains("ignored"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(store.dir())?.permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    let timeline = Timeline::load(&path)?;
+    assert_eq!(timeline.kind, Kind::Screen);
+    let steps: Vec<&Step> = timeline.steps.iter().map(|(_, step)| step).collect();
+    assert_eq!(
+        steps,
+        [
+            &Step::Output("hello ".into()),
+            &Step::Output("é".into()),
+            &Step::Event("guest Bob (codex, g2) joined".into()),
+            &Step::Resize { cols: 30, rows: 5 },
+        ]
+    );
+    let mut head = Playhead::new(&timeline);
+    head.seek(&timeline, timeline.duration());
+    assert!(head.screen().contents().starts_with("hello é"));
+    let (rows, cols) = head.screen().size();
+    assert_eq!((rows.get(), cols.get()), (5, 30));
+    let shown = snapshot(&timeline, &head);
+    assert!(shown.contains("guest Bob (codex, g2) joined"), "{shown}");
+
+    let listed = store.list()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kind, Kind::Screen);
+    assert_eq!(store.resolve(&listed[0].name)?, path);
+    store.delete(&listed[0].name)?;
+    assert!(store.list()?.is_empty());
+    assert!(store.delete("../../somewhere.cast").is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_conversation_share_records_growth_as_appends() -> anyhow::Result<()> {
+    let temp = TempDir::new("rec-conv");
+    let store = temp.store();
+    let mut recorder = Recorder::create(&store, "codex", View::Conversation, SIZE).await?;
+    let path = recorder.path().to_owned();
+    recorder.write(Entry::Conversation("> hi\n")).await;
+    recorder
+        .write(Entry::Conversation("> hi\nagent: hello\n"))
+        .await;
+    // Unchanged: nothing written.
+    recorder
+        .write(Entry::Conversation("> hi\nagent: hello\n"))
+        .await;
+    recorder.write(Entry::Event("request 1: denied")).await;
+    // Compacted: written whole again.
+    recorder.write(Entry::Conversation("(compacted)\n")).await;
+    recorder.write(Entry::Output(b"no screen here")).await;
+    recorder.finish().await;
+
+    let text = std::fs::read_to_string(&path)?;
+    assert_eq!(text.lines().count(), 5, "{text}");
+    assert!(text.contains("\"append\":\"agent: hello\\n\""), "{text}");
+    assert!(!text.contains("no screen here"));
+    let timeline = Timeline::load(&path)?;
+    assert_eq!(timeline.kind, Kind::Conversation);
+    let mut head = Playhead::new(&timeline);
+    let second = timeline.steps[1].0;
+    head.seek(&timeline, second);
+    assert_eq!(head.conversation(), "> hi\nagent: hello\n");
+    head.seek(&timeline, timeline.duration());
+    assert_eq!(head.conversation(), "(compacted)\n");
+    assert_eq!(
+        head.event().map(|(_, text)| text.as_str()),
+        Some("request 1: denied")
+    );
+    // Back again: replayed from the start.
+    head.seek(&timeline, second);
+    assert_eq!(head.conversation(), "> hi\nagent: hello\n");
+    assert_eq!(head.event(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recording_stops_at_its_size_limit_and_says_so_once() -> anyhow::Result<()> {
+    let temp = TempDir::new("rec-limit");
+    let mut recorder = Recorder::create(&temp.store(), "claude", View::Screen, SIZE).await?;
+    recorder.set_limit(2_048);
+    let chunk = [b'x'; 400];
+    let mut notes = Vec::new();
+    for _ in 0..10 {
+        if let Some(note) = recorder.write(Entry::Output(&chunk)).await {
+            notes.push(note);
+        }
+    }
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("size limit"), "{notes:?}");
+    let text = std::fs::read_to_string(recorder.path())?;
+    assert!(text.len() <= 2_048, "{}", text.len());
+    assert!(text.trim_end().ends_with("MiB)\"]"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn rotation_keeps_a_bounded_number_and_skips_recent_and_other_files() -> anyhow::Result<()> {
+    let temp = TempDir::new("rec-rotate");
+    let store = temp.store();
+    store.ensure()?;
+    let old = SystemTime::now() - Duration::from_secs(3_600);
+    for i in 0..KEEP_COUNT + 2 {
+        let path = store.dir().join(format!("2026-01-01_00-00-{i:02}_x.cast"));
+        let file = std::fs::File::create(&path)?;
+        file.set_modified(old)?;
+    }
+    // Recent: possibly another share's open recording.
+    std::fs::write(store.dir().join("2025-01-01_00-00-00_busy.cast"), "")?;
+    std::fs::write(store.dir().join("notes.txt"), "mine")?;
+    let removed = store.rotate(SystemTime::now())?;
+    assert_eq!(removed.len(), 4, "{removed:?}");
+    assert!(
+        removed
+            .iter()
+            .all(|name| name.starts_with("2026-01-01_00-00-0"))
+    );
+    let listed = store.list()?;
+    assert_eq!(listed.len(), KEEP_COUNT - 1);
+    assert!(listed.iter().any(|entry| entry.name.contains("busy")));
+    assert!(store.dir().join("notes.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn any_asciinema_cast_plays_and_bad_lines_are_skipped() -> anyhow::Result<()> {
+    let cast = "{\"version\": 2, \"width\": 9999, \"height\": 3}\n\
+                [0.5, \"o\", \"a\"]\n\
+                [0.7, \"i\", \"typed\"]\n\
+                not json\n\
+                [0.2, \"o\", \"b\"]\n\
+                [3.0, \"m\", \"marker\"]\n\
+                [4.0, \"o\", \"c";
+    let timeline = Timeline::parse(cast)?;
+    assert_eq!((timeline.cols, timeline.rows), (400, 3));
+    assert_eq!(timeline.skipped, 2);
+    let times: Vec<f64> = timeline.steps.iter().map(|(t, _)| *t).collect();
+    assert_eq!(times, [0.5, 0.7, 3.0], "time never goes back");
+    assert!(Timeline::parse("{\"version\": 1}\n").is_err());
+    assert!(Timeline::parse("").is_err());
+
+    let mut idle = Timeline::parse(
+        "{\"version\": 2, \"width\": 9, \"height\": 3}\n[1, \"o\", \"a\"]\n[61, \"o\", \"b\"]\n[62, \"o\", \"c\"]\n",
+    )?;
+    idle.limit_idle(2.0);
+    let times: Vec<f64> = idle.steps.iter().map(|(t, _)| *t).collect();
+    assert_eq!(times, [1.0, 3.0, 4.0]);
+    assert_eq!(clock(75.9), "1:15");
+    assert_eq!(clock(3_725.0), "1:02:05");
+    Ok(())
+}
+
+#[test]
+fn keys_drive_the_clock() -> anyhow::Result<()> {
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    assert_eq!(action(key(KeyCode::Char(' '))), Some(Action::Pause));
+    assert_eq!(action(key(KeyCode::Left)), Some(Action::Seek(-5.0)));
+    assert_eq!(action(key(KeyCode::Char('5'))), Some(Action::Jump(0.5)));
+    assert_eq!(action(key(KeyCode::Char('x'))), None);
+    assert_eq!(
+        action(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(Action::Quit)
+    );
+
+    let timeline = Timeline::parse(
+        "{\"version\": 2, \"width\": 9, \"height\": 3}\n[1, \"m\", \"one\"]\n[5, \"m\", \"two\"]\n[10, \"o\", \"x\"]\n",
+    )?;
+    let mut clock = Clock {
+        at: 0.0,
+        speed: 1.0,
+        paused: false,
+    };
+    clock.apply(Action::NextEvent, &timeline);
+    assert_eq!(clock.at, 1.0);
+    clock.apply(Action::NextEvent, &timeline);
+    assert_eq!(clock.at, 5.0);
+    clock.apply(Action::PreviousEvent, &timeline);
+    assert_eq!(clock.at, 1.0);
+    // Just past an event, `p` skips it for the one before.
+    clock.at = 5.5;
+    clock.apply(Action::PreviousEvent, &timeline);
+    assert_eq!(clock.at, 1.0);
+    clock.apply(Action::Seek(100.0), &timeline);
+    assert_eq!(clock.at, 10.0);
+    for _ in 0..10 {
+        clock.apply(Action::Faster, &timeline);
+    }
+    assert_eq!(clock.speed, 16.0);
+    clock.apply(Action::Jump(0.0), &timeline);
+    clock.advance(Duration::from_secs(1), timeline.duration());
+    assert_eq!(clock.at, 10.0, "16x for a second reaches the end");
+    assert!(clock.paused);
+    // Play again from the end restarts.
+    clock.apply(Action::Pause, &timeline);
+    assert_eq!((clock.at, clock.paused), (0.0, false));
+    assert!(!clock.apply(Action::Quit, &timeline));
+
+    assert_eq!(wrap("abcdef\n\nxy", 4), ["abcd", "ef", "", "xy"]);
+    Ok(())
+}
+
+#[test]
+fn frames_are_cleaned_of_control_characters() -> anyhow::Result<()> {
+    let timeline = Timeline::parse(
+        "{\"tma_recording\": 1, \"kind\": \"conversation\"}\n\
+         {\"t\": 1, \"conversation\": \"hi \\u001b]52;c;AAAA\\u0007 there\\u202e\"}\n",
+    )?;
+    let mut head = Playhead::new(&timeline);
+    head.seek(&timeline, 1.0);
+    let frame = render(&timeline, &head);
+    let text = frame["text"].as_str().unwrap_or_default();
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}'),
+        "{text:?}"
+    );
+    assert!(!text.contains('\u{202e}'), "{text:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_page_answers_only_this_machine_under_its_path() -> anyhow::Result<()> {
+    let timeline = Timeline::parse(
+        "{\"version\": 2, \"width\": 20, \"height\": 3, \"title\": \"tma share: claude\"}\n\
+         [1, \"o\", \"hello\"]\n[2, \"m\", \"guest Bob (g1) joined\"]\n",
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move { axum::serve(listener, test_router(timeline, "/secret")).await });
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/secret");
+
+    let page = client.get(format!("{base}/")).send().await?;
+    assert_eq!(page.status(), 200);
+    let csp = page
+        .headers()
+        .get("content-security-policy")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(page.text().await?.contains("app.js"));
+
+    let info: serde_json::Value = client
+        .get(format!("{base}/info"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(info["duration"], 2.0);
+    assert_eq!(info["events"][0]["text"], "guest Bob (g1) joined");
+    let frame: serde_json::Value = client
+        .get(format!("{base}/frame?t=1.5"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        frame["text"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("hello"),
+        "{frame}"
+    );
+
+    let elsewhere = client
+        .get(format!("{base}/info"))
+        .header("host", "evil.example:80")
+        .send()
+        .await?;
+    assert_eq!(elsewhere.status(), 403, "a rebound name is refused");
+    let guessed = client.get(format!("http://{addr}/info")).send().await?;
+    assert_eq!(guessed.status(), 404, "only the random path serves");
+    Ok(())
+}

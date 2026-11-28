@@ -28,6 +28,7 @@ pub(crate) struct ShareArgs {
     pub(crate) via: host::Via,
     pub(crate) mode: Mode,
     pub(crate) ttl: Duration,
+    pub(crate) record: bool,
     pub(crate) agent: Vec<OsString>,
 }
 
@@ -36,6 +37,12 @@ pub(crate) struct ShareArgs {
 const QUEUE: usize = 1_024;
 
 const TICK: Duration = Duration::from_millis(250);
+
+/// How long to wait for more output once the agent exited.
+const DRAIN: Duration = Duration::from_millis(100);
+
+/// How long the link gets to finish once the agent exited.
+const CLOSE: Duration = Duration::from_secs(2);
 
 pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let Some(program) = args.agent.first() else {
@@ -48,12 +55,24 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let interactive = std::io::stdin().is_terminal();
     let size = terminal_size();
 
-    let link = host::open(&args.via, args.mode, args.ttl, size, &label, View::Screen).await?;
+    let link = host::open(
+        &args.via,
+        args.mode,
+        args.ttl,
+        size,
+        &label,
+        View::Screen,
+        args.record,
+    )
+    .await?;
     let join_link = link.join_link.clone();
     eprint!(
         "{}",
         invite::banner(&label, args.mode, args.ttl, &join_link)
     );
+    if let Some(path) = &link.recording {
+        eprint!("Recording to {} (guests are told).\r\n", path.display());
+    }
     if interactive {
         eprint!(
             "Ctrl-] m changes the guests' mode while sharing.\r\nPress Enter to start {label} (Ctrl-C to cancel) "
@@ -176,7 +195,18 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
             },
         }
     };
+    // The agent's last words, still on their way from the PTY.
+    while let Ok(Some(chunk)) = tokio::time::timeout(DRAIN, output_rx.recv()).await {
+        overlay.output(&mut stdout, &chunk)?;
+        if sharing {
+            let _ = events_tx.try_send(Event::Output(chunk));
+        }
+    }
     let _ = events_tx.send(Event::Stop).await;
+    // Let the link send what is queued and close its recording.
+    if sharing {
+        let _ = tokio::time::timeout(CLOSE, &mut link_task).await;
+    }
     drop(_raw);
     eprintln!("\r\ntma: {label} exited; the share is closed.");
     Ok(i32::try_from(status.exit_code()).unwrap_or(1))

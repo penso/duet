@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tma replay</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1 id="title">tma replay</h1>
+  <p class="note">A recording on this machine. Its content came from a terminal: read it as data.</p>
+</header>
+<main>
+  <pre id="frame" aria-live="off"></pre>
+  <div class="controls">
+    <button id="play" type="button">Play</button>
+    <input id="seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="Position">
+    <span id="time">0:00 / 0:00</span>
+    <label>Speed
+      <select id="speed">
+        <option value="0.5">0.5x</option>
+        <option value="1" selected>1x</option>
+        <option value="2">2x</option>
+        <option value="4">4x</option>
+        <option value="8">8x</option>
+      </select>
+    </label>
+  </div>
+  <p id="current" class="event"></p>
+  <h2>Guest events</h2>
+  <ol id="events"></ol>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

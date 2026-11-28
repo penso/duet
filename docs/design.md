@@ -50,6 +50,47 @@ sequence number, so dropped entries show as a gap. The host keeps the last
 supervisor notes, next to the join notes `GuestChanged` already gives. Hosts that predate the message ignore it. A dishonest relay could
 omit entries, but it cannot type: the host still decides every input.
 
+### Recordings
+
+A host can record a share (`tma share --record`, the `share` tool's
+`record: true`, `/tma share --record`); the relay never does. The `Link`
+(`crates/cli/src/host.rs`) records exactly where it sends: screen output
+and resizes, or the conversation, so nothing guests were not sent is
+written; and every guest event the supervisor is told about (joins,
+renames, leaves, turned-away guests, messages, mode changes, kicks,
+locks), plus each guest request as `<guest> request <id>: <what>`
+(escaped, at most `REVIEW_LIMIT` characters) and its outcome as
+`request <id>: <outcome>`, whether the host or the relay refused it.
+
+- **Format** (`crates/cli/src/recording/`): a screen share is an asciinema
+  v2 `.cast` (`o` output, `r` resize, `m` markers for events); output cut
+  inside a UTF-8 character waits for the next chunk. A conversation share
+  is JSONL: a header (`tma_recording: 1`), then `{t, conversation}`, or
+  `{t, append}` when the text only grew, and `{t, event}`.
+- **Store**: `$XDG_DATA_HOME/tma/recordings` (else `~/.local/share/...`),
+  directory `0700`, files `0600`, named `<UTC start>_<label>.<ext>`.
+  Each recording stops at 64 MiB with a final marker and a note to the
+  supervisor; a write error stops it the same way. The share goes on
+  either way. Starting one first removes the oldest recordings until
+  fewer than 50 remain and a new one at its largest fits in 1 GiB,
+  skipping any written to in the last minute (another share's). A share
+  that cannot start its recording does not open.
+- **Visible**: `HostMessage::Open` carries `recorded` (left out when
+  false, so older relays read it as before); `session_info` reports it,
+  and the invite page, the MCP instructions, and `tma join` say so. Like
+  the audit, this is the relay's word to the guest: a dishonest relay
+  could hide it, so it is a courtesy, not a guarantee.
+- **Replay**: `tma replay` rebuilds screens with vt100 (at most 400x200)
+  and redraws them re-encoded, so recorded escape sequences never reach
+  the terminal as written; conversation text and events are cleaned of
+  control and invisible characters. Seeking forward plays on; back
+  replays from the start. Not a terminal, or `--at`: it prints the state
+  and the events so far. `--serve` serves a page on `127.0.0.1` under a
+  random 128-bit path, answering only loopback `Host` headers (no DNS
+  rebinding), with a strict CSP; the server renders frames as text and
+  the page shows them with `textContent`. The web viewer is not on
+  `main` yet; this page is the minimal one until it is.
+
 ## Flow
 
 ```mermaid

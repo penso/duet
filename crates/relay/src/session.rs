@@ -54,6 +54,8 @@ pub(crate) struct Session {
     pub(crate) expires_at: Instant,
     pub(crate) guest_token: TokenHash,
     pub(crate) view: View,
+    /// The host said it records the session; guests are told.
+    pub(crate) recorded: bool,
     pub(crate) screen: vt100::Parser,
     /// The conversation text of a [`View::Conversation`] session.
     pub(crate) conversation: String,
@@ -89,6 +91,7 @@ impl Session {
             expires_at: Instant::now() + ttl.min(MAX_TTL),
             guest_token,
             view,
+            recorded: false,
             conversation: String::new(),
             changes: Changes::default(),
             guests: Guests::default(),

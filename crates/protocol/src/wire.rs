@@ -49,6 +49,10 @@ pub enum HostMessage {
         label: String,
         #[serde(default)]
         view: View,
+        /// The host records the session locally; guests are told. Left
+        /// out when false, so older relays read the message as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recorded: bool,
     },
     Resize {
         size: TermSize,
@@ -299,11 +303,24 @@ mod tests {
             size: TermSize { cols: 80, rows: 24 },
             label: "claude".into(),
             view: View::Conversation,
+            recorded: false,
         };
         let json = serde_json::to_string(&open)?;
         assert!(json.contains("\"type\":\"open\""));
         assert!(json.contains("\"mode\":\"auto\""));
+        assert!(!json.contains("recorded"), "left out when false: {json}");
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, open);
+        let recorded = HostMessage::Open {
+            mode: Mode::Auto,
+            ttl_secs: 60,
+            size: TermSize { cols: 80, rows: 24 },
+            label: "claude".into(),
+            view: View::Screen,
+            recorded: true,
+        };
+        let json = serde_json::to_string(&recorded)?;
+        assert!(json.contains("\"recorded\":true"), "{json}");
+        assert_eq!(serde_json::from_str::<HostMessage>(&json)?, recorded);
         Ok(())
     }
 

@@ -63,7 +63,7 @@ fn instructions(summary: &Summary, join_url: &str, mcp_url: &str) -> String {
         "# tma invite: shared `{label}` session
 
 Someone shared a live terminal session running `{label}` with you through
-tma. Mode: {mode}. The link expires in about {minutes} minutes.
+tma. Mode: {mode}. The link expires in about {minutes} minutes.{recorded}
 
 ## For agents
 
@@ -105,6 +105,12 @@ read-only, in your terminal:
     tma join {join_url}
 ",
         label = summary.label,
+        recorded = if summary.recorded {
+            "\nThe host records this session: what it shares, and what guests do\n\
+             (joins, names, requests, and messages)."
+        } else {
+            ""
+        },
         install = tma_protocol::INSTALL_COMMAND,
     )
 }

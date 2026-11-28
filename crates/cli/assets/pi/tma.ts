@@ -6,7 +6,7 @@
  * pi has no MCP elicitation, so this extension runs `tma mcp` as its own
  * child and is its MCP client:
  *
- * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd]`,
+ * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [--record]`,
  *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
@@ -361,7 +361,7 @@ export default function (pi: ExtensionAPI) {
 		// Always ask: `shared` is only this extension's view, and a share can
 		// end without it knowing (the link expired, the relay closed it).
 		if (name === "share" && fromModel) {
-			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}`;
+			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}${args.record ? ", recorded on this machine" : ""}`;
 			const allowed = await ask(
 				ctx,
 				"tma: share this session?",
@@ -391,6 +391,7 @@ export default function (pi: ExtensionAPI) {
 					if (MODES.includes(word)) share.mode = word;
 					else if (/^\d+$/.test(word)) share.ttl_minutes = Number(word);
 					else if (word === "relay" || word === "sheprd") share.via = word;
+					else if (word === "--record" || word === "record") share.record = true;
 					else return `unknown share option \`${word}\``;
 				}
 				return { name: "share", args: share };
@@ -412,7 +413,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] | status | stop | guests | kick <guest> | lock | unlock | audit";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [--record] | status | stop | guests | kick <guest> | lock | unlock | audit";
 
 	pi.registerCommand("tma", {
 		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit",

@@ -25,6 +25,8 @@ struct Info {
     label: String,
     mode: String,
     tool: String,
+    /// The host records the session.
+    recorded: bool,
 }
 
 pub(crate) async fn run(target: Target) -> anyhow::Result<()> {
@@ -87,6 +89,7 @@ async fn session_info(channel: &mut Channel) -> anyhow::Result<Info> {
     Ok(Info {
         label: sanitize(&field("shared")),
         mode: sanitize(&field("mode")),
+        recorded: info["recorded"] == true,
         tool: match field("read_with").as_str() {
             "read_conversation" => "read_conversation".into(),
             _ => "read_screen".into(),
@@ -142,8 +145,14 @@ impl Screen {
             0
         };
         let header = format!(
-            " tma: watching `{}` ({}), read-only. Ctrl-C to leave.",
-            info.label, info.mode
+            " tma: watching `{}` ({}), read-only{}. Ctrl-C to leave.",
+            info.label,
+            info.mode,
+            if info.recorded {
+                ", recorded by the host"
+            } else {
+                ""
+            },
         );
         let mut out = std::io::stdout();
         queue!(

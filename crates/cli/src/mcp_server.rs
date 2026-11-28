@@ -53,6 +53,8 @@ struct Active {
     mode: Mode,
     ttl: Duration,
     link: String,
+    /// The recording file, when recording.
+    recording: Option<std::path::PathBuf>,
     audit: AuditLog,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -72,6 +74,7 @@ struct CreateArgs {
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
+    record: Option<bool>,
 }
 
 pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
@@ -220,10 +223,11 @@ async fn call(
             match create(relay, peer, feed, args).await {
                 Ok(share) => {
                     let text = format!(
-                        "{}\nShared: {}.\n{}\nGive the user this block to send.{}",
+                        "{}\nShared: {}.\n{}{}\nGive the user this block to send.{}",
                         invite::banner(&share.label, share.mode, share.ttl, &share.link),
                         share.about,
                         share.approvals,
+                        recording_note(share.recording.as_deref()),
                         match (share.kind, share.inbox.is_some()) {
                             (Kind::Inbox, _) => {
                                 "\nGuests only see what you post: now call share_post with a \
@@ -244,8 +248,12 @@ async fn call(
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}) at {}\nHow it works: {}.",
-                share.label, share.mode, share.link, share.about,
+                "Shared as {} ({}) at {}\nHow it works: {}.{}",
+                share.label,
+                share.mode,
+                share.link,
+                share.about,
+                recording_note(share.recording.as_deref()),
             ),
             None => "Not shared.".into(),
         }),
@@ -370,6 +378,16 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
     }
 }
 
+/// Tells the agent and the user where a share is recorded.
+fn recording_note(recording: Option<&std::path::Path>) -> String {
+    recording.map_or_else(String::new, |path| {
+        format!(
+            "\nRecording to {} (guests are told). Play it with `tma replay`.",
+            path.display()
+        )
+    })
+}
+
 async fn create(
     relay: &Route,
     peer: &Peer,
@@ -388,8 +406,18 @@ async fn create(
     };
     let source = Source::detect(&context).await?;
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
-    let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
+    let link = host::open(
+        &via,
+        mode,
+        ttl,
+        source.size,
+        &source.label,
+        source.view,
+        args.record.unwrap_or(false),
+    )
+    .await?;
     let join_link = link.join_link.clone();
+    let recording = link.recording.clone();
     let audit = link.audit.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
@@ -462,6 +490,7 @@ async fn create(
         mode,
         ttl,
         link: join_link,
+        recording,
         audit,
         events: events_tx,
         task,
@@ -528,6 +557,13 @@ mod tests {
         let args: CreateArgs = serde_json::from_value(json!({}))?;
         assert_eq!(args.via, None);
         assert!(serde_json::from_value::<CreateArgs>(json!({ "via": "carrier pigeon" })).is_err());
+        let recorded: CreateArgs = serde_json::from_value(json!({ "record": true }))?;
+        assert_eq!(recorded.record, Some(true));
+        assert!(recording_note(None).is_empty());
+        assert!(
+            recording_note(Some(std::path::Path::new("/r/x.cast")))
+                .contains("Recording to /r/x.cast")
+        );
         Ok(())
     }
 

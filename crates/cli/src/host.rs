@@ -6,7 +6,7 @@
 //! the agent unless the person saw it first, on the overlay, the
 //! `tma approve` pane, or their harness's own dialog (`surface`).
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -33,6 +33,7 @@ use crate::{
     conn::Conn,
     e2e,
     guests::{self, Kicked},
+    recording::{Entry, Recorder, Store},
     sink::Sink,
     surface::{Asked, Request, Supervisor},
 };
@@ -119,6 +120,9 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
+    /// Where what guests are sent, and what they do, is recorded.
+    recorder: Option<Recorder>,
+    pub(crate) recording: Option<PathBuf>,
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -130,7 +134,9 @@ struct Route {
     kicked: Kicked,
 }
 
-/// Open a session where guests can reach it.
+/// Open a session where guests can reach it. With `record`, a recording
+/// starts first (a share that cannot record does not open), and guests are
+/// told the session is recorded.
 pub(crate) async fn open(
     via: &Via,
     mode: Mode,
@@ -138,12 +144,23 @@ pub(crate) async fn open(
     size: TermSize,
     label: &str,
     view: View,
+    record: bool,
 ) -> anyhow::Result<Link> {
+    let recorder = match record {
+        true => Some(
+            Recorder::create(&Store::open()?, label, view, size)
+                .await
+                .context("could not start recording")?,
+        ),
+        false => None,
+    };
+    let recording = recorder.as_ref().map(|recorder| recorder.path().to_owned());
     let relay = match via {
         Via::Relay(relay) => relay.trim_end_matches('/'),
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
             let opened = tma_relay::local::open(mode, ttl, size, label, view);
+            opened.session.set_recorded(record);
             let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
             return Ok(Link {
                 conn: Conn::Local {
@@ -156,6 +173,8 @@ pub(crate) async fn open(
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
                 audit: AuditLog::default(),
+                recorder,
+                recording,
             });
         },
     };
@@ -166,6 +185,7 @@ pub(crate) async fn open(
         size,
         label: label.to_owned(),
         view,
+        recorded: record,
     };
     send(&mut socket, &open).await?;
     let join_path = match socket.next().await {
@@ -183,6 +203,8 @@ pub(crate) async fn open(
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
+        recorder,
+        recording,
     })
 }
 
@@ -292,20 +314,45 @@ impl Link {
                         self.on_relay(message, &events_tx, &sink, &supervisor).await?;
                     },
                     None => {
-                        supervisor.note(self.conn.ended());
+                        let ended = self.conn.ended();
+                        self.note(ended, &supervisor).await;
                         break;
                     },
                 },
             }
         }
+        self.record(Entry::Event("the share ended"), &supervisor)
+            .await;
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.finish().await;
+        }
         self.conn.close().await;
         Ok(())
+    }
+
+    /// Record `entry` when recording. A recording that stops says so to
+    /// the supervisor; the share goes on.
+    async fn record(&mut self, entry: Entry<'_>, supervisor: &Supervisor) {
+        let Some(recorder) = self.recorder.as_mut() else {
+            return;
+        };
+        if let Some(note) = recorder.write(entry).await {
+            supervisor.note(note);
+        }
+    }
+
+    /// Tell the supervisor, and record it.
+    async fn note(&mut self, text: impl Into<String>, supervisor: &Supervisor) {
+        let text = text.into();
+        self.record(Entry::Event(&text), supervisor).await;
+        supervisor.note(text);
     }
 
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
         self.mode = mode;
         self.conn.send(&HostMessage::SetMode { mode }).await?;
-        supervisor.note(format!("guests are now in mode {mode}"));
+        self.note(format!("guests are now in mode {mode}"), supervisor)
+            .await;
         Ok(())
     }
 
@@ -317,11 +364,18 @@ impl Link {
         supervisor: &Supervisor,
     ) -> anyhow::Result<bool> {
         match event {
-            Event::Output(bytes) => self.conn.output(bytes).await?,
+            Event::Output(bytes) => {
+                self.record(Entry::Output(&bytes), supervisor).await;
+                self.conn.output(bytes).await?;
+            },
             Event::Conversation(text) => {
+                self.record(Entry::Conversation(&text), supervisor).await;
                 self.conn.send(&HostMessage::Conversation { text }).await?;
             },
-            Event::Resize(size) => self.conn.send(&HostMessage::Resize { size }).await?,
+            Event::Resize(size) => {
+                self.record(Entry::Resize(size), supervisor).await;
+                self.conn.send(&HostMessage::Resize { size }).await?;
+            },
             Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
             Event::SetMode(mode) => {
                 if mode == Mode::Bypass && self.mode != Mode::Bypass {
@@ -344,6 +398,7 @@ impl Link {
                 outcome,
                 delivery,
             } => {
+                self.record_outcome(request_id, outcome, supervisor).await;
                 self.conn
                     .send(&HostMessage::Done {
                         request_id,
@@ -357,6 +412,8 @@ impl Link {
                 self.conn.send(&HostMessage::ListGuests).await?;
             },
             Event::Kick(guest) => {
+                let text = format!("the host removed guest {}", printable(&guest, 40));
+                self.record(Entry::Event(&text), supervisor).await;
                 self.kicked.insert(guest.clone());
                 self.conn.send(&HostMessage::Kick { guest }).await?;
             },
@@ -367,7 +424,7 @@ impl Link {
                 } else {
                     "the share is open to new guests again"
                 };
-                supervisor.note(note);
+                self.note(note, supervisor).await;
             },
             Event::Stop => return Ok(false),
         }
@@ -387,15 +444,23 @@ impl Link {
                 input,
                 guest,
             } => {
+                let asks = format!(
+                    "{} request {request_id}: {}",
+                    guests::who(guest.as_ref()),
+                    printable(&what(&input), REVIEW_LIMIT)
+                );
+                self.record(Entry::Event(&asks), supervisor).await;
                 if !sink.accepts(&input) {
-                    return self.done(request_id, Outcome::Unsupported).await;
+                    return self
+                        .done(request_id, Outcome::Unsupported, supervisor)
+                        .await;
                 }
                 let action = Action::SendInput {
                     input: input.clone(),
                 };
                 let decision = self.mode.decide(&action);
                 if decision == Decision::Deny {
-                    return self.done(request_id, Outcome::NotAllowed).await;
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
                 }
                 let route = Route {
                     sink: sink.clone(),
@@ -410,8 +475,13 @@ impl Link {
                 mode,
                 guest,
             } => {
+                let asks = format!(
+                    "{} request {request_id}: mode {mode}",
+                    guests::who(guest.as_ref())
+                );
+                self.record(Entry::Event(&asks), supervisor).await;
                 if mode <= self.mode {
-                    return self.done(request_id, Outcome::Done).await;
+                    return self.done(request_id, Outcome::Done, supervisor).await;
                 }
                 let answer = supervisor.ask(&Asked {
                     who: guests::who(guest.as_ref()),
@@ -437,7 +507,8 @@ impl Link {
             },
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
-                supervisor.note(format!("{who} says: {}", printable(&text, 200)));
+                self.note(format!("{who} says: {}", printable(&text, 200)), supervisor)
+                    .await;
             },
             RelayMessage::GuestChanged { guest, change } => {
                 let who = guests::who(Some(&guest));
@@ -446,7 +517,7 @@ impl Link {
                     GuestChange::Renamed => "renamed itself",
                     GuestChange::Left => "left",
                 };
-                supervisor.note(format!("{who} {what}"));
+                self.note(format!("{who} {what}"), supervisor).await;
             },
             RelayMessage::Guests { guests } => {
                 if let Some(reply) = self.lists.pop_front() {
@@ -455,7 +526,7 @@ impl Link {
             },
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
-                    supervisor.note(note);
+                    self.note(note, supervisor).await;
                 }
             },
             RelayMessage::Error { message } => {
@@ -466,7 +537,13 @@ impl Link {
         Ok(())
     }
 
-    async fn done(&mut self, request_id: u64, outcome: Outcome) -> anyhow::Result<()> {
+    async fn done(
+        &mut self,
+        request_id: u64,
+        outcome: Outcome,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        self.record_outcome(request_id, outcome, supervisor).await;
         self.conn
             .send(&HostMessage::Done {
                 request_id,
@@ -474,6 +551,20 @@ impl Link {
                 delivery: Delivery::Session,
             })
             .await
+    }
+}
+
+impl Link {
+    async fn record_outcome(&mut self, request_id: u64, outcome: Outcome, supervisor: &Supervisor) {
+        if self.recorder.is_none() {
+            return;
+        }
+        let outcome = serde_json::to_value(outcome)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let text = format!("request {request_id}: {outcome}");
+        self.record(Entry::Event(&text), supervisor).await;
     }
 }
 
