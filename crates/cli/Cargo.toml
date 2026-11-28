@@ -20,6 +20,7 @@ hex                = { workspace = true }
 p256               = { workspace = true }
 portable-pty       = { workspace = true }
 quinn              = { workspace = true }
+regex              = { workspace = true }
 reqwest            = { workspace = true, features = ["query"] }
 rustls             = { workspace = true }
 secrecy            = { workspace = true }

@@ -1,0 +1,441 @@
+//! The host tools that change guest rights: `share_guest_mode`,
+//! `share_limits`, and `share_rules`, and the guest list with each
+//! guest's rights.
+//!
+//! The host's agent calls them, and a guest's prompt may have asked it
+//! to, so anything that gives guests more (a higher mode, a looser budget
+//! or rule) is asked of the person first, on the share's surfaces; with
+//! nobody to ask, it is refused. Taking rights away never asks.
+
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use tma_protocol::{Mode, guest::GuestStatus};
+use tokio::sync::mpsc;
+
+use super::{Budget, Rights, Rules, RulesSpec};
+use crate::{
+    catalog::MAX_TTL_MINUTES,
+    guests,
+    host::{Answer, BYPASS_LEASE, Event},
+    surface::{Asked, Request, Supervisor},
+};
+
+/// The longest a guest keeps bypass of its own, in minutes.
+const MAX_BYPASS_MINUTES: u64 = 60;
+
+/// What the tools need from a share.
+pub(crate) struct Share<'a> {
+    pub(crate) events: &'a mpsc::Sender<Event>,
+    pub(crate) rights: &'a Rights,
+    pub(crate) supervisor: &'a Supervisor,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GuestModeArgs {
+    guest: Option<String>,
+    /// A mode, or `default` to follow the share's again.
+    mode: String,
+    minutes: Option<u64>,
+}
+
+/// `share_guest_mode`: one guest's mode, time-boxed or not, or with no
+/// guest the share's mode, which newcomers get.
+pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result<String, String> {
+    let mode = match args.mode.as_str() {
+        "default" => None,
+        other => Some(other.parse::<Mode>().map_err(|error| error.to_string())?),
+    };
+    let Some(query) = args.guest else {
+        let Some(mode) = mode else {
+            return Err("Name a guest to put back on the share's mode.".into());
+        };
+        if args.minutes.is_some() {
+            return Err(
+                "minutes apply to one guest; the share's bypass always ends after 10 minutes."
+                    .into(),
+            );
+        }
+        return share_mode(share, mode).await;
+    };
+    let list = guests::list(share.events).await?;
+    let guest = guests::find(&list, &query)?.clone();
+    let lasting = lasting(mode, args.minutes)?;
+    let now = Instant::now();
+    let current = share.rights.mode_of(Some(&guest), now);
+    let share_mode = share.rights.share_mode();
+    let who = guests::who(Some(&guest));
+    // A mode above the share's is asked even when the guest has it now:
+    // renewing it is giving it again.
+    let gives_more = mode.unwrap_or(share_mode) > current || mode.is_some_and(|m| m > share_mode);
+    if gives_more {
+        let change = match (mode, lasting) {
+            (Some(mode), Some(lasting)) => format!(
+                "give {who} mode {mode} for {} min",
+                lasting.as_secs().div_ceil(60)
+            ),
+            (Some(mode), None) => format!("give {who} mode {mode}"),
+            (None, _) => format!("put {who} back on the share's mode, {share_mode}"),
+        };
+        confirm(share, change).await?;
+    }
+    send(
+        share,
+        Event::GuestMode {
+            guest: guest.id.clone(),
+            who,
+            mode,
+            lasting,
+        },
+    )
+    .await?;
+    Ok(match (mode, lasting) {
+        (Some(mode), Some(lasting)) => format!(
+            "{} ({}) now has mode {mode} for {} min, then goes back to the share's mode.",
+            guest.name,
+            guest.id,
+            lasting.as_secs().div_ceil(60)
+        ),
+        (Some(mode), None) => format!("{} ({}) now has mode {mode}.", guest.name, guest.id),
+        (None, _) => format!(
+            "{} ({}) follows the share's mode again, {share_mode}.",
+            guest.name, guest.id
+        ),
+    })
+}
+
+/// How long a guest keeps its own mode: as asked, and bypass never for
+/// long (ten minutes unless told, an hour at most).
+fn lasting(mode: Option<Mode>, minutes: Option<u64>) -> Result<Option<Duration>, String> {
+    let minutes = match (mode, minutes) {
+        (None, Some(_)) => return Err("minutes apply to a mode, not to `default`.".into()),
+        (None, None) => return Ok(None),
+        (Some(Mode::Bypass), None) => return Ok(Some(BYPASS_LEASE)),
+        (Some(Mode::Bypass), Some(minutes)) if minutes > MAX_BYPASS_MINUTES => {
+            return Err(format!(
+                "bypass lasts {MAX_BYPASS_MINUTES} minutes at most."
+            ));
+        },
+        (Some(_), None) => return Ok(None),
+        (Some(_), Some(minutes)) => minutes,
+    };
+    if !(1..=MAX_TTL_MINUTES).contains(&minutes) {
+        return Err(format!("minutes is 1 to {MAX_TTL_MINUTES}."));
+    }
+    Ok(Some(Duration::from_secs(minutes * 60)))
+}
+
+async fn share_mode(share: &Share<'_>, mode: Mode) -> Result<String, String> {
+    let current = share.rights.share_mode();
+    if mode > current {
+        confirm(
+            share,
+            format!("raise the share's mode, for new guests and guests without their own, from {current} to {mode}"),
+        )
+        .await?;
+    }
+    send(share, Event::SetMode(mode)).await?;
+    Ok(format!(
+        "New guests, and guests without a mode of their own, are now in mode {mode}.{}",
+        if mode == Mode::Bypass {
+            " Bypass ends after 10 minutes."
+        } else {
+            ""
+        }
+    ))
+}
+
+/// `share_limits`: the budget every guest gets, each counted apart. It
+/// replaces the share's budget; a limit left out is no limit.
+pub(crate) async fn limits(share: &Share<'_>, budget: Budget) -> Result<String, String> {
+    let loosening = budget.loosening(&share.rights.budget());
+    if !loosening.is_empty() {
+        confirm(
+            share,
+            format!("loosen guest budgets: {}", loosening.join(", ")),
+        )
+        .await?;
+    }
+    share.rights.set_budget(budget);
+    let text = format!("Guest budgets: {}.", budget.describe());
+    share.supervisor.note(text.clone());
+    Ok(format!(
+        "{text} Each guest is counted apart; prompts count when the host takes them up, \
+         approved or not."
+    ))
+}
+
+/// `share_rules`: rules on guest input. They replace the share's rules.
+pub(crate) async fn rules(share: &Share<'_>, spec: &RulesSpec) -> Result<String, String> {
+    let rules = Rules::compile(spec)?;
+    let loosening = rules.loosening(&share.rights.rules());
+    if !loosening.is_empty() {
+        confirm(
+            share,
+            format!("loosen guest rules: {}", loosening.join(", ")),
+        )
+        .await?;
+    }
+    let text = format!("Guest rules: {}.", rules.describe());
+    share.rights.set_rules(rules);
+    share.supervisor.note(text.clone());
+    Ok(format!(
+        "{text} Input a rule refuses never reaches the user; the guest hears which rule."
+    ))
+}
+
+/// The guest list with each guest's rights and what is left of its
+/// budget, then the share's own settings.
+pub(crate) fn describe_list(guests: &[GuestStatus], rights: &Rights) -> String {
+    if guests.is_empty() {
+        return format!(
+            "{}\n{}",
+            guests::describe_list(&[]),
+            rights.describe_share()
+        );
+    }
+    let now = Instant::now();
+    let rows: Vec<String> = guests
+        .iter()
+        .map(|status| {
+            format!(
+                "{}; {}",
+                guests::row(status),
+                rights.describe_guest(&status.guest.id, now)
+            )
+        })
+        .collect();
+    format!(
+        "{}\n{}\n{}",
+        guests::LIST_HEAD,
+        rows.join("\n"),
+        rights.describe_share()
+    )
+}
+
+/// Ask the person to allow a change that gives guests more.
+async fn confirm(share: &Share<'_>, change: String) -> Result<(), String> {
+    let asked = Asked {
+        who: "your agent".into(),
+        request: Request::Grant(change),
+    };
+    match share.supervisor.ask(&asked).await {
+        Answer::Once => Ok(()),
+        Answer::Deny => Err("The user said no; nothing changed.".into()),
+        Answer::Revoke => {
+            let _ = share.events.send(Event::Stop).await;
+            Err("The user said no and ended the share.".into())
+        },
+        Answer::Unavailable => Err(
+            "Nothing changed: giving guests more needs the user's yes, and nothing here could \
+             ask them (no approval pane, and no tma question in this harness)."
+                .into(),
+        ),
+    }
+}
+
+/// Send a change to the link, and wait until the relay has it too.
+async fn send(share: &Share<'_>, event: Event) -> Result<(), String> {
+    share
+        .events
+        .send(event)
+        .await
+        .map_err(|_| "The share ended.".to_owned())?;
+    guests::list(share.events).await.map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use tma_protocol::guest::Guest;
+
+    use super::*;
+    use crate::surface::tests::live_channel;
+
+    #[test]
+    fn bypass_is_always_short() {
+        let min = |n: u64| Some(Duration::from_secs(n * 60));
+        assert_eq!(lasting(Some(Mode::Bypass), None), Ok(Some(BYPASS_LEASE)));
+        assert_eq!(lasting(Some(Mode::Bypass), Some(30)), Ok(min(30)));
+        assert!(lasting(Some(Mode::Bypass), Some(61)).is_err());
+        assert_eq!(lasting(Some(Mode::Auto), None), Ok(None));
+        assert_eq!(lasting(Some(Mode::Auto), Some(5)), Ok(min(5)));
+        assert!(lasting(Some(Mode::Auto), Some(0)).is_err());
+        assert!(lasting(Some(Mode::Auto), Some(MAX_TTL_MINUTES + 1)).is_err());
+        assert!(lasting(None, Some(5)).is_err());
+        assert_eq!(lasting(None, None), Ok(None));
+    }
+
+    /// A share whose link is this test: it answers guest lists with
+    /// `guests` and records every other event.
+    fn fake_share(
+        guests: Vec<GuestStatus>,
+    ) -> (mpsc::Sender<Event>, mpsc::UnboundedReceiver<Event>) {
+        let (events, mut incoming) = mpsc::channel::<Event>(8);
+        let (seen_tx, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(event) = incoming.recv().await {
+                match event {
+                    Event::ListGuests(reply) => {
+                        let _ = reply.send(guests.clone());
+                    },
+                    other => {
+                        let _ = seen_tx.send(other);
+                    },
+                }
+            }
+        });
+        (events, seen)
+    }
+
+    fn alex() -> GuestStatus {
+        GuestStatus {
+            guest: Guest {
+                id: "g1".into(),
+                name: "Alex".into(),
+                client: "codex".into(),
+            },
+            joined_secs: 5,
+            idle_secs: 1,
+        }
+    }
+
+    fn args(guest: Option<&str>, mode: &str, minutes: Option<u64>) -> GuestModeArgs {
+        GuestModeArgs {
+            guest: guest.map(str::to_owned),
+            mode: mode.into(),
+            minutes,
+        }
+    }
+
+    #[tokio::test]
+    async fn more_rights_need_the_persons_yes() -> anyhow::Result<()> {
+        let (surface, mut asked, _notes, _live) = live_channel();
+        let supervisor = Supervisor::new(vec![surface]);
+        let rights = Rights::new(Mode::ReadOnly);
+        let (events, mut seen) = fake_share(vec![alex()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        let answering = tokio::spawn(async move {
+            let question = asked.recv().await?;
+            let text = question.text.clone();
+            let _ = question.reply.send(Answer::Deny);
+            let question = asked.recv().await?;
+            let _ = question.reply.send(Answer::Once);
+            Some(text)
+        });
+        let refused = guest_mode(&share, args(Some("alex"), "auto", Some(5))).await;
+        assert_eq!(refused, Err("The user said no; nothing changed.".into()));
+        let granted = guest_mode(&share, args(Some("g1"), "auto", Some(5))).await;
+        assert_eq!(
+            granted.as_deref(),
+            Ok("Alex (g1) now has mode auto for 5 min, then goes back to the share's mode.")
+        );
+        assert_eq!(
+            answering.await?.as_deref(),
+            Some("your agent wants to give guest Alex (codex, g1) mode auto for 5 min")
+        );
+        let Some(Event::GuestMode {
+            guest,
+            mode,
+            lasting,
+            ..
+        }) = seen.recv().await
+        else {
+            anyhow::bail!("no grant reached the link");
+        };
+        assert_eq!(guest, "g1");
+        assert_eq!(mode, Some(Mode::Auto));
+        assert_eq!(lasting, Some(Duration::from_secs(300)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fewer_rights_never_ask_and_nobody_means_no() -> anyhow::Result<()> {
+        let supervisor = Supervisor::default();
+        let rights = Rights::new(Mode::Auto);
+        let (events, mut seen) = fake_share(vec![alex()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        let lowered = guest_mode(&share, args(Some("Alex"), "read-only", None)).await;
+        assert!(lowered.is_ok(), "{lowered:?}");
+        assert!(matches!(seen.recv().await, Some(Event::GuestMode { .. })));
+        let raised = guest_mode(&share, args(Some("Alex"), "bypass", None)).await;
+        assert!(raised.is_err_and(|e| e.contains("needs the user's yes")));
+        let tighter = Budget {
+            max_prompts: Some(3),
+            ..Budget::default()
+        };
+        assert!(limits(&share, tighter).await.is_ok());
+        assert_eq!(rights.budget(), tighter);
+        let looser = limits(&share, Budget::default()).await;
+        assert!(looser.is_err(), "removing a limit asks");
+        assert_eq!(rights.budget(), tighter, "and nothing changed");
+        let deny = RulesSpec {
+            deny: vec![super::super::rules::PatternSpec::Plain("push".into())],
+            ..RulesSpec::default()
+        };
+        assert!(rules(&share, &deny).await.is_ok());
+        assert!(rules(&share, &RulesSpec::default()).await.is_err());
+        assert!(
+            rules(
+                &share,
+                &RulesSpec {
+                    deny: vec![super::super::rules::PatternSpec::Plain("(".into())],
+                    ..RulesSpec::default()
+                }
+            )
+            .await
+            .is_err_and(|e| e.contains("deny-1"))
+        );
+        let share_wide = guest_mode(&share, args(None, "ask", None)).await;
+        assert!(
+            share_wide.is_ok(),
+            "lowering the share's mode: {share_wide:?}"
+        );
+        assert!(matches!(seen.recv().await, Some(Event::SetMode(Mode::Ask))));
+        assert!(
+            guest_mode(&share, args(None, "default", None))
+                .await
+                .is_err()
+        );
+        assert!(
+            guest_mode(&share, args(None, "ask", Some(3)))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_list_shows_rights_and_budgets() {
+        let rights = Rights::new(Mode::ReadOnly);
+        rights.set_budget(Budget {
+            max_prompts: Some(10),
+            ..Budget::default()
+        });
+        rights.grant("g1", Mode::Auto, None, Instant::now());
+        let text = describe_list(&[alex()], &rights);
+        assert!(
+            text.contains(
+                "- Alex (codex, id g1): joined 5s ago, last seen 1s ago; mode auto (its own); \
+                 10 of 10 prompts left"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "New guests, and guests without a mode of their own, are in mode read-only. \
+                 Budgets: at most 10 prompts per guest. Rules: none."
+            ),
+            "{text}"
+        );
+        assert!(describe_list(&[], &rights).starts_with("No guests are connected.\n"));
+    }
+}

@@ -28,6 +28,7 @@ use crate::{
     invite,
     mcp_peer::{Client, Peer},
     opencode::FormSurface,
+    rights::{self, Rights},
     sink::Sink,
     source::{self, Context, Kind, Source},
     surface::{ChannelSurface, Supervisor, Surface},
@@ -54,8 +55,22 @@ struct Active {
     ttl: Duration,
     link: String,
     audit: AuditLog,
+    /// The share's mode and each guest's rights, as the link checks them.
+    rights: Rights,
+    /// Where the person is asked before guests get more rights.
+    supervisor: Supervisor,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl Active {
+    fn rights(&self) -> rights::tools::Share<'_> {
+        rights::tools::Share {
+            events: &self.events,
+            rights: &self.rights,
+            supervisor: &self.supervisor,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -245,7 +260,10 @@ async fn call(
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
                 "Shared as {} ({}) at {}\nHow it works: {}.",
-                share.label, share.mode, share.link, share.about,
+                share.label,
+                share.rights.share_mode(),
+                share.link,
+                share.about,
             ),
             None => "Not shared.".into(),
         }),
@@ -293,10 +311,38 @@ async fn call(
         },
         "share_guests" => match active.as_ref() {
             Some(share) => match guests::list(&share.events).await {
-                Ok(list) => ok(guests::describe_list(&list)),
+                Ok(list) => ok(rights::tools::describe_list(&list, &share.rights)),
                 Err(message) => error_result(message),
             },
             None => ok("Not shared.".into()),
+        },
+        "share_guest_mode" | "share_limits" | "share_rules" => {
+            let Some(share) = active.as_ref() else {
+                return ok("Not shared.".into());
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let share = share.rights();
+            let done = match name {
+                "share_guest_mode" => match serde_json::from_value(arguments) {
+                    Ok(args) => rights::tools::guest_mode(&share, args).await,
+                    Err(error) => Err(format!("bad arguments: {error}")),
+                },
+                "share_limits" => match serde_json::from_value(arguments) {
+                    Ok(budget) => rights::tools::limits(&share, budget).await,
+                    Err(error) => Err(format!("bad arguments: {error}")),
+                },
+                _ => match serde_json::from_value(arguments) {
+                    Ok(spec) => rights::tools::rules(&share, &spec).await,
+                    Err(error) => Err(format!("bad arguments: {error}")),
+                },
+            };
+            match done {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
         },
         "share_kick" => {
             let Some(share) = active.as_ref() else {
@@ -391,6 +437,7 @@ async fn create(
     let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();
     let audit = link.audit.clone();
+    let rights = link.rights.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
     // The person is asked in the harness's own dialog when it has one
@@ -450,7 +497,7 @@ async fn create(
         events_rx,
         events_tx.clone(),
         source.sink.clone(),
-        supervisor,
+        supervisor.clone(),
     ));
     Ok(Active {
         label: source.label.clone(),
@@ -463,6 +510,8 @@ async fn create(
         ttl,
         link: join_link,
         audit,
+        rights,
+        supervisor,
         events: events_tx,
         task,
     })

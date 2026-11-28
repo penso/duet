@@ -7,7 +7,7 @@
  * child and is its MCP client:
  *
  * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd]`,
- *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit`, and the same
+ *   `/tma status|stop|guests|guest-mode|kick <guest>|lock|unlock|audit`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
  *   tma as it changes (no reasoning);
@@ -54,7 +54,7 @@ const SETTLE_MS = 250;
 const GUEST_FRAME = "[A guest of this shared session sent this through tma.";
 
 const MODES = ["read-only", "ask", "auto", "bypass"];
-const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit"];
+const COMMANDS = ["share", "status", "stop", "guests", "guest-mode", "kick", "lock", "unlock", "audit"];
 
 type Json = any;
 
@@ -274,7 +274,7 @@ export default function (pi: ExtensionAPI) {
 			const left = deadline - Date.now();
 			if (!ui?.hasUI || left <= 0) throw new Error("nobody answered");
 			const signal = AbortSignal.timeout(left);
-			const allowed = await ask(ui, "tma: a guest asks", String(params?.message ?? ""), signal);
+			const allowed = await ask(ui, "tma asks", String(params?.message ?? ""), signal);
 			if (signal.aborted) throw new Error("nobody answered in time");
 			return allowed ? { action: "accept", content: { allow: true } } : { action: "decline" };
 		});
@@ -400,6 +400,19 @@ export default function (pi: ExtensionAPI) {
 			case "guests":
 			case "audit":
 				return { name: `share_${command}`, args: {} };
+			case "guest-mode": {
+				// `[guest] <mode> [minutes]`; no guest sets the share's mode.
+				const call: Json = {};
+				const guest: string[] = [];
+				for (const word of rest) {
+					if (MODES.includes(word) || word === "default") call.mode = word;
+					else if (/^\d+$/.test(word)) call.minutes = Number(word);
+					else guest.push(word);
+				}
+				if (!call.mode) return "say which mode: /tma guest-mode [guest] <read-only|ask|auto|bypass|default> [minutes]";
+				if (guest.length) call.guest = guest.join(" ");
+				return { name: "share_guest_mode", args: call };
+			}
 			case "kick":
 				return rest.length ? { name: "share_kick", args: { guest: rest.join(" ") } } : "say which guest: /tma kick <name or id>";
 			case "lock":
@@ -412,10 +425,10 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] | status | stop | guests | kick <guest> | lock | unlock | audit";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] | status | stop | guests | guest-mode [guest] <mode> [minutes] | kick <guest> | lock | unlock | audit";
 
 	pi.registerCommand("tma", {
-		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit",
+		description: "Share this session with tma: share, status, stop, guests, guest-mode, kick, lock, audit",
 		getArgumentCompletions: (prefix: string) => {
 			const items = COMMANDS.filter((c) => c.startsWith(prefix)).map((c) => ({ value: c, label: c }));
 			return items.length ? items : null;

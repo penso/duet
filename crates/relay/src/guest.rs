@@ -67,6 +67,8 @@ struct Entry {
     token: TokenHash,
     client: String,
     name: Option<String>,
+    /// Its own mode, set by the host; `None` follows the share's.
+    mode: Option<Mode>,
     joined: Instant,
     seen: Instant,
 }
@@ -136,6 +138,7 @@ impl Guests {
             token: TokenHash::of(&token),
             client: clean_guest_name(client),
             name: None,
+            mode: None,
             joined: now,
             seen: now,
         };
@@ -185,6 +188,24 @@ impl Guests {
         Some(name)
     }
 
+    /// Give a guest a mode of its own, or follow the share's with `None`.
+    /// Returns whether it was there.
+    pub(crate) fn set_mode(&mut self, id: &str, mode: Option<Mode>) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
+            return false;
+        };
+        entry.mode = mode;
+        true
+    }
+
+    /// The guest's own mode, if the host gave it one.
+    pub(crate) fn mode_of(&self, id: &str) -> Option<Mode> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.mode)
+    }
+
     /// End a guest's access. Returns whether it was there.
     pub(crate) fn remove(&mut self, id: &str) -> bool {
         let before = self.entries.len();
@@ -230,6 +251,19 @@ mod tests {
         );
         assert_eq!(guests.touch("guess"), None);
         assert_eq!(guests.rename("g2", "g1").as_deref(), Some("guest-g1"));
+        Ok(())
+    }
+
+    #[test]
+    fn guests_can_have_modes_of_their_own() -> Result<(), JoinError> {
+        let mut guests = Guests::default();
+        guests.join("codex")?;
+        assert_eq!(guests.mode_of("g1"), None);
+        assert!(guests.set_mode("g1", Some(Mode::Auto)));
+        assert_eq!(guests.mode_of("g1"), Some(Mode::Auto));
+        assert!(guests.set_mode("g1", None));
+        assert_eq!(guests.mode_of("g1"), None);
+        assert!(!guests.set_mode("g9", Some(Mode::Bypass)));
         Ok(())
     }
 

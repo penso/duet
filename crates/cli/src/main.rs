@@ -23,6 +23,7 @@ mod overlay;
 mod pane;
 mod pi;
 mod relay;
+mod rights;
 mod share;
 mod sheprd;
 mod sink;

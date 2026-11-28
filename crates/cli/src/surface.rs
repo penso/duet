@@ -48,13 +48,18 @@ use futures_util::future::BoxFuture;
 use tma_protocol::{Input, Mode, visibility::Reach};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::host::{Answer, Note, Question, describe, escaped, what};
+use crate::host::{Answer, Note, Question, REVIEW_LIMIT, describe, escaped, what};
 
 /// What a guest asks the person to allow.
 #[derive(Clone, Debug)]
 pub(crate) enum Request {
     Input(Input),
     Mode(Mode),
+    /// The host's own agent wants to give guests more: a mode, a looser
+    /// budget or rule. Safe to print, already whole: "give guest Alex
+    /// (codex, g2) mode auto for 10 min". The agent may have been asked by
+    /// a guest, so the person decides.
+    Grant(String),
 }
 
 /// A question for the person: who asks (already safe to print) and what.
@@ -71,6 +76,10 @@ impl Asked {
         match &self.request {
             Request::Input(input) => describe(&self.who, input),
             Request::Mode(mode) => Some(format!("{} asks for mode {mode}", self.who)),
+            Request::Grant(change) => {
+                let question = format!("{} wants to {change}", self.who);
+                (question.len() <= REVIEW_LIMIT).then_some(question)
+            },
         }
     }
 
@@ -84,6 +93,7 @@ impl Asked {
             },
             Request::Input(input) => format!("{} via tma wants to {}", self.who, what(input)),
             Request::Mode(mode) => format!("{} via tma asks for mode {mode}", self.who),
+            Request::Grant(change) => format!("{} wants tma to {change}", self.who),
         })
     }
 
@@ -94,7 +104,7 @@ impl Asked {
                 describe(&self.who, input)?;
                 Some(format!("delivering for {}: {}", self.who, what(input)))
             },
-            Request::Mode(_) => None,
+            Request::Mode(_) | Request::Grant(_) => None,
         }
     }
 }
@@ -315,6 +325,29 @@ pub(crate) mod tests {
             .send(false);
         assert!(!showing.await?, "an unconfirmed note counted as shown");
         Ok(())
+    }
+
+    #[test]
+    fn grants_name_the_agent_and_the_change_whole() {
+        let asked = Asked {
+            who: "your agent".into(),
+            request: Request::Grant("give guest Bob (codex, g2) mode auto for 10 min".into()),
+        };
+        assert_eq!(
+            asked.line().as_deref(),
+            Some("your agent wants to give guest Bob (codex, g2) mode auto for 10 min")
+        );
+        assert_eq!(
+            asked.message().as_deref(),
+            Some("your agent wants tma to give guest Bob (codex, g2) mode auto for 10 min")
+        );
+        assert_eq!(asked.delivering(), None, "a grant is always asked");
+        let long = Asked {
+            who: "your agent".into(),
+            request: Request::Grant("x".repeat(REVIEW_LIMIT)),
+        };
+        assert_eq!(long.line(), None, "too long to review is never cut");
+        assert_eq!(long.message(), None);
     }
 
     #[tokio::test]

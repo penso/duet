@@ -653,6 +653,92 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     Ok(())
 }
 
+/// The host gives one guest a mode of its own (after the person's yes),
+/// then rules and budgets refuse that guest's input on the host, naming
+/// why, and the guest list shows what is left.
+#[tokio::test]
+async fn guests_get_their_own_rights_budgets_and_rules() -> Result {
+    let relay = relay().await?;
+    let mut host = HostAgent::start(&relay).await?;
+    host.initialize(true).await?;
+    let (text, _) = host
+        .call("share", json!({ "mode": "read-only", "ttl_minutes": 5 }))
+        .await?;
+    let link = join_link(&text).ok_or_else(|| format!("no link in {text}"))?;
+    let guest = std::sync::Arc::new(Guest::join(&link).await?);
+    let early = guest
+        .refused("send_prompt", json!({ "text": "hi" }))
+        .await?;
+    assert!(early.contains("mode read-only"), "{early}");
+
+    host.answer = json!({ "action": "accept", "content": { "allow": true } });
+    let (granted, is_error) = host
+        .call(
+            "share_guest_mode",
+            json!({ "guest": "g1", "mode": "ask", "minutes": 5 }),
+        )
+        .await?;
+    assert!(!is_error, "{granted}");
+    let asked = host.asked.pop_front().unwrap_or_default();
+    assert!(
+        asked.contains("your agent wants tma to give guest e2e-guest (g1) mode ask for 5 min"),
+        "{asked}"
+    );
+    // Tighter rules and budgets need no yes.
+    host.answer = json!({ "action": "decline" });
+    let (ruled, is_error) = host
+        .call("share_rules", json!({ "deny": ["git push"] }))
+        .await?;
+    assert!(!is_error, "{ruled}");
+    let (limited, is_error) = host
+        .call("share_limits", json!({ "max_prompts": 1 }))
+        .await?;
+    assert!(!is_error, "{limited}");
+    assert!(host.asked.is_empty(), "{:?}", host.asked);
+
+    let send = |text: &'static str| {
+        let guest = guest.clone();
+        tokio::spawn(async move {
+            guest
+                .call("send_prompt", json!({ "text": text }))
+                .await
+                .map_err(|error| error.to_string())
+        })
+    };
+    let (refused, is_error) = serve_until_done(&mut host, send("git push")).await?;
+    assert!(is_error, "{refused}");
+    assert!(refused.contains("the host's rule `deny-1`"), "{refused}");
+    assert!(
+        host.asked.is_empty(),
+        "a rule refuses before anyone is asked"
+    );
+
+    host.answer = json!({ "action": "accept", "content": { "allow": true } });
+    let (approved, is_error) = serve_until_done(&mut host, send("hello")).await?;
+    assert!(!is_error, "{approved}");
+    let (over, is_error) = serve_until_done(&mut host, send("again")).await?;
+    assert!(is_error, "{over}");
+    assert!(over.contains("all 1 prompts"), "{over}");
+
+    let (guests, _) = host.call("share_guests", json!({})).await?;
+    assert!(
+        guests.contains("mode ask (its own, 5m left); 0 of 1 prompts left"),
+        "{guests}"
+    );
+    assert!(guests.contains("Rules: deny deny-1 `git push`"), "{guests}");
+    // Back on the share's mode, refused early again.
+    host.call(
+        "share_guest_mode",
+        json!({ "guest": "g1", "mode": "default" }),
+    )
+    .await?;
+    let back = guest
+        .refused("send_prompt", json!({ "text": "hi" }))
+        .await?;
+    assert!(back.contains("mode read-only"), "{back}");
+    Ok(())
+}
+
 /// A harness without elicitation forms, and no pane: nothing can show the
 /// person guest input, so guests read but cannot send, in any mode.
 #[tokio::test]

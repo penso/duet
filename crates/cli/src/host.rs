@@ -6,7 +6,10 @@
 //! the agent unless the person saw it first, on the overlay, the
 //! `tma approve` pane, or their harness's own dialog (`surface`).
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -33,6 +36,7 @@ use crate::{
     conn::Conn,
     e2e,
     guests::{self, Kicked},
+    rights::Rights,
     sink::Sink,
     surface::{Asked, Request, Supervisor},
 };
@@ -86,6 +90,21 @@ pub(crate) enum Event {
     LeaseEnd {
         restore: Mode,
     },
+    /// Give one guest, by id, a mode of its own for `lasting` (or until
+    /// changed), or put it back on the share's with `None`. `who` names
+    /// it for the person, safe to print.
+    GuestMode {
+        guest: String,
+        who: String,
+        mode: Option<Mode>,
+        lasting: Option<Duration>,
+    },
+    /// A guest's own mode ran out, unless `lease` was replaced since.
+    GuestLeaseEnd {
+        guest: String,
+        who: String,
+        lease: u64,
+    },
     Done {
         request_id: u64,
         outcome: Outcome,
@@ -115,7 +134,8 @@ pub(crate) struct Link {
     pub(crate) join_link: String,
     /// What guests did, as the relay reports it.
     pub(crate) audit: AuditLog,
-    mode: Mode,
+    /// The share's mode and each guest's own rights, budgets, and rules.
+    pub(crate) rights: Rights,
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
@@ -152,7 +172,7 @@ pub(crate) async fn open(
                     _hosted: hosted,
                 },
                 join_link: invite.to_string(),
-                mode,
+                rights: Rights::new(mode),
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
                 audit: AuditLog::default(),
@@ -180,7 +200,7 @@ pub(crate) async fn open(
         conn: Conn::Relay(Box::new(socket)),
         join_link: format!("{relay}{join_path}"),
         audit: AuditLog::default(),
-        mode,
+        rights: Rights::new(mode),
         lists: VecDeque::new(),
         kicked: Kicked::default(),
     })
@@ -303,7 +323,7 @@ impl Link {
     }
 
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
-        self.mode = mode;
+        self.rights.set_share_mode(mode);
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         supervisor.note(format!("guests are now in mode {mode}"));
         Ok(())
@@ -322,10 +342,14 @@ impl Link {
                 self.conn.send(&HostMessage::Conversation { text }).await?;
             },
             Event::Resize(size) => self.conn.send(&HostMessage::Resize { size }).await?,
-            Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
+            Event::CycleMode => {
+                let next = self.rights.share_mode().next();
+                self.set_mode(next, supervisor).await?;
+            },
             Event::SetMode(mode) => {
-                if mode == Mode::Bypass && self.mode != Mode::Bypass {
-                    let restore = self.mode;
+                let current = self.rights.share_mode();
+                if mode == Mode::Bypass && current != Mode::Bypass {
+                    let restore = current;
                     let events_tx = events_tx.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(BYPASS_LEASE).await;
@@ -335,9 +359,21 @@ impl Link {
                 self.set_mode(mode, supervisor).await?;
             },
             Event::LeaseEnd { restore } => {
-                if self.mode == Mode::Bypass {
+                if self.rights.share_mode() == Mode::Bypass {
                     self.set_mode(restore, supervisor).await?;
                 }
+            },
+            Event::GuestMode {
+                guest,
+                who,
+                mode,
+                lasting,
+            } => {
+                self.guest_mode(guest, who, mode, lasting, events_tx, supervisor)
+                    .await?
+            },
+            Event::GuestLeaseEnd { guest, who, lease } => {
+                self.guest_lease_end(guest, &who, lease, supervisor).await?;
             },
             Event::Done {
                 request_id,
@@ -349,6 +385,7 @@ impl Link {
                         request_id,
                         outcome,
                         delivery,
+                        refusal: None,
                     })
                     .await?;
             },
@@ -390,12 +427,25 @@ impl Link {
                 if !sink.accepts(&input) {
                     return self.done(request_id, Outcome::Unsupported).await;
                 }
+                let now = Instant::now();
+                if let Err(over) = self.rights.request(guest.as_ref(), now) {
+                    return self
+                        .over_rate(request_id, guest.as_ref(), over, supervisor)
+                        .await;
+                }
                 let action = Action::SendInput {
                     input: input.clone(),
                 };
-                let decision = self.mode.decide(&action);
+                let decision = self.rights.mode_of(guest.as_ref(), now).decide(&action);
                 if decision == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed).await;
+                }
+                // The host's own rules and budgets, before anything is
+                // shown or asked: refused here, the person is only told.
+                if let Err(refusal) = self.rights.check(guest.as_ref(), &input) {
+                    return self
+                        .refused(request_id, guest.as_ref(), refusal, supervisor)
+                        .await;
                 }
                 let route = Route {
                     sink: sink.clone(),
@@ -410,7 +460,13 @@ impl Link {
                 mode,
                 guest,
             } => {
-                if mode <= self.mode {
+                let now = Instant::now();
+                if let Err(over) = self.rights.request(guest.as_ref(), now) {
+                    return self
+                        .over_rate(request_id, guest.as_ref(), over, supervisor)
+                        .await;
+                }
+                if mode <= self.rights.mode_of(guest.as_ref(), now) {
                     return self.done(request_id, Outcome::Done).await;
                 }
                 let answer = supervisor.ask(&Asked {
@@ -422,7 +478,18 @@ impl Link {
                 tokio::spawn(async move {
                     match unless_kicked(answer.await, &kicked, guest.as_ref()) {
                         Answer::Once => {
-                            let _ = events_tx.send(Event::SetMode(mode)).await;
+                            // A yes gives the mode to the guest who asked,
+                            // not to every guest; bypass is time-boxed.
+                            let grant = match guest {
+                                Some(guest) => Event::GuestMode {
+                                    who: guests::who(Some(&guest)),
+                                    guest: guest.id,
+                                    mode: Some(mode),
+                                    lasting: (mode == Mode::Bypass).then_some(BYPASS_LEASE),
+                                },
+                                None => Event::SetMode(mode),
+                            };
+                            let _ = events_tx.send(grant).await;
                             let _ = events_tx
                                 .send(Event::Done {
                                     request_id,
@@ -472,6 +539,7 @@ impl Link {
                 request_id,
                 outcome,
                 delivery: Delivery::Session,
+                refusal: None,
             })
             .await
     }
@@ -641,5 +709,6 @@ fn websocket_url(relay: &str) -> anyhow::Result<String> {
     Ok(format!("{rest}{HOST_PATH}"))
 }
 
+mod limits;
 #[cfg(test)]
 mod tests;

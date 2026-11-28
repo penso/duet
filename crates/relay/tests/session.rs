@@ -6,7 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tma_protocol::{
     Input, Key, Mode,
-    wire::{Delivery, HostMessage, MCP_SUFFIX, Outcome, RelayMessage, TermSize},
+    wire::{Delivery, HostMessage, MCP_SUFFIX, Outcome, Refusal, RelayMessage, TermSize},
 };
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -174,6 +174,7 @@ async fn guest_input_waits_for_the_host() -> Result<(), Error> {
         request_id,
         outcome: Outcome::Denied,
         delivery: Delivery::Session,
+        refusal: None,
     };
     send(&mut host, &done).await?;
     let result = pending.await??;
@@ -213,12 +214,72 @@ async fn a_prompt_kept_in_the_host_inbox_is_not_called_delivered() -> Result<(),
             request_id,
             outcome: Outcome::Done,
             delivery,
+            refusal: None,
         };
         send(&mut host, &done).await?;
         let result = pending.await??;
         assert_eq!(result["isError"], false, "{result}");
         assert!(result.to_string().contains(wanted), "{result}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_guest_gets_its_own_mode_and_hears_why_the_host_refused() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (mut host, mcp_url) = open_session(&addr, Mode::ReadOnly).await?;
+    let alex = Guest::join(&mcp_url, "codex").await?;
+    let bo = Guest::join(&mcp_url, "claude-code").await?;
+    let early = alex.call("send_prompt", json!({ "text": "hi" })).await?;
+    assert!(
+        early.to_string().contains("Not allowed in mode read-only"),
+        "{early}"
+    );
+
+    let auto = HostMessage::GuestMode {
+        guest: "g1".into(),
+        mode: Some(Mode::Auto),
+    };
+    send(&mut host, &auto).await?;
+    let info = alex.call("session_info", json!({})).await?;
+    assert!(info.to_string().contains(r#"\"mode\":\"auto\""#), "{info}");
+    let other = bo.call("send_prompt", json!({ "text": "hi" })).await?;
+    assert!(other.to_string().contains("mode read-only"), "{other}");
+
+    let pending = tokio::spawn({
+        let alex = alex.clone();
+        async move {
+            alex.call("send_prompt", json!({ "text": "git push" }))
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    let RelayMessage::Input { request_id, .. } = next_request(&mut host).await? else {
+        return Err("expected guest input".into());
+    };
+    let done = HostMessage::Done {
+        request_id,
+        outcome: Outcome::NotAllowed,
+        delivery: Delivery::Session,
+        refusal: Some(Refusal::Rule {
+            rule: "no-push`\n".into(),
+        }),
+    };
+    send(&mut host, &done).await?;
+    let result = pending.await??;
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result.to_string().contains("the host's rule `no-push`."),
+        "the rule is named, cleaned: {result}"
+    );
+
+    let back = HostMessage::GuestMode {
+        guest: "g1".into(),
+        mode: None,
+    };
+    send(&mut host, &back).await?;
+    let again = alex.call("send_prompt", json!({ "text": "hi" })).await?;
+    assert!(again.to_string().contains("mode read-only"), "{again}");
     Ok(())
 }
 

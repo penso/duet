@@ -233,6 +233,27 @@ removes one guest while the share goes on, and `/tma lock` closes the link
 to new guests. In a Sheprd chat, guest prompts go through Sheprd's own
 guest approval, on desktop and phone, instead of tma's approve pane.
 
+Each guest can have rights of its own, and you can bound what guests send:
+
+- `/tma guest-mode Alex auto 10` gives one guest a mode for ten minutes,
+  then it goes back to the share's mode (`default` puts it back now; with
+  no guest, it sets the share's mode, which new guests get). Granting a
+  guest's `request_mode` gives the mode to that guest only.
+- `/tma limits prompts 20 chars 4000 per-minute 6` sets the budgets every
+  guest gets, each counted apart: prompts, prompt characters in all, and
+  requests a minute.
+- `/tma rules deny "git push|rm -rf" questions-only` refuses guest input
+  that matches a deny pattern (case-insensitive regular expressions), that
+  is not a question, or, with `allow` patterns, that matches none of them.
+
+Limits and rules are checked on your machine before anything is shown to
+you: the guest is told which budget or rule refused it, and you get a note.
+`/tma guests` shows each guest's mode and what is left of its budget. Your
+agent sets these through tma's tools, and a guest may have asked it to, so
+anything that gives guests more (a higher mode, a raised limit, a dropped
+rule) is asked of you in tma's own question first; taking rights away
+never asks.
+
 ## How it works
 
 ```mermaid
@@ -327,7 +348,8 @@ tma exposes a live terminal, so it is built to fail closed:
   timeout, with `429` and `Retry-After`. The host sees who joined, from
   where, and every guest call (tool, outcome, size, never content).
 - **Guest content is untrusted.** Screen text can try to prompt-inject the
-  guest agent, and guest text the host; tma tells both sides so.
+  guest agent, and guest text the host; tma tells both sides so. Your
+  agent cannot give guests more rights without your yes.
 
 - **Or the relay sees nothing.** The tma relay sees the shared screen in
   plain text, as tmate's does. With `--via sheprd`, Sheprd's relays carry
@@ -354,6 +376,7 @@ and opencode as guests:
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
 - [x] Named guests: list, kick one, lock the link to newcomers
+- [x] Per-guest modes (time-boxed), budgets, and rules on guest prompts
 - [ ] A web viewer for humans
 
 ## Architecture
