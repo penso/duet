@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
-use crate::{catalog, pi};
+use crate::{
+    catalog::{self, TmaCommand},
+    pi,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Harness {
@@ -30,6 +33,14 @@ pub(crate) const ALL: [Harness; 5] = [
 ];
 
 impl Harness {
+    /// How the user types tma's command in this harness.
+    pub(crate) fn tma_command(self) -> TmaCommand {
+        match self {
+            Self::Codex => TmaCommand::Skill,
+            Self::Claude | Self::Gemini | Self::Opencode | Self::Pi => TmaCommand::Slash,
+        }
+    }
+
     pub(crate) fn program(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -141,7 +152,7 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
         format!(
             "---\ndescription: {}\n{hint}---\n\n{}",
             catalog::COMMAND_DESCRIPTION,
-            catalog::command_body("$ARGUMENTS")
+            catalog::command_body(TmaCommand::Slash, "$ARGUMENTS")
         )
     };
     Ok(match harness {
@@ -165,7 +176,7 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
             format!(
                 "description = \"{}\"\nprompt = \"\"\"\n{}\"\"\"\n",
                 catalog::COMMAND_DESCRIPTION,
-                catalog::command_body("{{args}}")
+                catalog::command_body(TmaCommand::Slash, "{{args}}")
             ),
         ),
     })
@@ -177,7 +188,7 @@ fn codex_skill() -> String {
         "---\nname: tma\ndescription: \"{}. Use when the user types $tma or asks to share this \
          session.\"\n---\n\nThe user's words after `$tma` are the command. Handle {}",
         catalog::COMMAND_DESCRIPTION,
-        catalog::command_body("<command>").replacen("/tma", "$tma", 1)
+        catalog::command_body(TmaCommand::Skill, "<command>")
     )
 }
 
@@ -189,7 +200,7 @@ fn codex_prompt() -> anyhow::Result<(PathBuf, String)> {
             "---\ndescription: {}\nargument-hint: share [read-only|ask|auto|bypass] [minutes] | \
              status | stop | inbox | guests | kick <name> | lock | audit\n---\n\n{}",
             catalog::COMMAND_DESCRIPTION,
-            catalog::command_body("$ARGUMENTS")
+            catalog::command_body(TmaCommand::Slash, "$ARGUMENTS")
         ),
     ))
 }
@@ -395,6 +406,12 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Handle `$tma <command>`, with"), "{text}");
+        assert!(!text.contains("/tma"), "{text}");
+        // What `tma doctor` names for each harness.
+        assert_eq!(Harness::Codex.tma_command().name(), "$tma");
+        for harness in ALL.into_iter().filter(|harness| *harness != Harness::Codex) {
+            assert_eq!(harness.tma_command().name(), "/tma", "{harness:?}");
+        }
         let (prompt, text) = codex_prompt()?;
         assert!(prompt.ends_with("prompts/tma.md"));
         assert!(text.contains("`/tma $ARGUMENTS`, with"));

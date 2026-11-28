@@ -17,6 +17,8 @@ use std::{
 };
 
 use serde_json::{Value, json};
+
+use crate::catalog::TmaCommand;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
@@ -35,6 +37,8 @@ pub(crate) struct Client {
     /// It feeds tma its own conversation and takes guest prompts
     /// (`client_source`).
     pub(crate) feeds_source: bool,
+    /// How its user types tma's command: `$tma` in Codex, else `/tma`.
+    pub(crate) command: TmaCommand,
 }
 
 impl Client {
@@ -46,8 +50,10 @@ impl Client {
         let elicitation = &params["capabilities"]["elicitation"];
         let elicitation_form = elicitation.is_object()
             && (elicitation.get("form").is_some() || elicitation.get("url").is_none());
+        let name = text(&info["name"]);
         Self {
-            name: text(&info["name"]),
+            command: TmaCommand::of_client(name.as_deref()),
+            name,
             version: text(&info["version"]),
             elicitation_form,
             feeds_source: params["capabilities"]["experimental"][crate::client_source::CAPABILITY]
@@ -306,6 +312,7 @@ pub(crate) mod tests {
         let client = Client::from_initialize(&tui);
         assert_eq!(client.name.as_deref(), Some("codex-mcp-client"));
         assert!(client.elicitation_form);
+        assert_eq!(client.command, TmaCommand::Skill);
         // A Codex that declares no elicitation is never asked.
         let older = json!({
             "capabilities": {},

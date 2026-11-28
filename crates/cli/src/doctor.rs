@@ -58,7 +58,10 @@ fn harness_status(harness: Harness) -> String {
     } else {
         ""
     };
-    format!("mcp: {mcp}, /tma command: {command}{hint}")
+    format!(
+        "mcp: {mcp}, {} command: {command}{hint}",
+        harness.tma_command().name()
+    )
 }
 
 /// Whether the harness's user config registers a `tma` MCP server.

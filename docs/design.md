@@ -350,7 +350,11 @@ adds that line (`CODEX_ENV_VARS` in `install.rs`) to the
 no option for it. With it, Codex in tmux or Herdr shares the pane and
 approved prompts are typed into it; without it, the transcript and the
 inbox are used. Codex 0.171 has skills instead of custom prompts:
-`tma install` writes `skills/tma/SKILL.md` (`$tma share`) and still
+`tma install` writes `skills/tma/SKILL.md` (`$tma share`), and every
+command tma names to the person or the agent (the server instructions,
+MCP prompt bodies, the dialog's inbox note, `tma doctor`) uses
+`catalog::TmaCommand`: `$tma` when the MCP client is Codex
+(`codex-mcp-client`), `/tma` otherwise. It still
 writes `prompts/tma.md` for older versions.
 
 ### Two-way MCP
