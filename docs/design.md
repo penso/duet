@@ -596,8 +596,13 @@ sequenceDiagram
    opened in `read-only` on the configured route, with a supervisor whose
    only surface shows notes and can ask nothing: guest input is refused by
    the mode, and a mode request finds nobody to ask (`NoSupervisor`).
-   `Link::watch` tells tma when a guest joins (the share is then locked
-   to newcomers) and hands over guest notes whole. Its TTL is the timeout
+   It is opened with `admit: 1` (`HostMessage::Open`; `admit_at_most` for
+   end-to-end shares): the relay admits one guest and closes the share in
+   the same step, so nobody can slip in between the specialist's join and
+   a lock. Leaving does not give the place back, nor does unlocking.
+   Relays that predate the field ignore it, so `Link::watch` still locks
+   the share when it hears of the first join; it also hands over guest
+   notes whole. Its TTL is the timeout
    plus 30 s, as a backstop; it is stopped as soon as the ask ends.
 4. **Reaching it**:
    - **command**: started in a new private directory (`0700`), with the
@@ -622,7 +627,8 @@ sequenceDiagram
      so before approving.
    Either way, the answer is the first `send_message` (at most 4,000
    characters, the relay's limit) from the first guest that joined a
-   share; notes from anyone else are ignored. A stranger who got in first
+   share; notes from anyone else are ignored (with an older relay, a
+   guest could join in the moment before the lock). A stranger who got in first
    locks the specialist out, so the ask times out rather than taking
    their word, unless they also answer, and the answer is untrusted
    anyway. The same rule locks out a specialist whose MCP client

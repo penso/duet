@@ -100,6 +100,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
         size,
         label,
         view,
+        admit,
     }) = serde_json::from_str(&first)
     else {
         return refuse(socket, "expected an open message").await;
@@ -122,6 +123,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     );
     session.audit = Audit::new(session_id.clone(), audit_tx);
     session.guests = Guests::with_max(limits.max_guests);
+    session.guests.admit = admit;
     let expires_at = session.expires_at;
     let Ok(session) = state
         .sessions

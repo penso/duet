@@ -49,6 +49,12 @@ pub enum HostMessage {
         label: String,
         #[serde(default)]
         view: View,
+        /// At most this many guests ever join: the one that makes the
+        /// count is admitted and the share closes to newcomers in the same
+        /// step, so nobody slips in between. For a share meant for one
+        /// guest (a specialist). Relays that predate it ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admit: Option<u32>,
     },
     Resize {
         size: TermSize,
@@ -299,11 +305,24 @@ mod tests {
             size: TermSize { cols: 80, rows: 24 },
             label: "claude".into(),
             view: View::Conversation,
+            admit: None,
         };
         let json = serde_json::to_string(&open)?;
         assert!(json.contains("\"type\":\"open\""));
         assert!(json.contains("\"mode\":\"auto\""));
+        assert!(!json.contains("admit"), "left out unless set: {json}");
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, open);
+        let once = HostMessage::Open {
+            mode: Mode::ReadOnly,
+            ttl_secs: 60,
+            size: TermSize { cols: 80, rows: 24 },
+            label: "claude".into(),
+            view: View::Screen,
+            admit: Some(1),
+        };
+        let json = serde_json::to_string(&once)?;
+        assert!(json.contains("\"admit\":1"), "{json}");
+        assert_eq!(serde_json::from_str::<HostMessage>(&json)?, once);
         Ok(())
     }
 

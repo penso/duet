@@ -344,9 +344,19 @@ impl Opening<'_> {
         view: View,
         sink: Sink,
     ) -> Result<Share, String> {
-        let mut link = host::open(self.via, Mode::ReadOnly, self.ttl, size, label, view)
-            .await
-            .map_err(|error| format!("could not open a share for the specialist: {error:#}"))?;
+        // One guest, admitted and locked out to others atomically by the
+        // relay; the lock after the first join stays for older relays.
+        let mut link = host::open_for(
+            self.via,
+            Mode::ReadOnly,
+            self.ttl,
+            size,
+            label,
+            view,
+            Some(1),
+        )
+        .await
+        .map_err(|error| format!("could not open a share for the specialist: {error:#}"))?;
         let (watch_tx, watch_rx) = mpsc::channel(16);
         link.watch(watch_tx);
         let join_link = link.join_link.clone();

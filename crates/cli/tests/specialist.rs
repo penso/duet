@@ -290,18 +290,6 @@ async fn link_works(link: &str) -> Result<bool> {
     Ok(body.get("result").is_some())
 }
 
-/// Wait until `link` lets no newcomer in: the share locked (a probe that
-/// got in first is just another guest, never heard as the answer).
-async fn locks(link: &str) -> Result {
-    for _ in 0..100 {
-        if !link_works(link).await? {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err(format!("{link} never locked").into())
-}
-
 /// Wait until `link` lets nobody in.
 async fn dies(link: &str) -> Result {
     for _ in 0..100 {
@@ -510,9 +498,16 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
         });
         // Another guest of the expert's session saw the same invitation:
         // once the specialist is in, it is shut out of both shares.
-        // The lock follows the join through the host, so wait for it.
-        locks(&brief_link).await?;
-        locks(&session_link).await?;
+        // Each share admits one guest, closing in the same step at the
+        // relay: the next comer is refused at once, with nothing to wait for.
+        assert!(
+            !link_works(&brief_link).await?,
+            "briefing share took a second guest"
+        );
+        assert!(
+            !link_works(&session_link).await?,
+            "session share took a second guest"
+        );
         guest_rpc(
             &client,
             &format!("{session_link}/mcp"),

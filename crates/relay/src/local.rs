@@ -69,6 +69,12 @@ pub fn open(mode: Mode, ttl: Duration, size: TermSize, label: &str, view: View) 
 }
 
 impl LocalSession {
+    /// Let at most `count` guests ever join, as `HostMessage::Open`'s
+    /// `admit` does on a relay.
+    pub fn admit_at_most(&self, count: u32) {
+        lock(&self.session).guests.admit = Some(count);
+    }
+
     /// Terminal output from the host, as a binary frame carries it.
     pub fn output(&self, bytes: &[u8]) {
         lock(&self.session).output(bytes);
@@ -368,6 +374,7 @@ mod tests {
             size: SIZE,
             label: String::new(),
             view: View::Screen,
+            admit: None,
         }));
     }
 

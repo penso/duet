@@ -90,6 +90,9 @@ pub(crate) struct Guests {
     pub(crate) locked: bool,
     /// Guests connected at once.
     max: usize,
+    /// Admissions left, when the host capped them (`HostMessage::Open`'s
+    /// `admit`): at zero the share takes no newcomer.
+    pub(crate) admit: Option<u32>,
 }
 
 impl Default for Guests {
@@ -113,13 +116,14 @@ impl Guests {
             next_id: 0,
             locked: false,
             max,
+            admit: None,
         }
     }
 
     /// Admit a new guest connecting with MCP client `client`. Returns the
     /// guest and the token it must send on every later request.
     pub(crate) fn join(&mut self, client: &str) -> Result<(Guest, String), JoinError> {
-        if self.locked {
+        if self.locked || self.admit == Some(0) {
             return Err(JoinError::Locked);
         }
         if self.entries.len() >= self.max {
@@ -129,6 +133,9 @@ impl Guests {
             return Err(JoinError::Full);
         }
         let token = random_hex(16).map_err(|_| JoinError::Token)?;
+        if let Some(left) = &mut self.admit {
+            *left -= 1;
+        }
         self.next_id += 1;
         let now = Instant::now();
         let entry = Entry {
@@ -245,6 +252,29 @@ mod tests {
         assert_eq!(guests.join("x").err(), Some(JoinError::Locked));
         guests.locked = false;
         assert_eq!(guests.join("x")?.0.id, "g17", "ids are never reused");
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_for_one_guest_closes_as_it_admits_it() -> Result<(), JoinError> {
+        let mut guests = Guests {
+            admit: Some(1),
+            ..Guests::default()
+        };
+        assert_eq!(guests.join("specialist")?.0.id, "g1");
+        assert_eq!(guests.join("onlooker").err(), Some(JoinError::Locked));
+        guests.remove("g1");
+        assert_eq!(
+            guests.join("onlooker").err(),
+            Some(JoinError::Locked),
+            "leaving does not give the place back"
+        );
+        guests.locked = false;
+        assert_eq!(
+            guests.join("x").err(),
+            Some(JoinError::Locked),
+            "nor does unlocking"
+        );
         Ok(())
     }
 }

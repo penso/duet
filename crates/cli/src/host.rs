@@ -152,11 +152,28 @@ pub(crate) async fn open(
     label: &str,
     view: View,
 ) -> anyhow::Result<Link> {
+    open_for(via, mode, ttl, size, label, view, None).await
+}
+
+/// [`open`], letting at most `admit` guests ever join when set: the last
+/// one admitted closes the share in the same step (`HostMessage::Open`).
+pub(crate) async fn open_for(
+    via: &Via,
+    mode: Mode,
+    ttl: Duration,
+    size: TermSize,
+    label: &str,
+    view: View,
+    admit: Option<u32>,
+) -> anyhow::Result<Link> {
     let relay = match via {
         Via::Relay(relay) => relay.trim_end_matches('/'),
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
             let opened = tma_relay::local::open(mode, ttl, size, label, view);
+            if let Some(count) = admit {
+                opened.session.admit_at_most(count);
+            }
             let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
             return Ok(Link {
                 conn: Conn::Local {
@@ -180,6 +197,7 @@ pub(crate) async fn open(
         size,
         label: label.to_owned(),
         view,
+        admit,
     };
     send(&mut socket, &open).await?;
     let join_path = match socket.next().await {
