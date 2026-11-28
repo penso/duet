@@ -337,18 +337,75 @@ injection could make the agent leak its own terminal.
 - Output is untrusted in both directions: host output can prompt-inject the
   guest agent, and guest input can steer the host agent. `session_info` says so.
 - Audit log of every guest read and write, visible to the supervisor
-  (see [Audit log](#audit-log)).
-- The relay sees plaintext in v1 (as with tmate) because it serves the MCP.
-  End-to-end option: the guest runs `tma join --mcp <invite>` as a local stdio
-  MCP that decrypts, and the relay only forwards ciphertext.
+  (see [Audit log](#audit-log)); for end-to-end shares the host keeps it
+  itself, with guests' addresses unknown to it.
+- The tma relay sees plaintext (as with tmate) because it serves the MCP.
+  `--via sheprd` is end to end instead: see below.
+
+## End to end over Sheprd's relays
+
+`tma share --via sheprd` (or the `share` tool's `via: sheprd`) uses
+Sheprd's blind relays (`sheprd-relay`, client side only) and its tunnel
+(`sheprd-tunnel`): `Noise_IKpsk2_25519_ChaChaPoly_SHA256`, hybrid with
+ML-KEM-768, padded records, rekeying. The relay joins two QUIC streams and
+sees addresses, timing, and padded sizes, never content.
+
+```mermaid
+sequenceDiagram
+    participant H as Host (tma share --via sheprd)
+    participant R as Sheprd relay
+    participant G as Guest (tma join --mcp)
+    H->>R: listen on route = SHA-256(fresh P-256 key), proven
+    H->>R: dial keys: only the one the link's secret makes
+    Note over H: link: relays, route, tunnel fingerprint, secret
+    G->>R: dial route with the derived dial key
+    R-->>H: incoming stream
+    H-->>G: tunnel identity (X25519 + ML-KEM-768 public keys)
+    Note over G: checks it against the link's fingerprint
+    G->>H: Noise IK message 1 (ML-KEM ciphertext inside)
+    Note over H: accepts only the guest key the secret makes
+    H-->>G: Noise message 2
+    G->>H: MCP JSON-RPC lines, encrypted
+    H-->>G: answers from the session's own tools
+```
+
+- **Per share, fresh:** a P-256 relay key (the route, the same on every
+  relay), X25519 and ML-KEM-768 tunnel keys, and a 32-byte secret.
+- **From the secret** (SHA-256 with a purpose label): the guest's relay
+  dial key and its static tunnel key. The host names that one dial key on
+  each relay, so anyone else hears `offline`; and it accepts the
+  handshake only from that tunnel key, so a relay that lets a stranger
+  through still gets nothing. The relay's word is never authorization.
+- **The link** is `tma+sheprd://join/<route>/<fingerprint>?relay=…#<secret>`.
+  The tunnel identity (1,216 bytes) is not in it: the host sends it first
+  on each stream, and the guest refuses one whose fingerprint differs,
+  before any handshake.
+- **The host serves the MCP itself.** `tma_relay::local` runs the relay's
+  own session and tools code in the host's process; the CLI's
+  `conn::Conn` feeds it what it would send the `/host` WebSocket, so the
+  host's mode check and approvals are unchanged. Each tunnel carries
+  newline-delimited JSON-RPC (1 MiB per message, 8 requests in flight,
+  8 guests per relay), and ends when the share expires or stops. Each
+  tunnel is one guest, as one `Mcp-Session-Id` is on the relay: it joins
+  on `initialize` (refused once the share is locked), every call checks
+  it was not kicked, and closing the tunnel leaves.
+- **Relays:** Sheprd's signed list (`relays.json`, accepted only with the
+  maintainer's OpenPGP or the site workflow's Ed25519 signature, unexpired),
+  with the QUIC pins it carries; a listed relay whose name resolves to a
+  private address is refused. `--sheprd-relay` names private relays
+  instead, pinned from their `/v1/info`. tma keeps no state, so it cannot
+  refuse a replayed older list that has not expired yet.
+- **Guests** run `tma join --mcp <link>`, a stdio MCP server that dials
+  the first relay that answers and proxies lines; `tma join <link>` is the
+  read-only viewer for humans. Both also take plain `http(s)` join links.
 
 ## Components
 
 | Crate          | Role                                         |
 |----------------|----------------------------------------------|
 | `tma-protocol` | Wire types and access policy                 |
-| `tma` (cli)    | `share`, `mcp`, `install`, `doctor`, `relay` |
-| `tma-relay`    | Later: axum, WSS for hosts, HTTP MCP, viewer |
+| `tma` (cli)    | `share`, `join`, `mcp`, `install`, `doctor`, `relay` |
+| `tma-relay`    | axum, WSS for hosts, HTTP MCP, local session |
 
 Likely dependencies: `tokio`, `portable-pty`, `vt100`, `axum`, `rmcp` (official
 Rust MCP SDK), `agent-client-protocol` for v2.
@@ -363,7 +420,9 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 5. **M4** `wait_for_change`, audit log, and relay limits (done); revoke and
    scrollback next.
 6. **M5** ACP mode.
-7. **M6** `tma join` and a web viewer for humans; approve from the phone.
+7. **M6** `tma join` (done) and a web viewer for humans; approve from the
+   phone.
+8. **E2E** shares over Sheprd's relays (done).
 
 ## Packaging and checks
 
@@ -390,6 +449,7 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 
 ## Open questions
 
-1. End-to-end encryption in v1 or later?
+1. Should end-to-end (`--via sheprd`) become the default once a guest-side
+   install is no longer a hurdle?
 2. Public relay: who runs it? (Abuse limits are in place; see Relay.)
 3. Should guests see each other, and can the host share to several at once?

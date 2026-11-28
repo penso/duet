@@ -11,25 +11,38 @@ workspace = true
 
 [dependencies]
 anyhow             = { workspace = true }
+base64             = { workspace = true }
 clap               = { workspace = true }
 crossterm          = { workspace = true }
 futures-util       = { workspace = true }
 getrandom          = { workspace = true }
 hex                = { workspace = true }
+p256               = { workspace = true }
 portable-pty       = { workspace = true }
+quinn              = { workspace = true }
 reqwest            = { workspace = true, features = ["query"] }
 rustls             = { workspace = true }
 secrecy            = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
 sheprd-chat-protocol = { workspace = true }
+sheprd-relay       = { workspace = true }
+sheprd-tunnel      = { workspace = true }
+sha2               = { workspace = true }
+thiserror          = { workspace = true }
 tma-protocol       = { workspace = true }
 tma-relay          = { workspace = true }
 tokio              = { workspace = true }
 tokio-tungstenite  = { workspace = true }
 toml               = { workspace = true }
+tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
+ureq               = { workspace = true }
+url                = { workspace = true }
 vt100              = { workspace = true }
 
 [dev-dependencies]
-reqwest = { workspace = true }
+axum         = { workspace = true }
+reqwest      = { workspace = true }
+# A real relay on loopback, for the end-to-end tests only.
+sheprd-relay = { workspace = true, features = ["server"] }

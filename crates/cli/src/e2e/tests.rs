@@ -1,0 +1,124 @@
+//! Host and guest through a real Sheprd relay on loopback.
+
+use std::{net::SocketAddr, time::Duration};
+
+use anyhow::Context;
+use serde_json::Value;
+use sheprd_relay::client;
+use sheprd_tunnel::{Initiator, Keys, stream};
+use tma_protocol::{
+    Mode,
+    wire::{TermSize, View},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+
+use super::{dial, host, keys, lines::read_line, link::Secret, relays};
+
+/// A relay with QUIC and HTTP on loopback; its endpoint.
+async fn relay() -> anyhow::Result<String> {
+    let (quic, info) = sheprd_relay::bind_quic("127.0.0.1:0".parse()?, None, None)?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let http = tcp.local_addr()?;
+    let options = sheprd_relay::Options {
+        metrics: None,
+        public_host: Some(http.to_string()),
+        ..sheprd_relay::Options::default()
+    };
+    let (router, hub) = sheprd_relay::app(&options, Some(info))?;
+    tokio::spawn(sheprd_relay::quic::run(quic, hub));
+    tokio::spawn(async move {
+        axum::serve(
+            tcp,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+    Ok(format!("http://{http}"))
+}
+
+async fn shared(text: &[u8]) -> anyhow::Result<(super::Hosted, super::Invite)> {
+    let endpoint = relay().await?;
+    let opened = tma_relay::local::open(
+        Mode::ReadOnly,
+        Duration::from_secs(60),
+        TermSize { cols: 30, rows: 4 },
+        "claude",
+        View::Screen,
+    );
+    opened.session.output(text);
+    // Nobody answers guest input in this test.
+    drop(opened.from_guests);
+    host(opened.session, relays::choose(&[endpoint]).await?).await
+}
+
+#[tokio::test]
+async fn a_guest_reads_the_screen_end_to_end() -> anyhow::Result<()> {
+    let (_hosted, invite) = shared(b"secret screen").await?;
+    let parsed = super::Invite::parse(&invite.to_string())?;
+    let dialed = dial(&parsed).await?;
+    let (read, mut write) = tokio::io::split(dialed.io);
+    let mut reader = BufReader::new(read);
+    write
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"test\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read_screen\"}}\n",
+        )
+        .await?;
+    let _initialized = read_line(&mut reader).await?;
+    let line = read_line(&mut reader).await?.context("no answer")?;
+    let reply: Value = serde_json::from_slice(&line)?;
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("secret screen"), "{reply}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_secret_never_reaches_the_host() -> anyhow::Result<()> {
+    let (_hosted, mut invite) = shared(b"x").await?;
+    invite.secret = Secret([0x55; 32]);
+    let error = dial(&invite)
+        .await
+        .err()
+        .context("dialed with a wrong secret")?;
+    assert!(format!("{error:#}").contains("not there"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_fingerprint_is_refused_before_the_handshake() -> anyhow::Result<()> {
+    let (_hosted, mut invite) = shared(b"x").await?;
+    invite.fingerprint = [0; 32];
+    let error = dial(&invite).await.err().context("trusted a wrong host")?;
+    assert!(format!("{error:#}").contains("identity"), "{error:#}");
+    Ok(())
+}
+
+/// A guest that passes the relay (it has the dial key) but holds another
+/// tunnel key hears nothing back: the host authorizes on the handshake.
+#[tokio::test]
+async fn the_dial_key_alone_is_not_enough() -> anyhow::Result<()> {
+    let (_hosted, invite) = shared(b"x").await?;
+    let endpoint = invite.relays.first().context("no relay")?;
+    let connection = client::reach(endpoint).await?;
+    let (send, recv) =
+        client::dial(&connection, invite.route, &keys::dial_key(&invite.secret)).await?;
+    let mut io = tokio::io::join(recv, send);
+    let mut length = [0; 2];
+    io.read_exact(&mut length).await?;
+    let mut hello = vec![0; usize::from(u16::from_be_bytes(length))];
+    io.read_exact(&mut hello).await?;
+    let identity = sheprd_tunnel::Identity::from_bytes(&hello)?;
+    let stranger = Keys::generate()?;
+    let (initiator, first) = Initiator::session(&stranger, &identity, invite.route.as_bytes())?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream::connect(io, initiator, &first, identity.x25519()),
+    )
+    .await?;
+    assert!(result.is_err(), "the host accepted a stranger's tunnel key");
+    Ok(())
+}

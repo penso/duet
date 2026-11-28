@@ -568,3 +568,47 @@ async fn version_names_the_commit_and_doctor_runs() -> Result {
     assert!(out.contains("UNREACHABLE"), "{out}");
     Ok(())
 }
+
+/// `tma join` on a relay's link: the viewer's snapshot when piped, and the
+/// stdio MCP proxy, each joining as its own guest with its own token.
+#[tokio::test]
+async fn tma_join_watches_and_proxies_an_http_share() -> Result {
+    let relay = relay().await?;
+    let share = share(&relay, "read-only", "30", "echo tma-e2e-ready; exec cat").await?;
+    // Wait until the screen shows it, through an ordinary guest.
+    Guest::join(&share.link)
+        .await?
+        .read_until("read_screen", "tma-e2e-ready")
+        .await?;
+
+    let snapshot = tokio::time::timeout(WAIT, tma().args(["join", &share.link]).output()).await??;
+    let shown = String::from_utf8_lossy(&snapshot.stdout);
+    assert!(snapshot.status.success(), "{snapshot:?}");
+    assert!(shown.contains("tma-e2e-ready"), "{shown}");
+
+    let mut proxy = tma()
+        .args(["join", "--mcp", &share.link])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = proxy.stdin.take().ok_or("no stdin")?;
+    let mut answers = lines(proxy.stdout.take().ok_or("no stdout")?);
+    for message in [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "proxied" } } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "read_screen" } }),
+    ] {
+        stdin.write_all(format!("{message}\n").as_bytes()).await?;
+    }
+    let screen = line_with(&mut answers, |line| {
+        let reply: Value = serde_json::from_str(line).ok()?;
+        (reply["id"] == 2).then(|| reply["result"]["content"][0]["text"].to_string())
+    })
+    .await?;
+    assert!(screen.contains("tma-e2e-ready"), "{screen}");
+    drop(stdin);
+    tokio::time::timeout(WAIT, proxy.wait()).await??;
+    Ok(())
+}

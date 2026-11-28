@@ -104,6 +104,34 @@ codex mcp add tma --url http://…/j/<session>/<token>/mcp
 While sharing, **Ctrl-] m** cycles the guests' mode and **Ctrl-] l** shows
 the link again.
 
+### End-to-end encrypted, through Sheprd's relays
+
+```bash
+tma share --via sheprd --mode auto -- claude
+```
+
+tma listens on [Sheprd's](https://github.com/sheprd-labs/sheprd) public
+relays (from their signed list at `https://sheprd.org/relays.json`), which
+only ever carry ciphertext. The link is a `tma+sheprd://…` link, and the
+paste block tells the guest to install tma and connect through it:
+
+```bash
+cargo install --locked --git https://github.com/penso/tma tma
+claude mcp add tma -- tma join --mcp 'tma+sheprd://join/…'
+```
+
+`--sheprd-relay ENDPOINT` (or `TMA_SHEPRD_RELAYS`) uses your own Sheprd
+relay instead, and `TMA_VIA=sheprd` makes it the default, for `tma mcp`
+too. An agent sharing itself can ask for it with the `share` tool's
+`via: sheprd`.
+
+### Join from a terminal
+
+`tma join <link>` watches any share live, read-only: a `tma+sheprd://`
+link or a relay's `http(s)://…/j/…` link. `tma join --mcp <link>` serves
+the session's guest tools as a local stdio MCP server, for harnesses
+without remote MCP, and for encrypted shares, which no relay can serve.
+
 ### Let an agent share its own session
 
 Register `tma mcp` in every harness installed (Claude Code, Codex, Gemini
@@ -239,9 +267,11 @@ tma exposes a live terminal, so it is built to fail closed:
 - **Guest content is untrusted.** Screen text can try to prompt-inject the
   guest agent, and guest text the host; tma tells both sides so.
 
-The current relay sees the shared screen in plain text, as tmate's does.
-End-to-end encryption through [Sheprd's relay](https://github.com/sheprd-labs/sheprd)
-is planned: see [docs/design.md](docs/design.md).
+- **Or the relay sees nothing.** The tma relay sees the shared screen in
+  plain text, as tmate's does. With `--via sheprd`, Sheprd's relays carry
+  only a Noise tunnel (hybrid with ML-KEM-768) that the host and guest run
+  end to end: the host serves the MCP tools itself, and accepts only the
+  tunnel key the link's secret makes. See [docs/design.md](docs/design.md).
 
 ## Status
 
@@ -253,22 +283,23 @@ and opencode as guests:
 - [x] `tma mcp` + `tma install`: any agent shares itself, `/tma share`
 - [x] Sheprd chats, tmux and Herdr panes, or any terminal (inbox fallback)
 - [x] Claude Code, Codex, and opencode transcripts in any terminal
-- [ ] End-to-end encrypted transport over Sheprd's relay
+- [x] End-to-end encrypted transport over Sheprd's relays (`--via sheprd`)
+- [x] `tma join`: a live read-only viewer and a stdio MCP proxy, any link
 - [x] A relay ready for the internet: limits, audit log, metrics, and
       Docker, fly.io, and systemd setups ([docs/deploy.md](docs/deploy.md))
 - [ ] A public relay run for everyone
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
 - [x] Named guests: list, kick one, lock the link to newcomers
-- [ ] `tma join` and a web viewer for humans
+- [ ] A web viewer for humans
 
 ## Architecture
 
 | Crate | Role |
 |---|---|
 | [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
-| [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints |
-| [`tma`](crates/cli) | The command: `share`, `mcp`, `approve`, `install`, `doctor`, `relay` |
+| [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints, and the same session served in-process (`local`) for encrypted shares |
+| [`tma`](crates/cli) | The command: `share`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay` |
 
 [docs/design.md](docs/design.md) holds the design, decisions, and open
 questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.
