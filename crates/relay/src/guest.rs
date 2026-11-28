@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use tma_protocol::{
     Mode,
-    guest::{Guest, GuestStatus, clean_guest_name},
+    guest::{Guest, GuestStatus, Role, clean_guest_name},
 };
 
 use crate::{
@@ -24,24 +24,34 @@ pub(crate) struct Summary {
     pub(crate) locked: bool,
 }
 
-/// Find the session a guest's link points to. Unknown sessions, expired
-/// sessions, and wrong tokens all look the same, so links cannot be probed.
+/// Find the session a guest's link points to, and what its link lets a
+/// guest join as: the share's link a guest, its reviewer link a reviewer.
+/// Unknown sessions, expired sessions, and wrong tokens all look the same,
+/// so links cannot be probed.
 pub(crate) fn authenticate(
     state: &AppState,
     session_id: &str,
     token: &str,
-) -> Result<SharedSession, StatusCode> {
+) -> Result<(SharedSession, Role), StatusCode> {
     let session = state
         .sessions
         .get(session_id)
         .ok_or(StatusCode::NOT_FOUND)?;
-    {
+    let role = {
         let guard = lock(&session);
-        if guard.is_expired() || !guard.guest_token.matches(token) {
-            return Err(StatusCode::NOT_FOUND);
+        // Both compared, in constant time, whichever matches.
+        let guest = guard.guest_token.matches(token);
+        let reviewer = guard
+            .review_token
+            .as_ref()
+            .is_some_and(|hash| hash.matches(token));
+        match (guard.is_expired(), guest, reviewer) {
+            (false, true, _) => Role::Guest,
+            (false, false, true) => Role::Reviewer,
+            _ => return Err(StatusCode::NOT_FOUND),
         }
-    }
-    Ok(session)
+    };
+    Ok((session, role))
 }
 
 pub(crate) fn summary(session: &SharedSession) -> Summary {
@@ -67,6 +77,7 @@ struct Entry {
     token: TokenHash,
     client: String,
     name: Option<String>,
+    role: Role,
     joined: Instant,
     seen: Instant,
 }
@@ -77,6 +88,7 @@ impl Entry {
             id: self.id.clone(),
             name: self.name.clone().unwrap_or_else(|| self.client.clone()),
             client: self.client.clone(),
+            role: self.role,
         }
     }
 }
@@ -116,9 +128,9 @@ impl Guests {
         }
     }
 
-    /// Admit a new guest connecting with MCP client `client`. Returns the
-    /// guest and the token it must send on every later request.
-    pub(crate) fn join(&mut self, client: &str) -> Result<(Guest, String), JoinError> {
+    /// Admit a new guest connecting with MCP client `client`, as `role`.
+    /// Returns the guest and the token it must send on every later request.
+    pub(crate) fn join(&mut self, client: &str, role: Role) -> Result<(Guest, String), JoinError> {
         if self.locked {
             return Err(JoinError::Locked);
         }
@@ -136,6 +148,7 @@ impl Guests {
             token: TokenHash::of(&token),
             client: clean_guest_name(client),
             name: None,
+            role,
             joined: now,
             seen: now,
         };
@@ -212,9 +225,11 @@ mod tests {
     #[test]
     fn each_guest_has_its_own_token() -> Result<(), JoinError> {
         let mut guests = Guests::default();
-        let (alex, alex_token) = guests.join("claude-code")?;
-        let (bo, bo_token) = guests.join("codex")?;
+        let (alex, alex_token) = guests.join("claude-code", Role::Guest)?;
+        let (bo, bo_token) = guests.join("codex", Role::Reviewer)?;
         assert_eq!((alex.id.as_str(), bo.id.as_str()), ("g1", "g2"));
+        assert_eq!((alex.role, bo.role), (Role::Guest, Role::Reviewer));
+        assert_eq!(guests.list()[1].guest.role, Role::Reviewer);
         assert_eq!(guests.touch(&alex_token).map(|g| g.id), Some("g1".into()));
         assert_eq!(guests.rename("g1", "Alex <b>").as_deref(), Some("Alex b"));
         assert_eq!(
@@ -237,14 +252,18 @@ mod tests {
     fn locked_and_full_sessions_refuse_new_guests() -> Result<(), JoinError> {
         let mut guests = Guests::default();
         for _ in 0..MAX_GUESTS {
-            guests.join("x")?;
+            guests.join("x", Role::Guest)?;
         }
-        assert_eq!(guests.join("x").err(), Some(JoinError::Full));
+        assert_eq!(guests.join("x", Role::Guest).err(), Some(JoinError::Full));
         guests.remove("g1");
         guests.locked = true;
-        assert_eq!(guests.join("x").err(), Some(JoinError::Locked));
+        assert_eq!(guests.join("x", Role::Guest).err(), Some(JoinError::Locked));
         guests.locked = false;
-        assert_eq!(guests.join("x")?.0.id, "g17", "ids are never reused");
+        assert_eq!(
+            guests.join("x", Role::Guest)?.0.id,
+            "g17",
+            "ids are never reused"
+        );
         Ok(())
     }
 }

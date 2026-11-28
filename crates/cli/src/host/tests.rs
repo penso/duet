@@ -97,6 +97,7 @@ fn alex() -> Guest {
         id: "g1".into(),
         name: "Alex".into(),
         client: "codex".into(),
+        role: Role::Guest,
     }
 }
 
@@ -382,4 +383,25 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         delivery(reported.recv().await),
         Some((Outcome::Denied, Delivery::Session))
     );
+}
+
+/// The host does not take a relay's word that a reviewer may type: its
+/// own policy refuses a reviewer's input and mode requests in every mode.
+#[test]
+fn the_host_refuses_reviewers_input_whatever_the_relay_says() {
+    let reviewer = Guest {
+        role: Role::Reviewer,
+        ..alex()
+    };
+    assert_eq!(role_of(None), Role::Guest, "an older relay's guest");
+    assert_eq!(role_of(Some(&reviewer)), Role::Reviewer);
+    for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
+        let input = Action::SendInput {
+            input: prompt("hi"),
+        };
+        let role = role_of(Some(&reviewer));
+        assert_eq!(mode.decide_as(role, &input), Decision::Deny, "{mode}");
+        let up = Action::RequestMode { mode: Mode::Bypass };
+        assert_eq!(mode.decide_as(role, &up), Decision::Deny, "{mode}");
+    }
 }

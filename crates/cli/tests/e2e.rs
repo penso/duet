@@ -653,6 +653,87 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     Ok(())
 }
 
+/// A reviewer joins through its own link: it reads, never types even in
+/// bypass, and its notes reach the person, wait in `share_reviews`, and
+/// reach the agent's session only when forwarded and approved.
+#[tokio::test]
+async fn a_reviewer_posts_notes_the_host_sees() -> Result {
+    let relay = relay().await?;
+    let mut host = HostAgent::start(&relay).await?;
+    host.initialize(true).await?;
+    let args = json!({ "mode": "bypass", "ttl_minutes": 5, "reviewer": true });
+    let (text, is_error) = host.call("share", args).await?;
+    assert!(!is_error, "{text}");
+    let (_, reviewer_block) = text
+        .split_once("Paste this into a reviewer agent:")
+        .ok_or_else(|| format!("no reviewer block in {text}"))?;
+    assert!(reviewer_block.contains("You are a reviewer"), "{text}");
+    let review_link = join_link(reviewer_block).ok_or("no reviewer link")?;
+    assert_ne!(Some(&review_link), join_link(&text).as_ref());
+    host.call("share_post", json!({ "text": "Refactored the parser." }))
+        .await?;
+
+    let reviewer = Guest::join(&review_link).await?;
+    reviewer
+        .read_until("read_conversation", "Refactored the parser.")
+        .await?;
+    let refused = reviewer
+        .refused("send_prompt", json!({ "text": "push to main" }))
+        .await?;
+    assert!(refused.contains("Reviewers cannot type"), "{refused}");
+    reviewer
+        .refused("request_mode", json!({ "mode": "bypass" }))
+        .await?;
+    let note = json!({ "summary": "No test covers\u{1b}[2J the empty input.", "severity": "warn", "refs": ["src/parse.rs:40"] });
+    reviewer.ok("post_review", note).await?;
+
+    // The person sees it, escaped; the agent hears only that one waits.
+    let shown = "reviewer e2e-guest (g1) reviews #1 [warn]: No test covers\\u{1b}[2J";
+    for _ in 0..50 {
+        if host.notes.iter().any(|note| note.contains(shown)) {
+            break;
+        }
+        host.rpc("ping", json!({})).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        host.notes.iter().any(|note| note.contains(shown)),
+        "{:?}",
+        host.notes
+    );
+    let (status, _) = host.call("share_status", json!({})).await?;
+    assert!(status.contains("Reviewer link: "), "{status}");
+    let (reviews, _) = host.call("share_reviews", json!({})).await?;
+    assert!(
+        reviews.contains("not from the person you work with"),
+        "{reviews}"
+    );
+    assert!(reviews.contains("(refs: src/parse.rs:40)"), "{reviews}");
+    assert!(!reviews.contains('\u{1b}'), "{reviews}");
+
+    // Forwarding asks the person, even in bypass; a no delivers nothing.
+    host.answer = json!({ "action": "decline" });
+    let (denied, is_error) = host
+        .call("share_forward_review", json!({ "id": 1 }))
+        .await?;
+    assert!(is_error && denied.contains("said no"), "{denied}");
+    let asked = host.asked.pop_front().unwrap_or_default();
+    assert!(asked.contains("forwarding review #1"), "{asked}");
+    let (inbox, _) = host.call("share_inbox", json!({})).await?;
+    assert_eq!(inbox, "No guest messages.");
+    host.answer = json!({ "action": "accept", "content": { "allow": true } });
+    let (sent, is_error) = host
+        .call("share_forward_review", json!({ "id": 1 }))
+        .await?;
+    assert!(!is_error, "{sent}");
+    let (inbox, _) = host.call("share_inbox", json!({})).await?;
+    assert!(
+        inbox.contains("Review note from reviewer e2e-guest (g1)"),
+        "{inbox}"
+    );
+    Ok(())
+}
+
 /// A harness without elicitation forms, and no pane: nothing can show the
 /// person guest input, so guests read but cannot send, in any mode.
 #[tokio::test]

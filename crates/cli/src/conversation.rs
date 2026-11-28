@@ -108,6 +108,15 @@ impl Conversation {
     }
 }
 
+/// How a rendered conversation ends while its agent waits for a prompt.
+const IDLE_LINE: &str = "\n(agent is idle, waiting for a prompt)\n";
+
+/// Whether a conversation [`render`]ed says its agent is idle: the host
+/// tells the relay, which counts working to idle as a turn's end.
+pub(crate) fn is_idle(text: &str) -> bool {
+    text.ends_with(IDLE_LINE)
+}
+
 /// The conversation as plain text, newest entries kept when it is long.
 pub(crate) fn render<'a>(
     agent: &str,
@@ -141,7 +150,9 @@ pub(crate) fn render<'a>(
         blocks.push(block);
     }
     let mut out: String = blocks.into_iter().rev().collect();
-    if let Some(status) = status {
+    if status == Some(Status::Idle) {
+        out.push_str(IDLE_LINE);
+    } else if let Some(status) = status {
         let status = match status {
             Status::Starting => "starting",
             Status::Idle => "idle, waiting for a prompt",
@@ -194,6 +205,14 @@ mod tests {
         assert!(text.contains("prompt 6\n"), "{text}");
         assert!(text.contains("- [failed] Bash: ls\n"), "{text}");
         assert!(text.ends_with("(agent is working)\n"), "{text}");
+        assert!(!is_idle(&text));
+        conversation.status = Some(Status::Idle);
+        let text = conversation.render();
+        assert!(
+            text.ends_with("\n(agent is idle, waiting for a prompt)\n"),
+            "{text}"
+        );
+        assert!(is_idle(&text));
     }
 
     #[test]

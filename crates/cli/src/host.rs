@@ -12,7 +12,7 @@ use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Action, Decision, Input, Mode,
-    guest::{Guest, GuestStatus},
+    guest::{Guest, GuestStatus, Role},
     visibility::{self, Gate},
     wire::{
         Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage,
@@ -31,8 +31,9 @@ use tokio_tungstenite::{
 use crate::{
     audit::AuditLog,
     conn::Conn,
-    e2e,
+    conversation, e2e,
     guests::{self, Kicked},
+    reviews::{self, ReviewLog},
     sink::Sink,
     surface::{Asked, Request, Supervisor},
 };
@@ -97,6 +98,12 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
+    /// Deliver a review note the host chose to forward, once the person
+    /// says yes: always asked.
+    Forward {
+        asked: Asked,
+        reply: oneshot::Sender<(Outcome, Delivery)>,
+    },
     Stop,
 }
 
@@ -113,6 +120,11 @@ pub(crate) enum Via {
 pub(crate) struct Link {
     conn: Conn,
     pub(crate) join_link: String,
+    /// The reviewer link, when asked for: reviewers read and post reviews,
+    /// never type.
+    pub(crate) review_link: Option<String>,
+    /// What reviewers said.
+    pub(crate) reviews: ReviewLog,
     /// What guests did, as the relay reports it.
     pub(crate) audit: AuditLog,
     mode: Mode,
@@ -130,6 +142,13 @@ struct Route {
     kicked: Kicked,
 }
 
+/// What a share offers, besides its mode.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Offer {
+    /// Also a reviewer link.
+    pub(crate) reviewers: bool,
+}
+
 /// Open a session where guests can reach it.
 pub(crate) async fn open(
     via: &Via,
@@ -138,9 +157,16 @@ pub(crate) async fn open(
     size: TermSize,
     label: &str,
     view: View,
+    offer: Offer,
 ) -> anyhow::Result<Link> {
     let relay = match via {
         Via::Relay(relay) => relay.trim_end_matches('/'),
+        Via::Sheprd(_) if offer.reviewers => {
+            bail!(
+                "reviewer links need a tma relay for now: an end-to-end share has one secret, \
+                 and it lets a guest in"
+            )
+        },
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
             let opened = tma_relay::local::open(mode, ttl, size, label, view);
@@ -152,6 +178,8 @@ pub(crate) async fn open(
                     _hosted: hosted,
                 },
                 join_link: invite.to_string(),
+                review_link: None,
+                reviews: ReviewLog::default(),
                 mode,
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
@@ -166,19 +194,29 @@ pub(crate) async fn open(
         size,
         label: label.to_owned(),
         view,
+        reviewers: offer.reviewers,
     };
     send(&mut socket, &open).await?;
-    let join_path = match socket.next().await {
+    let (join_path, review_path) = match socket.next().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str(&text)? {
-            RelayMessage::Opened { join_path, .. } => join_path,
+            RelayMessage::Opened {
+                join_path,
+                review_path,
+                ..
+            } => (join_path, review_path),
             RelayMessage::Error { message } => bail!("relay refused the session: {message}"),
             other => bail!("unexpected first message from relay: {other:?}"),
         },
         other => bail!("relay closed before opening the session: {other:?}"),
     };
+    if offer.reviewers && review_path.is_none() {
+        bail!("the relay at {relay} predates reviewer links; update it, or share without one");
+    }
     Ok(Link {
         conn: Conn::Relay(Box::new(socket)),
         join_link: format!("{relay}{join_path}"),
+        review_link: review_path.map(|path| format!("{relay}{path}")),
+        reviews: ReviewLog::default(),
         audit: AuditLog::default(),
         mode,
         lists: VecDeque::new(),
@@ -283,7 +321,7 @@ impl Link {
             tokio::select! {
                 event = events.recv() => {
                     let Some(event) = event else { break };
-                    if !self.on_event(event, &events_tx, &supervisor).await? {
+                    if !self.on_event(event, &events_tx, &sink, &supervisor).await? {
                         break;
                     }
                 },
@@ -314,12 +352,28 @@ impl Link {
         &mut self,
         event: Event,
         events_tx: &mpsc::Sender<Event>,
+        sink: &Sink,
         supervisor: &Supervisor,
     ) -> anyhow::Result<bool> {
         match event {
             Event::Output(bytes) => self.conn.output(bytes).await?,
             Event::Conversation(text) => {
-                self.conn.send(&HostMessage::Conversation { text }).await?;
+                let idle = Some(conversation::is_idle(&text));
+                self.conn
+                    .send(&HostMessage::Conversation { text, idle })
+                    .await?;
+            },
+            Event::Forward { asked, reply } => {
+                let (sink, supervisor) = (sink.clone(), supervisor.clone());
+                let events_tx = events_tx.clone();
+                tokio::spawn(async move {
+                    let (outcome, delivery, answer) =
+                        reviews::forward(&sink, &supervisor, &asked).await;
+                    let _ = reply.send((outcome, delivery));
+                    if answer == Answer::Revoke {
+                        let _ = events_tx.send(Event::Stop).await;
+                    }
+                });
             },
             Event::Resize(size) => self.conn.send(&HostMessage::Resize { size }).await?,
             Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
@@ -393,7 +447,7 @@ impl Link {
                 let action = Action::SendInput {
                     input: input.clone(),
                 };
-                let decision = self.mode.decide(&action);
+                let decision = self.mode.decide_as(role_of(guest.as_ref()), &action);
                 if decision == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed).await;
                 }
@@ -410,6 +464,10 @@ impl Link {
                 mode,
                 guest,
             } => {
+                let asked = Action::RequestMode { mode };
+                if self.mode.decide_as(role_of(guest.as_ref()), &asked) == Decision::Deny {
+                    return self.done(request_id, Outcome::NotAllowed).await;
+                }
                 if mode <= self.mode {
                     return self.done(request_id, Outcome::Done).await;
                 }
@@ -438,6 +496,14 @@ impl Link {
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
                 supervisor.note(format!("{who} says: {}", printable(&text, 200)));
+            },
+            RelayMessage::Review { review, guest } => {
+                // Only a share that asked for reviewers takes their notes.
+                if self.review_link.is_none() {
+                    tracing::debug!("review note on a share without reviewers, dropped");
+                } else if let Some(line) = self.reviews.push(guest.as_ref(), review) {
+                    supervisor.note(line);
+                }
             },
             RelayMessage::GuestChanged { guest, change } => {
                 let who = guests::who(Some(&guest));
@@ -475,6 +541,11 @@ impl Link {
             })
             .await
     }
+}
+
+/// What a guest joined as; a relay that predates roles has only guests.
+fn role_of(guest: Option<&Guest>) -> Role {
+    guest.map_or(Role::Guest, |guest| guest.role)
 }
 
 /// A yes to a guest kicked while the question waited becomes a no: the

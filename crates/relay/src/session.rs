@@ -53,10 +53,15 @@ pub(crate) struct Session {
     pub(crate) mode: Mode,
     pub(crate) expires_at: Instant,
     pub(crate) guest_token: TokenHash,
+    /// The reviewer link's token, when the host asked for one.
+    pub(crate) review_token: Option<TokenHash>,
     pub(crate) view: View,
     pub(crate) screen: vt100::Parser,
     /// The conversation text of a [`View::Conversation`] session.
     pub(crate) conversation: String,
+    /// Whether the agent was idle at the last conversation update, when
+    /// the host said: working to idle is a turn's end.
+    idle: Option<bool>,
     /// What guests wait on with `wait_for_change`.
     pub(crate) changes: Changes,
     pub(crate) guests: Guests,
@@ -88,8 +93,10 @@ impl Session {
             mode,
             expires_at: Instant::now() + ttl.min(MAX_TTL),
             guest_token,
+            review_token: None,
             view,
             conversation: String::new(),
+            idle: None,
             changes: Changes::default(),
             guests: Guests::default(),
             screen: {
@@ -164,9 +171,15 @@ impl Session {
                 self.mode = mode;
                 self.changes.bump(Change::Mode);
             },
-            HostMessage::Conversation { text } => {
+            HostMessage::Conversation { text, idle } => {
                 self.set_conversation(text);
                 self.changes.bump(Change::Conversation);
+                if idle == Some(true) && self.idle == Some(false) {
+                    self.changes.bump(Change::TurnEnded);
+                }
+                if idle.is_some() {
+                    self.idle = idle;
+                }
             },
             HostMessage::Done {
                 request_id,
@@ -281,6 +294,33 @@ mod tests {
         assert_eq!((rows.get(), cols.get()), (MAX_ROWS, MAX_COLS));
         let (rows, cols) = dims(TermSize { cols: 0, rows: 0 });
         assert_eq!((rows.get(), cols.get()), (1, 1));
+    }
+
+    #[test]
+    fn a_turn_ends_when_the_agent_goes_from_working_to_idle() {
+        let (to_host, _from_guests) = mpsc::channel(1);
+        let size = TermSize { cols: 20, rows: 4 };
+        let mut session = Session::new(
+            "claude".into(),
+            Mode::ReadOnly,
+            Duration::from_secs(60),
+            size,
+            View::Conversation,
+            TokenHash::of("t"),
+            to_host,
+        );
+        let turns_after = |session: &mut Session, updates: &[Option<bool>]| {
+            for &idle in updates {
+                let text = String::from("hi");
+                session.apply(HostMessage::Conversation { text, idle });
+            }
+            session.changes.turns()
+        };
+        // Idle from the start is no turn; neither is an older host's update.
+        assert_eq!(turns_after(&mut session, &[Some(true), None]), 0);
+        let working = [Some(false), None, Some(false), Some(true), Some(true)];
+        assert_eq!(turns_after(&mut session, &working), 1);
+        assert_eq!(turns_after(&mut session, &[Some(false), Some(true)]), 2);
     }
 
     #[test]

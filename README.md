@@ -132,6 +132,29 @@ link or a relay's `http(s)://…/j/…` link. `tma join --mcp <link>` serves
 the session's guest tools as a local stdio MCP server, for harnesses
 without remote MCP, and for encrypted shares, which no relay can serve.
 
+### A reviewer: a second model that reviews, never types
+
+```bash
+tma share --reviewer -- claude      # or, in any agent: /tma share reviewer
+```
+
+prints a second block, a **reviewer link**, with a ready-made prompt for
+the agent you paste it into ("You are a reviewer: after each turn, read the
+conversation and the diff, and post_review only when something matters").
+A reviewer reads like any guest, waits for each turn to end
+(`wait_for_change` with `turn: true`), and posts notes with `post_review`
+(`summary`, `severity` info, warn, or blocker, and `refs`). It can never
+type, press keys, interrupt, or ask for a mode, whatever the guests' mode:
+the relay refuses, and your machine refuses again.
+
+Notes show on your bar or approve pane as they arrive (`reviewer Bob
+(codex, g2) reviews #1 [warn]: ...`), and wait in a review log:
+`/tma reviews` reads it. They are untrusted text, escaped and bounded, and
+never reach your agent unless you forward one: `/tma forward 1` asks you
+first, in every mode, then sends it into the session as a prompt marked as
+a reviewer's. Reviewer links need a tma relay; `--via sheprd` shares have
+none yet.
+
 ### Let an agent share its own session
 
 Register `tma mcp` in every harness installed (Claude Code, Codex, Gemini
@@ -146,7 +169,8 @@ minutes; in Codex, `$tma share`), or just say *"share this with
 Alex"*: the agent calls tma's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/tma status`,
 `/tma stop`, and `/tma inbox` do what they say; `/tma audit` shows who
-joined and every call guests made. In Codex every one of these is `$tma`
+joined and every call guests made; `/tma reviews` and `/tma forward <n>`
+read and forward reviewers' notes. In Codex every one of these is `$tma`
 (`$tma inbox`, ...), and tma names them that way in its dialogs and in
 what it tells the agent.
 
@@ -263,19 +287,23 @@ Guest tools:
 | `session_info` | What is shared, your mode, when access ends |
 | `read_screen` | The host's screen as text, with cursor, size, and `seq` |
 | `read_conversation` | The conversation, for sessions shared from a chat |
-| `wait_for_change` | Wait until the session changes past `since`, instead of polling |
+| `wait_for_change` | Wait until the session changes past `since` (or, with `turn`, until a turn ends), instead of polling |
 | `send_prompt` | Type a one-line prompt and press Enter |
 | `send_keys` | Press keys, for menus and dialogs |
 | `interrupt` | Stop the host agent's turn |
 | `request_mode` | Ask the host for more rights |
 | `send_message` | A note to the human, never typed |
+| `post_review` | Reviewers only: a review note for the human, never typed |
 | `set_name` | Tell the host who you are |
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
 the mode changes (or the host leaves), or after `timeout_secs` (default 30,
-at most 60). A few guests can wait on a session at once; more are refused.
-An agent sharing from a plain terminal can likewise call `share_wait` to
+at most 60). With `turn: true` it answers only when the host agent's turn
+ends: exactly for shared conversations (the agent went from working to
+idle), and as a guess for screens (the screen changed, then stayed still
+for 3 seconds). A few guests can wait on a session at once; more are
+refused. An agent sharing from a plain terminal can likewise call `share_wait` to
 wait for its guests' messages instead of checking `share_inbox`.
 
 ## Permission modes
@@ -354,6 +382,7 @@ and opencode as guests:
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [ ] Structured sharing over ACP instead of screen text
 - [x] Named guests: list, kick one, lock the link to newcomers
+- [x] Reviewer guests: a second model reviews every turn, never types
 - [ ] A web viewer for humans
 
 ## Architecture

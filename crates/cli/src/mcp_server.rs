@@ -28,6 +28,7 @@ use crate::{
     invite,
     mcp_peer::{Client, Peer},
     opencode::FormSurface,
+    reviews::{self, ReviewLog},
     sink::Sink,
     source::{self, Context, Kind, Source},
     surface::{ChannelSurface, Supervisor, Surface},
@@ -53,6 +54,8 @@ struct Active {
     mode: Mode,
     ttl: Duration,
     link: String,
+    review_link: Option<String>,
+    reviews: ReviewLog,
     audit: AuditLog,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -72,6 +75,9 @@ struct CreateArgs {
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
+    /// Also a reviewer link.
+    #[serde(default)]
+    reviewer: bool,
 }
 
 pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
@@ -117,10 +123,12 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
                     .as_ref()
                     .and_then(|share| share.inbox.as_ref())
                     .map_or(0, Inbox::len);
-                if let (Some(note), Some(content)) =
-                    (inbox_note(&name, waiting), result["content"].as_array_mut())
-                {
-                    content.push(json!({ "type": "text", "text": note }));
+                let unread = active.as_ref().map_or(0, |share| share.reviews.unread());
+                let notes = [inbox_note(&name, waiting), reviews_note(&name, unread)];
+                if let Some(content) = result["content"].as_array_mut() {
+                    for note in notes.into_iter().flatten() {
+                        content.push(json!({ "type": "text", "text": note }));
+                    }
                 }
                 Ok(result)
             },
@@ -205,8 +213,9 @@ async fn call(
         "share" => {
             if let Some(share) = active.as_ref() {
                 return ok(format!(
-                    "Already shared.\n{}",
-                    invite::banner(&share.label, share.mode, share.ttl, &share.link)
+                    "Already shared.\n{}{}",
+                    invite::banner(&share.label, share.mode, share.ttl, &share.link),
+                    reviewer_block(share),
                 ));
             }
             let arguments = params
@@ -220,10 +229,17 @@ async fn call(
             match create(relay, peer, feed, args).await {
                 Ok(share) => {
                     let text = format!(
-                        "{}\nShared: {}.\n{}\nGive the user this block to send.{}",
+                        "{}{}\nShared: {}.\n{}\nGive the user {} to send.{}",
                         invite::banner(&share.label, share.mode, share.ttl, &share.link),
+                        reviewer_block(&share),
                         share.about,
                         share.approvals,
+                        if share.review_link.is_some() {
+                            "both blocks: the first for guests, the second for a reviewer agent; \
+                             reviewers' notes show to the user and wait in share_reviews,"
+                        } else {
+                            "this block"
+                        },
                         match (share.kind, share.inbox.is_some()) {
                             (Kind::Inbox, _) => {
                                 "\nGuests only see what you post: now call share_post with a \
@@ -244,8 +260,16 @@ async fn call(
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}) at {}\nHow it works: {}.",
-                share.label, share.mode, share.link, share.about,
+                "Shared as {} ({}) at {}{}\nHow it works: {}.",
+                share.label,
+                share.mode,
+                share.link,
+                share
+                    .review_link
+                    .as_deref()
+                    .map(|link| format!("\nReviewer link: {link}"))
+                    .unwrap_or_default(),
+                share.about,
             ),
             None => "Not shared.".into(),
         }),
@@ -266,6 +290,20 @@ async fn call(
             } else {
                 ok("No guest messages yet; call share_wait again to keep waiting.".into())
             }
+        },
+        "share_reviews" => match active.as_ref() {
+            Some(share) if share.review_link.is_some() => ok(share.reviews.report()),
+            Some(_) => error_result(NO_REVIEWERS.into()),
+            None => ok("Not shared.".into()),
+        },
+        "share_forward_review" => {
+            let Some(share) = active.as_ref().filter(|share| share.review_link.is_some()) else {
+                return error_result(NO_REVIEWERS.into());
+            };
+            let Some(id) = params["arguments"]["id"].as_u64() else {
+                return error_result("Say which note: its number from share_reviews.".into());
+            };
+            forward_review(share, id).await
         },
         "share_audit" => match active.as_ref() {
             Some(share) => ok(share.audit.report()),
@@ -337,6 +375,56 @@ async fn call(
     }
 }
 
+const NO_REVIEWERS: &str = "This share has no reviewer link: share again with reviewer true \
+                            to get one.";
+
+/// The reviewer link's paste block, when the share has one.
+fn reviewer_block(share: &Active) -> String {
+    share
+        .review_link
+        .as_deref()
+        .map(|link| invite::reviewer_banner(&share.label, link))
+        .unwrap_or_default()
+}
+
+/// Ask the person whether to send review note `id` into the session, and
+/// deliver it on a yes. The agent asks; only the person decides.
+async fn forward_review(share: &Active, id: u64) -> Value {
+    let Some(asked) = share.reviews.forwarding(id) else {
+        return error_result(format!("No review note #{id}: see share_reviews."));
+    };
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    if share
+        .events
+        .send(Event::Forward { asked, reply })
+        .await
+        .is_err()
+    {
+        return error_result("The share ended.".into());
+    }
+    match answer.await {
+        Ok((outcome, delivery)) => match reviews::forwarded(outcome, delivery) {
+            Ok(text) => ok(text),
+            Err(text) => error_result(text),
+        },
+        Err(_) => error_result("The share ended.".into()),
+    }
+}
+
+/// Like [`inbox_note`], for review notes nobody read yet: the count only,
+/// never their text.
+fn reviews_note(tool: &str, unread: usize) -> Option<String> {
+    if unread == 0 || tool == "share_reviews" {
+        return None;
+    }
+    Some(format!(
+        "tma: {unread} new review note{} from a reviewer; tell the user, who can read {} with \
+         share_reviews.",
+        if unread == 1 { "" } else { "s" },
+        if unread == 1 { "it" } else { "them" },
+    ))
+}
+
 /// Where the user sees and answers guest input, for the `share` reply.
 fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'static str {
     if !takes_input {
@@ -388,8 +476,22 @@ async fn create(
     };
     let source = Source::detect(&context).await?;
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
-    let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
+    let offer = host::Offer {
+        reviewers: args.reviewer,
+    };
+    let link = host::open(
+        &via,
+        mode,
+        ttl,
+        source.size,
+        &source.label,
+        source.view,
+        offer,
+    )
+    .await?;
     let join_link = link.join_link.clone();
+    let review_link = link.review_link.clone();
+    let reviews = link.reviews.clone();
     let audit = link.audit.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
@@ -462,6 +564,8 @@ async fn create(
         mode,
         ttl,
         link: join_link,
+        review_link,
+        reviews,
         audit,
         events: events_tx,
         task,
@@ -527,6 +631,9 @@ mod tests {
         assert_eq!(args.via, Some(Transport::Sheprd));
         let args: CreateArgs = serde_json::from_value(json!({}))?;
         assert_eq!(args.via, None);
+        assert!(!args.reviewer);
+        let args: CreateArgs = serde_json::from_value(json!({ "reviewer": true }))?;
+        assert!(args.reviewer);
         assert!(serde_json::from_value::<CreateArgs>(json!({ "via": "carrier pigeon" })).is_err());
         Ok(())
     }
@@ -540,6 +647,17 @@ mod tests {
         assert!(one.starts_with("tma: 1 guest message the user approved waits in share_inbox"));
         let two = inbox_note("share_guests", 2).unwrap_or_default();
         assert!(two.starts_with("tma: 2 guest messages the user approved wait in share_inbox"));
+    }
+
+    #[test]
+    fn replies_count_unread_reviews_but_never_quote_them() {
+        assert_eq!(reviews_note("share_status", 0), None);
+        assert_eq!(reviews_note("share_reviews", 3), None);
+        let one = reviews_note("share_guests", 1).unwrap_or_default();
+        assert!(
+            one.starts_with("tma: 1 new review note from a reviewer"),
+            "{one}"
+        );
     }
 
     #[test]
