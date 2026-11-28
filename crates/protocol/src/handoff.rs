@@ -261,6 +261,17 @@ impl GitState {
         let (key, value) = line.split_once(' ').ok_or_else(|| {
             HandoffError::Malformed(format!("unexpected line `{}`", one_line(line)))
         })?;
+        // Printed in the guest's terminal: nothing that could move the
+        // cursor, recolor, or reorder what it reads.
+        if value
+            .chars()
+            .any(|c| c.is_control() || crate::is_invisible(c))
+        {
+            return Err(HandoffError::Malformed(format!(
+                "the `{}` field holds control or invisible characters",
+                one_line(key)
+            )));
+        }
         let pair = |value: &str| {
             let (first, rest) = value.split_once(' ').unwrap_or((value, ""));
             (first.to_owned(), rest.to_owned())
@@ -394,10 +405,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
-/// A header value on one line: control characters become spaces.
+/// A header value on one line: control and invisible characters become
+/// spaces.
 fn one_line(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || crate::is_invisible(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -482,6 +500,24 @@ mod tests {
             Some("x head: evil")
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_copy_with_escape_sequences_in_its_header_is_refused() {
+        let text = git().render();
+        for evil in ["\u{1b}]0;pwned\u{7}", "\u{202e}"] {
+            let edited = text.replace("withheld: .env", &format!("withheld: .env{evil}"));
+            assert!(
+                matches!(GitState::parse(&edited), Err(HandoffError::Malformed(_))),
+                "{evil:?}"
+            );
+        }
+        let mut git = git();
+        git.withheld = vec!["a\u{202e}b".into()];
+        assert_eq!(
+            GitState::parse(&git.render()).map(|git| git.withheld),
+            Ok(vec!["a b".into()])
+        );
     }
 
     #[test]

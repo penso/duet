@@ -535,8 +535,9 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   Ignored files are never read; files with secret names (`.env*` but
   examples, keys, certificates, `.netrc`, ...), files whose added lines hold
   key markers (private keys, GitHub, Slack, AWS, Anthropic tokens), files
-  that are not UTF-8, symlinks, and large files are left out and named as
-  withheld. No environment is ever read.
+  that are not UTF-8, binary files (their content cannot be checked),
+  symlinks, and large files are left out and named as withheld. No
+  environment is ever read.
 - **Visibility**: the person reviews the summary before it leaves, as a
   question on the share's surfaces (`Request::Handoff`): branch, commit
   count, files by name when they fit the surface (else counted), sizes,
@@ -549,7 +550,10 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   answers the guest it names, or the first guest to take it, which then
   becomes the only one; it returns instructions (untrusted data, review
   before running, what was withheld), the note and conversation, and the
-  git block. The first take sends `RelayMessage::HandoffTaken`; the take is
+  git block. The instructions are fixed text; everything the host wrote
+  (branch, withheld names, note, conversation) is in the block marked
+  untrusted, and `parse` refuses header values with control or invisible
+  characters, since `apply` prints them. The first take sends `RelayMessage::HandoffTaken`; the take is
   in the audit log like any call, and the relay logs the offer. Relays and
   hosts that predate these messages ignore them.
 - **After**: once taken, the host notes it, and with `then: read-only` (the

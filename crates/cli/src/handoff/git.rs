@@ -332,7 +332,8 @@ async fn untracked(git: &Git, state: &mut GitState) -> anyhow::Result<()> {
 }
 
 /// The files of a patch that may leave, as text; the others are named in
-/// `withheld`: secret names, added keys, or bytes that are not UTF-8.
+/// `withheld`: secret names, added keys, binary files, or bytes that are
+/// not UTF-8.
 fn keep(patch: &[u8], withheld: &mut Vec<String>) -> String {
     let mut out = String::new();
     for chunk in chunks(patch) {
@@ -341,7 +342,11 @@ fn keep(patch: &[u8], withheld: &mut Vec<String>) -> String {
             continue;
         };
         let path = chunk_path(text);
-        if is_secret_path(&path) || adds_secret(text) {
+        // Binary content cannot be checked for keys, so it never leaves.
+        let binary = text
+            .lines()
+            .any(|line| line == "GIT binary patch" || line.starts_with("Binary files "));
+        if binary || is_secret_path(&path) || adds_secret(text) {
             withheld.push(path);
             continue;
         }
@@ -393,6 +398,15 @@ mod tests {
             "diff --git a/src/a.rs b/src/a.rs\n+fn a() {}\ndiff --git a/src/c.rs b/src/c.rs\n-gone\n"
         );
         assert_eq!(withheld, [".env", "src/b.rs"]);
+    }
+
+    #[test]
+    fn binary_files_are_withheld_since_they_cannot_be_checked() {
+        let patch = "diff --git a/key.bin b/key.bin\nnew file mode 100644\nGIT binary patch\n\
+                     literal 4\nLcmZ?wbYuVk0IC37\n\nliteral 0\nHcmV?d00001\n\n";
+        let mut withheld = Vec::new();
+        assert_eq!(keep(patch.as_bytes(), &mut withheld), "");
+        assert_eq!(withheld, ["key.bin"]);
     }
 
     #[test]

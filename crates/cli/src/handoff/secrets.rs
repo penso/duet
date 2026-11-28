@@ -5,26 +5,35 @@
 //! all, and the person reviews the summary before anything is sent.
 
 /// File names, or name prefixes and suffixes, that hold secrets.
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 13] = [
     ".netrc",
     ".npmrc",
     ".pypirc",
     ".pgpass",
+    ".git-credentials",
+    ".dockercfg",
     "credentials",
     "credentials.json",
     "secrets.json",
     "secrets.yaml",
+    "secrets.yml",
+    "kubeconfig",
+    "service-account.json",
 ];
 const PREFIXES: [&str; 5] = [".env", "id_rsa", "id_ecdsa", "id_ed25519", "id_dsa"];
-const SUFFIXES: [&str; 8] = [
+const SUFFIXES: [&str; 12] = [
     ".pem",
     ".key",
     ".p12",
     ".pfx",
+    ".p8",
+    ".der",
     ".keystore",
     ".jks",
     ".kdbx",
     ".gpg",
+    ".asc",
+    ".tfvars",
 ];
 /// `.env` files that only describe what to set.
 const EXAMPLES: [&str; 3] = [".example", ".sample", ".template"];
@@ -92,6 +101,9 @@ mod tests {
             "~/.ssh/id_ed25519",
             "config/credentials.json",
             ".npmrc",
+            ".git-credentials",
+            "k8s/kubeconfig",
+            "AuthKey_ABC.p8",
             "\"we\\303\\251ird/.env\"",
         ] {
             assert!(is_secret_path(path), "{path}");
