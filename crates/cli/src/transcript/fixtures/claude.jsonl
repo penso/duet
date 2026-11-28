@@ -1,0 +1,17 @@
+{"type":"permission-mode","permissionMode":"default","sessionId":"s1"}
+{"type":"file-history-snapshot","messageId":"m0","snapshot":{"trackedFileBackups":{}}}
+{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"run the tests"},"uuid":"u1","cwd":"/repo","sessionId":"s1","version":"2.1.318"}
+{"parentUuid":"u1","isSidechain":false,"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>caveat</local-command-caveat>"},"uuid":"u2"}
+{"type":"attachment","attachment":{"type":"environment"},"uuid":"a1"}
+{"parentUuid":"u1","isSidechain":false,"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"thinking","thinking":"secret plan","signature":"x"}],"stop_reason":null},"uuid":"r1"}
+{"parentUuid":"r1","isSidechain":false,"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"I'll run them."}],"stop_reason":null},"uuid":"r2"}
+{"parentUuid":"r2","isSidechain":false,"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test --workspace","description":"Run tests"}}],"stop_reason":"tool_use"},"uuid":"r3"}
+{"parentUuid":"r3","isSidechain":true,"type":"assistant","message":{"id":"msg_s","role":"assistant","content":[{"type":"text","text":"subagent chatter"}]},"uuid":"s1"}
+{"parentUuid":"r3","isSidechain":false,"type":"assistant","message":{"id":"msg_2","role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"/repo/missing.rs"}}],"stop_reason":"tool_use"},"uuid":"r4"}
+{"parentUuid":"r4","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"test result: ok. 12 passed"}]},"uuid":"u3"}
+{"parentUuid":"u3","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"File does not exist."}]},"uuid":"u4"}
+this line is not json
+{"type":"some-future-record","payload":{"anything":[1,2,3]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<channel source=\"tma\">hello from a guest</channel>"}]},"uuid":"u5"}
+{"type":"assistant","message":{"content":"unexpected shape"}}
+{"type":"assistant","message":{"id":"msg_3","role":"assistant","content":[{"type":"text","text":"All 12 tests pass."}],"stop_reason":"end_turn"},"uuid":"r5"}

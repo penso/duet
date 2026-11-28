@@ -1,0 +1,27 @@
+{
+  "data": [
+    { "id": "msg_7", "time": { "created": 7 }, "type": "idle", "outcome": "succeeded" },
+    {
+      "id": "msg_6", "type": "assistant", "agent": "build", "finish": "stop",
+      "content": [{ "type": "text", "text": "Done: 50 GB freed.", "native": { "itemId": "x" } }]
+    },
+    { "id": "msg_5", "type": "something-new", "payload": [1, 2] },
+    {
+      "id": "msg_4", "type": "synthetic", "text": "<shell>synthetic context</shell>",
+      "metadata": { "source": "shell" }
+    },
+    {
+      "id": "msg_3", "type": "assistant", "agent": "build",
+      "content": [
+        { "type": "reasoning", "text": "private thoughts", "reasoningEncryptedContent": "abc" },
+        { "type": "text", "text": "Checking disk use first." },
+        { "type": "tool", "id": "call_1", "name": "shell", "state": { "status": "completed", "input": { "command": "df -h" } } },
+        { "type": "tool", "id": "call_2", "name": "read", "state": { "status": "error", "input": { "filePath": "/repo/gone.txt" } } },
+        { "type": "tool", "id": "call_3", "name": "shell", "state": { "status": "running", "input": { "command": "cargo clean" } } },
+        { "type": "unknown-part" }
+      ]
+    },
+    { "id": "msg_1", "time": { "created": 1 }, "text": "clean up the build", "files": [], "agents": [], "type": "user" }
+  ],
+  "cursor": { "previous": null, "next": null }
+}

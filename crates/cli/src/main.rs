@@ -1,17 +1,22 @@
 mod approve;
 mod catalog;
+mod channel;
+mod conversation;
 mod doctor;
+mod harness;
 mod host;
 mod inbox;
 mod install;
 mod invite;
 mod mcp_server;
+mod opencode;
 mod overlay;
 mod pane;
 mod share;
 mod sheprd;
 mod sink;
 mod source;
+mod transcript;
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 

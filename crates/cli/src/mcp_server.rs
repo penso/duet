@@ -15,11 +15,12 @@ use tokio::{
 use crate::{
     approve,
     catalog::{self, MAX_TTL_MINUTES},
+    channel,
     host::{self, Event, Supervisor},
     inbox::Inbox,
     invite,
     pane::Pane,
-    source::{Kind, Source},
+    source::{Context, Kind, Source},
 };
 
 /// Longest text one `share_post` call adds.
@@ -32,6 +33,8 @@ const MAX_WAIT_SECS: u64 = 60;
 struct Active {
     label: String,
     kind: Kind,
+    /// How guests read and write, for `share_status`.
+    about: String,
     /// Whether a `tma approve` pane can answer guests.
     approvals: bool,
     inbox: Option<Inbox>,
@@ -63,13 +66,33 @@ pub(crate) async fn run(relay: String) -> anyhow::Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     let mut active: Option<Active> = None;
-    while let Some(line) = lines.next_line().await? {
+    let (notifications, mut outgoing) = mpsc::channel::<Value>(64);
+    let mut context = Context {
+        client_version: None,
+        notifications,
+    };
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(line) => line,
+                None => break,
+            },
+            Some(notification) = outgoing.recv() => {
+                write_line(&mut stdout, &notification).await?;
+                continue;
+            },
+        };
         let Ok(request) = serde_json::from_str::<Request>(&line) else {
             continue;
         };
         let Some(id) = request.id else { continue };
         let result = match request.method.as_str() {
-            "initialize" => Ok(initialize(&request.params)),
+            "initialize" => {
+                context.client_version = request.params["clientInfo"]["version"]
+                    .as_str()
+                    .map(str::to_owned);
+                Ok(initialize(&request.params))
+            },
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": catalog::tools() })),
             "prompts/list" => Ok(json!({ "prompts": catalog::prompts() })),
@@ -78,7 +101,7 @@ pub(crate) async fn run(relay: String) -> anyhow::Result<()> {
                 catalog::prompt(name, &request.params["arguments"])
                     .ok_or_else(|| format!("unknown prompt `{name}`"))
             },
-            "tools/call" => Ok(call(&relay, &mut active, request.params).await),
+            "tools/call" => Ok(call(&relay, &context, &mut active, request.params).await),
             other => Err(format!("unknown method `{other}`")),
         };
         let reply = match result {
@@ -87,15 +110,19 @@ pub(crate) async fn run(relay: String) -> anyhow::Result<()> {
                 json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": message } })
             },
         };
-        let mut out = serde_json::to_string(&reply)?;
-        out.push('\n');
-        stdout.write_all(out.as_bytes()).await?;
-        stdout.flush().await?;
+        write_line(&mut stdout, &reply).await?;
     }
     if let Some(active) = active {
         let _ = active.events.send(Event::Stop).await;
     }
     Ok(())
+}
+
+async fn write_line(stdout: &mut tokio::io::Stdout, message: &Value) -> anyhow::Result<()> {
+    let mut out = serde_json::to_string(message)?;
+    out.push('\n');
+    stdout.write_all(out.as_bytes()).await?;
+    Ok(stdout.flush().await?)
 }
 
 fn initialize(params: &Value) -> Value {
@@ -105,13 +132,19 @@ fn initialize(params: &Value) -> Value {
         .unwrap_or(tma_relay::PROTOCOL_VERSION);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": {}, "prompts": {} },
+        // Claude Code delivers channel events only when the session loads
+        // this server as a channel; other clients ignore the capability.
+        "capabilities": {
+            "tools": {},
+            "prompts": {},
+            "experimental": { (channel::CAPABILITY): {} },
+        },
         "serverInfo": { "name": "tma", "version": env!("CARGO_PKG_VERSION") },
         "instructions": catalog::INSTRUCTIONS,
     })
 }
 
-async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value {
+async fn call(relay: &str, context: &Context, active: &mut Option<Active>, params: Value) -> Value {
     if active
         .as_ref()
         .is_some_and(|share| share.task.is_finished())
@@ -135,7 +168,7 @@ async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value 
                 Ok(args) => args,
                 Err(error) => return error_result(format!("bad arguments: {error}")),
             };
-            match create(relay, args).await {
+            match create(relay, context, args).await {
                 Ok(share) => {
                     let approvals = if share.approvals {
                         "A `tma approve` pane opened below this one for approvals; guests cannot \
@@ -147,12 +180,14 @@ async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value 
                     let text = format!(
                         "{}\nShared: {}.\n{approvals}\nGive the user this block to send.{}",
                         invite::banner(&share.label, share.mode, share.ttl, &share.link),
-                        share.kind.describe(),
-                        if share.inbox.is_some() {
-                            "\nGuests only see what you post: now call share_post with a two-line \
-                             summary of this session so far."
-                        } else {
-                            ""
+                        share.about,
+                        match (share.kind, share.inbox.is_some()) {
+                            (Kind::Inbox, _) => {
+                                "\nGuests only see what you post: now call share_post with a \
+                                 two-line summary of this session so far."
+                            },
+                            (_, true) => "\nCheck share_inbox for guest messages while sharing.",
+                            _ => "",
                         },
                     );
                     *active = Some(share);
@@ -163,11 +198,8 @@ async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value 
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}): {}, at {}",
-                share.label,
-                share.mode,
-                share.kind.describe(),
-                share.link
+                "Shared as {} ({}) at {}\nHow it works: {}.",
+                share.label, share.mode, share.link, share.about,
             ),
             None => "Not shared.".into(),
         }),
@@ -190,7 +222,7 @@ async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value 
             }
         },
         "share_post" => {
-            let Some(share) = active.as_mut().filter(|share| share.inbox.is_some()) else {
+            let Some(share) = active.as_mut().filter(|share| share.kind == Kind::Inbox) else {
                 return error_result(
                     "Nothing to post: this share already shows the session itself.".into(),
                 );
@@ -221,10 +253,10 @@ async fn call(relay: &str, active: &mut Option<Active>, params: Value) -> Value 
     }
 }
 
-async fn create(relay: &str, args: CreateArgs) -> anyhow::Result<Active> {
+async fn create(relay: &str, context: &Context, args: CreateArgs) -> anyhow::Result<Active> {
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
-    let source = Source::detect().await?;
+    let source = Source::detect(context).await?;
     let link = host::open(relay, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();
 
@@ -270,6 +302,7 @@ async fn create(relay: &str, args: CreateArgs) -> anyhow::Result<Active> {
     Ok(Active {
         label: source.label.clone(),
         kind: source.kind,
+        about: source.describe(),
         approvals,
         inbox: source.inbox(),
         posts: String::new(),

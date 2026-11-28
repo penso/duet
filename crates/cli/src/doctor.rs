@@ -113,6 +113,7 @@ async fn source_status() -> String {
             Pane::Tmux { id } => format!("this tmux pane's screen ({id})"),
             Pane::Herdr { id } => format!("this Herdr pane's screen ({id})"),
         },
+        Found::Harness(found) => source::harness_plan(&found),
         Found::Inbox => inbox_status(
             std::env::var_os("TMUX_PANE").is_some(),
             std::env::var_os("HERDR_PANE_ID").is_some()

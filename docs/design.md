@@ -87,10 +87,38 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    - **screen**: the terminal multiplexer pane it runs in (`TMUX_PANE`,
      Herdr/Sheprd pane, Zellij), read and typed into through that
      multiplexer's API. A plain terminal cannot be captured from outside.
-   - **transcript**: the harness's session log (Claude Code and Codex JSONL,
-     opencode storage), found from the parent process and working directory,
-     shared as structured messages and tool calls. Works in any terminal,
-     read-only.
+   - **transcript**: the harness's own session, found from the process tree
+     (the nearest `claude`, `codex`, or `opencode` ancestor) and the working
+     directory, rendered as the same conversation text as a Sheprd chat
+     (prompts, answers, tool calls; no reasoning). Works in any terminal:
+     - Claude Code: `<CLAUDE_CONFIG_DIR or ~/.claude>/projects/<cwd slug>/
+       <session>.jsonl`, the session read from `sessions/<pid>.json`
+       (re-checked, so `/clear` is followed), else `CLAUDE_CODE_SESSION_ID`,
+       else the newest transcript of the directory.
+     - Codex: the newest `<CODEX_HOME or ~/.codex>/sessions/YYYY/MM/DD/
+       rollout-*.jsonl` of the last three days whose `session_meta` names
+       this directory.
+     - opencode 2: its local service (`<XDG_STATE_HOME or ~/.local/state>/
+       opencode/service.json` gives the URL and password; HTTP basic auth as
+       `opencode`, loopback only), the running root session of this
+       directory else the one updated last, polled through
+       `/api/session/<id>/message`. The older opencode 1 server API is not
+       supported; such sessions fall back to the inbox.
+     The harness must be `tma mcp`'s parent, directly or through shells
+     and launchers (`sh`, `node`, `npx`, `mise`, ...); once a transcript is
+     found, a share only moves to another when the harness's own process
+     says so (Claude Code's `sessions/<pid>.json`), never to the newest
+     file of the directory, which may be another session.
+     Readers skip records they do not know and never fail on content; a
+     transcript is read from its last 4 MiB, in bounded chunks, skipping
+     lines over 2 MiB.
+   Guest prompts reach a transcript session where the harness allows it:
+   opencode queues them through its API; Claude Code takes them as
+   `notifications/claude/channel` events when its command line loads
+   `server:tma` with `--dangerously-load-development-channels` or
+   `--channels` (version 2.1.80 or later; events are never acknowledged,
+   so tma does not guess). Otherwise they wait in `share_inbox`. Prompts
+   are prefixed with a note saying they come from a guest.
 4. It returns the join link and paste block to the agent, which gives them to
    the user.
 5. Approvals for guest input open in a side pane (`tma approve`, split
@@ -101,7 +129,7 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
 |--------------------|------|-------|--------------------|
 | `tma share` PTY    | yes  | yes   | started under tma  |
 | Multiplexer pane   | yes  | yes   | tmux, Herdr, ...   |
-| Harness transcript | yes  | no    | nothing            |
+| Harness transcript | yes  | some  | nothing (Claude Code writes need its channel loaded; Codex uses the inbox) |
 | ACP proxy          | yes  | yes   | ACP-capable client |
 
 ## Permission modes
@@ -245,7 +273,7 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 2. **M1** relay, `tma share`, join links, `read_screen` over MCP (done).
 3. **M2** input tools, approval overlay, live mode switching (done).
 4. **M3** `tma mcp` + `tma install`: share from an existing session in a
-   tmux or Herdr pane (done); harness transcripts for plain terminals next.
+   tmux or Herdr pane (done); harness transcripts for plain terminals (done).
 5. **M4** revoke, audit log, scrollback; `wait_for_change` (done).
 6. **M5** ACP mode.
 7. **M6** `tma join` and a web viewer for humans; approve from the phone.
