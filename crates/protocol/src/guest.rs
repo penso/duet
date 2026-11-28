@@ -41,8 +41,8 @@ impl Guest {
     pub fn cleaned(&self) -> Self {
         Self {
             id: clean_name(&self.id),
-            name: clean_name(&self.name),
-            client: clean_name(&self.client),
+            name: clean_guest_name(&self.name),
+            client: clean_guest_name(&self.client),
         }
     }
 }
@@ -71,6 +71,26 @@ pub fn clean_name(name: &str) -> String {
     }
 }
 
+/// A guest's name or client name: [`clean_name`], and never shaped like a
+/// relay id (`g` and digits), so no name can pass for another guest's id
+/// when the host kicks by id or name. `g1` becomes `guest-g1`.
+#[must_use]
+pub fn clean_guest_name(name: &str) -> String {
+    let name = clean_name(name);
+    if looks_like_id(&name) {
+        format!("guest-{name}")
+    } else {
+        name
+    }
+}
+
+/// Whether `text` has the shape of a relay-assigned guest id.
+#[must_use]
+pub fn looks_like_id(text: &str) -> bool {
+    text.strip_prefix(['g', 'G'])
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,6 +105,26 @@ mod tests {
         let long = clean_name(&"é".repeat(40));
         assert!(long.len() <= MAX_NAME_BYTES, "{long}");
         assert_eq!(long.chars().count(), 16);
+    }
+
+    #[test]
+    fn names_never_pass_for_ids() {
+        assert_eq!(clean_guest_name("g1"), "guest-g1");
+        assert_eq!(clean_guest_name(" G42 "), "guest-G42");
+        assert_eq!(clean_guest_name("g"), "g");
+        assert_eq!(clean_guest_name("greg"), "greg");
+        assert_eq!(clean_guest_name("g1x"), "g1x");
+        let relayed = Guest {
+            id: "g1".into(),
+            name: "g2".into(),
+            client: "g3".into(),
+        };
+        let cleaned = relayed.cleaned();
+        assert_eq!(cleaned.id, "g1", "ids themselves are kept");
+        assert_eq!(
+            (cleaned.name.as_str(), cleaned.client.as_str()),
+            ("guest-g2", "guest-g3")
+        );
     }
 
     #[test]

@@ -236,7 +236,8 @@ Each MCP connection is a guest with its own identity:
 - `set_name` replaces the client name. Names are cleaned like labels, in
   `tma_protocol::guest::clean_name` (letters, digits, spaces, `-_.`, at most
   32 bytes), by the relay and again by the host, which trusts neither the
-  guest nor the relay. A name is the guest's claim, never verified: the
+  guest nor the relay. A name shaped like an id (`g1`) becomes `guest-g1`,
+  so `share_kick` matches ids first and no name can shadow one. A name is the guest's claim, never verified: the
   supervisor sees it with the client name and id (`guest Alex (codex, g2)`)
   on every approval question and note, and is told when a guest joins,
   renames itself, or leaves.

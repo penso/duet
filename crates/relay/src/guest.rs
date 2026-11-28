@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use tma_protocol::{
     Mode,
-    guest::{Guest, GuestStatus, clean_name},
+    guest::{Guest, GuestStatus, clean_guest_name},
 };
 
 use crate::{
@@ -118,7 +118,7 @@ impl Guests {
         let entry = Entry {
             id: format!("g{}", self.next_id),
             token: TokenHash::of(&token),
-            client: clean_name(client),
+            client: clean_guest_name(client),
             name: None,
             joined: now,
             seen: now,
@@ -164,7 +164,7 @@ impl Guests {
     /// Set a guest's display name, cleaned. Returns the name kept.
     pub(crate) fn rename(&mut self, id: &str, name: &str) -> Option<String> {
         let entry = self.entries.iter_mut().find(|entry| entry.id == id)?;
-        let name = clean_name(name);
+        let name = clean_guest_name(name);
         entry.name = Some(name.clone());
         Some(name)
     }
@@ -213,6 +213,7 @@ mod tests {
             Some("codex".into())
         );
         assert_eq!(guests.touch("guess"), None);
+        assert_eq!(guests.rename("g2", "g1").as_deref(), Some("guest-g1"));
         Ok(())
     }
 
