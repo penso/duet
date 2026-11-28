@@ -362,7 +362,8 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
         },
         (false, false) => {
             "Nothing here can show guest input to the user (no approval pane, and this harness \
-             does not show MCP questions), so guests can read but not send."
+             does not show MCP questions, or answers them itself with its approvals off), so \
+             guests can read but not send."
         },
     }
 }
@@ -400,7 +401,11 @@ async fn create(
         if let Sink::Opencode(session) = &source.sink {
             surfaces.push(Arc::new(FormSurface::new(session.clone()).await));
         }
-        if client.elicitation_form {
+        // A harness that answers its questions itself (Codex with
+        // approvals off) never shows them: it is no surface.
+        if client.elicitation_form
+            && !harness::detect().is_some_and(|found| found.answers_questions_itself())
+        {
             let inbox = source.inbox().is_some();
             surfaces.push(Arc::new(Elicitation::new(peer.clone(), inbox)));
         }

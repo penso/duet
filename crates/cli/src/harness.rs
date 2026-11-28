@@ -73,6 +73,41 @@ impl Found {
     pub(crate) fn is_server(&self) -> bool {
         self.harness == Harness::Opencode && self.args.iter().any(|arg| arg == "serve")
     }
+
+    /// Whether its command line says the harness answers MCP questions
+    /// itself, without showing them: Codex with approvals turned off
+    /// declines every elicitation at once. Its config file can say so too;
+    /// `elicit` catches that from how fast the answers come.
+    pub(crate) fn answers_questions_itself(&self) -> bool {
+        self.harness == Harness::Codex && codex_skips_approvals(&self.args)
+    }
+}
+
+/// `--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `-a never`, or
+/// `-c approval_policy=never` (or granular `mcp_elicitations=false`).
+fn codex_skips_approvals(args: &[String]) -> bool {
+    let never = |text: &str| text.trim_matches(['"', '\'']) == "never";
+    let overrides_off = |pair: &str| {
+        let pair: String = pair.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        let value = value.trim_matches(['"', '\'']);
+        (key == "approval_policy" && value == "never")
+            || (key.ends_with("mcp_elicitations") && value == "false")
+    };
+    args.iter().enumerate().any(|(i, arg)| {
+        let next = args.get(i + 1).map(String::as_str).unwrap_or_default();
+        match arg.as_str() {
+            "--dangerously-bypass-approvals-and-sandbox" | "--yolo" => true,
+            "-a" | "--ask-for-approval" => never(next),
+            "-c" | "--config" => overrides_off(next),
+            _ => {
+                arg.strip_prefix("--ask-for-approval=").is_some_and(never)
+                    || arg.strip_prefix("--config=").is_some_and(overrides_off)
+            },
+        }
+    })
 }
 
 /// The harness running this process, if one is found.
@@ -188,6 +223,46 @@ mod tests {
         );
         assert!(!found(Harness::Opencode, &["opencode", "/repo"]).is_server());
         assert!(!found(Harness::Codex, &["codex", "serve"]).is_server());
+    }
+
+    #[test]
+    fn codex_without_approvals_answers_questions_itself() {
+        let found = |line: &str, harness| Found {
+            harness,
+            pid: 1,
+            args: line.split_whitespace().map(str::to_owned).collect(),
+        };
+        for line in [
+            "codex --dangerously-bypass-approvals-and-sandbox",
+            "codex --yolo resume",
+            "codex -a never",
+            "codex --ask-for-approval=never",
+            "codex -c approval_policy=\"never\"",
+            "codex --config=approval_policy=never",
+            "codex -c approval_policy.granular.mcp_elicitations=false",
+        ] {
+            assert!(
+                found(line, Harness::Codex).answers_questions_itself(),
+                "{line}"
+            );
+        }
+        for line in [
+            "codex",
+            "codex -a on-request --approve-for-me",
+            "codex -c model=never",
+            "codex resume never",
+            "codex -c approval_policy.granular.mcp_elicitations=true",
+        ] {
+            assert!(
+                !found(line, Harness::Codex).answers_questions_itself(),
+                "{line}"
+            );
+        }
+        let claude = found(
+            "claude --dangerously-bypass-approvals-and-sandbox",
+            Harness::ClaudeCode,
+        );
+        assert!(!claude.answers_questions_itself());
     }
 
     #[test]

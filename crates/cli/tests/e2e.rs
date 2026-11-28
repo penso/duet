@@ -352,6 +352,9 @@ fn seq_of(text: &str) -> Result<u64> {
     Ok(seq.parse()?)
 }
 
+/// How long the scripted person takes to answer a form.
+const HUMAN_PACE: Duration = Duration::from_millis(700);
+
 /// `tma mcp` driven over stdio, as a harness would: it answers tma's
 /// elicitation forms with `answer` when it declared support for them, and
 /// keeps what tma asked and noted.
@@ -434,6 +437,9 @@ impl HostAgent {
                 Some("elicitation/create") => {
                     let text = message["params"]["message"].as_str().unwrap_or_default();
                     self.asked.push_back(text.to_owned());
+                    // At a person's pace: tma takes instant answers for
+                    // a client answering by itself.
+                    tokio::time::sleep(HUMAN_PACE).await;
                     let reply =
                         json!({ "jsonrpc": "2.0", "id": message["id"], "result": self.answer });
                     self.send(&reply).await?;
