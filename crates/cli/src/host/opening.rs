@@ -33,6 +33,9 @@ use crate::{
 pub(crate) struct Offer {
     /// Also a reviewer link.
     pub(crate) reviewers: bool,
+    /// At most this many guests ever join: the last one admitted closes
+    /// the share in the same step (`HostMessage::Open`'s `admit`).
+    pub(crate) admit: Option<u32>,
 }
 
 /// Open a session where guests can reach it. With `record`, a recording
@@ -89,6 +92,7 @@ pub(crate) async fn open(
         kicked: Kicked::default(),
         idle: None,
         room: Room::default(),
+        watch: None,
         recorder,
         recording,
         made_room,
@@ -103,6 +107,24 @@ pub(super) struct Session {
     review_link: Option<String>,
     /// The host page's, when the relay serves one.
     host_link: Option<String>,
+}
+
+/// An end-to-end share's session, served here, with what `offer` caps:
+/// at most `offer.admit` guests ever join, as a relay does with `admit`.
+pub(super) fn local_session(
+    mode: Mode,
+    ttl: Duration,
+    size: TermSize,
+    label: &str,
+    view: View,
+    offer: Offer,
+    record: bool,
+) -> tma_relay::local::Opened {
+    let opened = open_local(mode, ttl, size, label, view, record);
+    if let Some(count) = offer.admit {
+        opened.session.admit_at_most(count);
+    }
+    opened
 }
 
 /// Open the session itself; see [`open`].
@@ -126,7 +148,7 @@ pub(super) async fn open_session(
         },
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
-            let opened = open_local(mode, ttl, size, label, view, record);
+            let opened = local_session(mode, ttl, size, label, view, offer, record);
             let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
             let conn = Conn::Local {
                 session: opened.session,
@@ -149,6 +171,7 @@ pub(super) async fn open_session(
         label: label.to_owned(),
         view,
         recorded: record,
+        admit: offer.admit,
         reviewers: offer.reviewers,
         host_page,
     };

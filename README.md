@@ -418,6 +418,75 @@ capped share refuses prompts from a relay too old to say which guest sent
 them. See
 [docs/design.md](docs/design.md#guest-usage-and-caps).
 
+### Ask a specialist
+
+When your agent is stuck, it can ask an expert agent you set up, through
+tma, and only with your yes. Keep your specialists in
+`~/.config/tma/specialists.toml` with `tma specialist`:
+
+```bash
+# A command started for each question (here Claude Code in print mode,
+# reading your session through tma's guest tools only):
+tma specialist add rust --description "Async Rust and tokio" -- \
+  claude -p --mcp-config '{mcp_config}' --strict-mcp-config \
+  --allowedTools "mcp__tma__session_info mcp__tma__read_conversation mcp__tma__read_screen mcp__tma__wait_for_change" \
+  --append-system-prompt "You are a senior async Rust specialist. Be brief."
+
+# Or a long-lived shared session of a specialist agent (the link is read
+# from stdin, so it stays out of your shell history):
+tma specialist add reviewer --description "Our team's code reviewer" --link -
+
+tma specialist list      # links are never printed
+tma specialist remove rust
+```
+
+`tma mcp` then gives your agent two tools: `specialists` (who is there)
+and `ask_specialist { name, question, include_code? }`. Before anything
+leaves, your harness shows you the whole question, who gets it, what of
+your session it may read and for how long, and which files go, over as
+many dialogs as it takes (each starts on the refusal; approving takes a
+tick on every one; only this machine's harness can approve it, never
+the host page). On a yes, tma opens a **read-only** share of your
+session for the specialist alone, closed to anyone else in the same step
+that admits it:
+it can read, never type, and cannot ask for more. A command specialist
+gets the question on stdin, `{mcp_config}` in its arguments (an MCP
+config for `tma join --mcp` on that share; the link itself stays off
+command lines, in `TMA_SPECIALIST_LINK` and the config's `env`), starts
+in an empty private directory with only an allow-list of your
+environment (`PATH`, `HOME`, locale, proxies, and model provider keys
+such as `ANTHROPIC_*` and `OPENAI_*`; never your terminal's or chat's
+sockets and tokens; set anything else in the command itself, as
+`["env", "NAME=value", "claude", ...]`), and answers with its output. When the ask ends,
+the command and what it started are killed (a process that detached
+itself after its parent exited is out of reach) and its directory
+removed. A shared-session
+specialist gets a short prompt (its own supervisor approves it) pointing to
+a second read-only share holding the question, and answers with
+`send_message` on your share. That prompt sits in its shared session, so
+anyone else who can read that session could follow it too; the dialog
+says so, and only the first guest in each share is let in and heard;
+that session's own rules and budgets apply to the prompt, so one that
+takes only questions refuses it. Its answer comes back to your agent labelled
+as another agent's untrusted advice, inside a `<tma-untrusted>` block it
+cannot close, with any likely prompt injection flagged. The share ends with the answer, or
+after the timeout (5 minutes; `--timeout-secs`, 30 s to 30 min).
+
+`include_code` sends only files git tracks in this repository: ignored,
+untracked, secret-named (`.env`, keys, `.ssh/`, ...), and binary files are
+refused, as is any file or question holding a credential tma recognises
+(private keys, AWS, GitHub, Anthropic, OpenAI, Slack tokens, ...). At most
+8 files and 128 KiB. Your live session itself is not filtered: the
+specialist reads whatever it shows, as any read-only guest would, which
+is why the dialog names it. Every ask is logged, without its content, to
+`~/.local/state/tma/specialists.log`. An ask runs in the background, so
+your other tma tools keep working; if your harness cancels the tool call,
+the shares end and the command is stopped at once. Keep the specialist's
+timeout under your harness's own tool timeout (Codex's
+`tool_timeout_sec`, for example). A command specialist runs as you:
+its own settings decide what else it can reach, so allow it tma's guest
+tools and little more.
+
 Each guest can have rights of its own, and you can bound what guests send:
 
 - `/tma guest-mode Alex auto 10` gives one guest a mode for ten minutes,
@@ -593,6 +662,11 @@ tma exposes a live terminal, so it is built to fail closed:
   never the guest's and never in the paste block; a guest token opens
   nothing there. Answers count only for a question still open, and not in
   the first 0.6 s.
+- **Specialists only read, and only with your yes.** `ask_specialist`
+  shows you the whole question and what goes with it first, shares your
+  session read-only for that one specialist and that one answer, never
+  sends ignored, untracked, or secret files, and hands the answer back as
+  untrusted.
 
 - **Recording is yours, and visible.** A recorded share keeps only what
   guests were sent and what they did, in files only you can read, bounded
@@ -630,6 +704,7 @@ and opencode as guests:
 - [x] Recording and replay: `--record`, `tma replay`, `tma recordings`
 - [x] A room: several guests and the host chat in one share
 - [x] Reviewer guests: a second model reviews every turn, never types
+- [x] Ask a specialist agent, read-only and with your approval
 - [x] A web viewer for humans, and approving guests from a phone
 
 ## Architecture
@@ -638,7 +713,7 @@ and opencode as guests:
 |---|---|
 | [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
 | [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints, and the same session served in-process (`local`) for encrypted shares |
-| [`tma`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay`, `replay`, `recordings` |
+| [`tma`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay`, `replay`, `recordings`, `specialist` |
 
 [docs/design.md](docs/design.md) holds the design, decisions, and open
 questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.

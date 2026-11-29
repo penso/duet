@@ -9,6 +9,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::{opening::*, *};
 use crate::recording::Store;
 
+mod admit;
 mod recording;
 
 #[test]
@@ -619,7 +620,10 @@ pub(super) async fn fake_relay_recording(
         anyhow::Ok(socket)
     });
     let size = TermSize { cols: 40, rows: 5 };
-    let offer = Offer { reviewers: true };
+    let offer = Offer {
+        reviewers: true,
+        ..Offer::default()
+    };
     let via = Via::Relay {
         url: relay,
         host_page: false,

@@ -33,6 +33,7 @@ use crate::{
     room::{self, Room},
     sink::Sink,
     source::{self, Context, Kind, Source},
+    specialist,
     surface::{ChannelSurface, Supervisor, Surface},
     usage::{self, Ledger},
 };
@@ -120,6 +121,7 @@ struct CreateArgs {
 pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
     let (peer, mut incoming) = Peer::spawn(BufReader::new(tokio::io::stdin()), tokio::io::stdout());
     let mut active: Option<Active> = None;
+    let mut asks = specialist::Asks::default();
     let feed = Feed::default();
     // Requests are served one at a time; the peer keeps reading meanwhile,
     // so answers to tma's own questions arrive while a tool call waits.
@@ -128,9 +130,32 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
             continue;
         };
         let Some(id) = request.id else {
+            if request.method == "notifications/cancelled" {
+                asks.cancel(&request.params["requestId"]);
+            }
             notification(&peer, &feed, &request);
             continue;
         };
+        if request.method == "tools/call" && request.params["name"] == "ask_specialist" {
+            let arguments = request
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or(Value::Null);
+            asks.start(
+                id,
+                relay.clone(),
+                peer.clone(),
+                // A specialist only reads: it sends no prompts to count.
+                context(
+                    &peer,
+                    &feed,
+                    Ledger::new(tma_protocol::usage::Cap::default()),
+                ),
+                arguments,
+            );
+            continue;
+        }
         let result = match request.method.as_str() {
             "initialize" => {
                 let client = Client::from_initialize(&request.params);
@@ -246,6 +271,9 @@ async fn call(
         *active = None;
     }
     let name = params["name"].as_str().unwrap_or_default();
+    if name == "specialists" {
+        return specialist::list();
+    }
     match name {
         "share" => {
             let arguments = params
@@ -587,6 +615,19 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
     }
 }
 
+/// What finding the session to share needs to know about the client.
+fn context(peer: &Peer, feed: &Feed, ledger: Ledger) -> Context {
+    let client = peer.client();
+    Context {
+        client_version: client.version.clone(),
+        notifications: peer.sender(),
+        client_feed: client
+            .feeds_source
+            .then(|| feed.connect(peer.clone(), client_label(&client))),
+        ledger,
+    }
+}
+
 /// Tells the agent and the user where a share is recorded.
 fn recording_note(recording: Option<&std::path::Path>) -> String {
     recording.map_or_else(String::new, |path| {
@@ -609,21 +650,14 @@ async fn create(
     let ledger = Ledger::new(cap);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
     let client = peer.client();
-    let context = Context {
-        client_version: client.version.clone(),
-        notifications: peer.sender(),
-        client_feed: client
-            .feeds_source
-            .then(|| feed.connect(peer.clone(), client_label(&client))),
-        ledger: ledger.clone(),
-    };
-    let source = Source::detect(&context).await?;
+    let source = Source::detect(&context(peer, feed, ledger.clone())).await?;
     ledger
         .measurable(&cap)
         .map_err(|message| anyhow::anyhow!("not shared: {message}"))?;
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
     let offer = host::Offer {
         reviewers: args.reviewer,
+        ..host::Offer::default()
     };
     let mut link = host::open(
         &via,

@@ -101,6 +101,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
         size,
         label,
         view,
+        admit,
         recorded,
         reviewers,
         host_page,
@@ -135,6 +136,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     session.audit = Audit::new(session_id.clone(), audit_tx);
     session.recorded = recorded;
     session.guests = Guests::with_max(limits.max_guests);
+    session.guests.admit = admit;
     if host_page {
         session.desk = Desk::with_token(TokenHash::of(&host_token));
     }
