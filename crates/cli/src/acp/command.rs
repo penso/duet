@@ -29,6 +29,9 @@ pub(crate) enum Share {
         /// one. Shown only here: `/tma` answers go to the client alone,
         /// never to the agent or to guests.
         host_link: Option<String>,
+        /// The reviewer link (#19), when asked for: shown with its paste
+        /// block, for the person to hand to a reviewer agent.
+        review_link: Option<String>,
         events: mpsc::Sender<Event>,
     },
     Failed(String),
@@ -84,9 +87,16 @@ fn status(proxy: &Proxy) -> String {
             banner,
             about,
             host_link,
+            review_link,
             ..
         } => {
             let mut text = format!("**tma**\n\n```text\n{}\n```\n\n{about}", banner.trim());
+            if let Some(link) = review_link {
+                // From the relay too: printable, in its own code block.
+                let block =
+                    invite::reviewer_banner(&proxy.label(), &host::printable(link, ERROR_CHARS));
+                text.push_str(&format!("\n\n```text\n{}\n```", block.trim()));
+            }
             if let Some(link) = host_link {
                 // From the relay: one printable line, fenced.
                 let page = invite::host_page(&host::printable(link, ERROR_CHARS));

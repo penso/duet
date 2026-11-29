@@ -116,6 +116,7 @@ mod tests {
                 id: "g1".into(),
                 name: "Alex\u{1b}[2J".into(),
                 client: "codex".into(),
+                role: tma_protocol::guest::Role::Guest,
             }),
             from: "203.0.113.7\u{1b}[2J".into(),
             event,

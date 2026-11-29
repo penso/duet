@@ -137,6 +137,10 @@ impl State {
         }
     }
 
+    pub(crate) fn agent(&self) -> &str {
+        &self.agent
+    }
+
     pub(crate) fn shared(&self) -> Option<&str> {
         self.shared.as_deref()
     }
@@ -239,18 +243,30 @@ impl State {
     }
 
     /// The shared session's conversation as guests read it.
+    #[cfg(test)]
     pub(crate) fn render(&self) -> String {
+        self.rendered().text
+    }
+
+    /// The shared session's conversation, with whether its agent is in a
+    /// turn: a turn's end is how reviewers waiting for one wake (#19).
+    pub(crate) fn rendered(&self) -> conversation::Rendered {
         let status = if self.busy() {
             conversation::Status::Working
         } else {
             conversation::Status::Idle
         };
-        match self.shared.as_ref().and_then(|s| self.conversations.get(s)) {
-            Some(conversation) => {
-                conversation::render(&self.agent, conversation.items.iter(), Some(status))
-            },
-            None => conversation::render(&self.agent, std::iter::empty(), None),
-        }
+        let (text, status) = match self.shared.as_ref().and_then(|s| self.conversations.get(s)) {
+            Some(conversation) => (
+                conversation::render(&self.agent, conversation.items.iter(), Some(status)),
+                Some(status),
+            ),
+            None => (
+                conversation::render(&self.agent, std::iter::empty(), None),
+                None,
+            ),
+        };
+        conversation::Rendered { text, status }
     }
 
     fn share(&mut self, session: &str) {

@@ -12,7 +12,7 @@ use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Action, Decision, Input, Mode,
-    guest::{Guest, GuestStatus},
+    guest::{Guest, GuestStatus, Role},
     visibility::{self, Gate},
     wire::{
         Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, PageCommand,
@@ -34,6 +34,7 @@ use crate::{
     e2e,
     guests::{self, Kicked},
     page::Page,
+    reviews::{self, ReviewLog},
     sink::Sink,
     surface::{Asked, Request, Supervisor, Surface},
 };
@@ -78,8 +79,14 @@ impl Note {
 /// Things the local side and spawned tasks tell the link.
 pub(crate) enum Event {
     Output(Vec<u8>),
-    /// The whole conversation, for conversation shares.
-    Conversation(String),
+    /// The whole conversation, for conversation shares, and whether its
+    /// agent is done with its turn, when the source says.
+    Conversation {
+        text: String,
+        idle: Option<bool>,
+    },
+    /// The agent finished a turn some other way: it posted an update.
+    TurnEnded,
     Resize(TermSize),
     CycleMode,
     SetMode(Mode),
@@ -98,6 +105,12 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
+    /// Deliver a review note the host chose to forward, once the person
+    /// says yes: always asked.
+    Forward {
+        asked: Asked,
+        reply: oneshot::Sender<(Outcome, Delivery)>,
+    },
     Stop,
 }
 
@@ -116,6 +129,11 @@ pub(crate) enum Via {
 pub(crate) struct Link {
     conn: Conn,
     pub(crate) join_link: String,
+    /// The reviewer link, when asked for: reviewers read and post reviews,
+    /// never type.
+    pub(crate) review_link: Option<String>,
+    /// What reviewers said.
+    pub(crate) reviews: ReviewLog,
     /// The private host page's link, from relays that serve one. A secret
     /// for the host only: never in the paste block, never logged.
     pub(crate) host_link: Option<String>,
@@ -127,6 +145,8 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
+    /// Whether the agent was done with its turn, as its source last said.
+    idle: Option<bool>,
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -173,6 +193,13 @@ pub(crate) fn take_input(
     route.spawn(1, decision, guest, input);
 }
 
+/// What a share offers, besides its mode.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Offer {
+    /// Also a reviewer link.
+    pub(crate) reviewers: bool,
+}
+
 /// Open a session where guests can reach it.
 pub(crate) async fn open(
     via: &Via,
@@ -181,9 +208,16 @@ pub(crate) async fn open(
     size: TermSize,
     label: &str,
     view: View,
+    offer: Offer,
 ) -> anyhow::Result<Link> {
     let (relay, host_page) = match via {
         Via::Relay { url, host_page } => (url.trim_end_matches('/'), *host_page),
+        Via::Sheprd(_) if offer.reviewers => {
+            bail!(
+                "reviewer links need a tma relay for now: an end-to-end share has one secret, \
+                 and it lets a guest in"
+            )
+        },
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
             let opened = tma_relay::local::open(mode, ttl, size, label, view);
@@ -195,11 +229,14 @@ pub(crate) async fn open(
                     _hosted: hosted,
                 },
                 join_link: invite.to_string(),
+                review_link: None,
+                reviews: ReviewLog::default(),
                 host_link: None,
                 page: None,
                 mode,
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
+                idle: None,
                 audit: AuditLog::default(),
             });
         },
@@ -211,30 +248,38 @@ pub(crate) async fn open(
         size,
         label: label.to_owned(),
         view,
+        reviewers: offer.reviewers,
         host_page,
     };
     send(&mut socket, &open).await?;
-    let (join_path, host_path) = match socket.next().await {
+    let (join_path, review_path, host_path) = match socket.next().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str(&text)? {
             RelayMessage::Opened {
                 join_path,
+                review_path,
                 host_path,
                 ..
-            } => (join_path, host_path),
+            } => (join_path, review_path, host_path),
             RelayMessage::Error { message } => bail!("relay refused the session: {message}"),
             other => bail!("unexpected first message from relay: {other:?}"),
         },
         other => bail!("relay closed before opening the session: {other:?}"),
     };
+    if offer.reviewers && review_path.is_none() {
+        bail!("the relay at {relay} predates reviewer links; update it, or share without one");
+    }
     Ok(Link {
         conn: Conn::Relay(Box::new(socket)),
         join_link: format!("{relay}{join_path}"),
+        review_link: review_path.map(|path| format!("{relay}{path}")),
+        reviews: ReviewLog::default(),
         host_link: host_path.as_ref().map(|path| format!("{relay}{path}")),
         page: host_path.map(|_| Page::new()),
         audit: AuditLog::default(),
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
+        idle: None,
     })
 }
 
@@ -343,7 +388,7 @@ impl Link {
             tokio::select! {
                 event = events.recv() => {
                     let Some(event) = event else { break };
-                    if !self.on_event(event, &events_tx, &supervisor).await? {
+                    if !self.on_event(event, &events_tx, &sink, &supervisor).await? {
                         break;
                     }
                 },
@@ -375,12 +420,30 @@ impl Link {
         &mut self,
         event: Event,
         events_tx: &mpsc::Sender<Event>,
+        sink: &Sink,
         supervisor: &Supervisor,
     ) -> anyhow::Result<bool> {
         match event {
             Event::Output(bytes) => self.conn.output(bytes).await?,
-            Event::Conversation(text) => {
+            Event::Conversation { text, idle } => {
                 self.conn.send(&HostMessage::Conversation { text }).await?;
+                if turn_ended(self.idle, idle) {
+                    self.conn.send(&HostMessage::TurnEnded).await?;
+                }
+                self.idle = idle.or(self.idle);
+            },
+            Event::TurnEnded => self.conn.send(&HostMessage::TurnEnded).await?,
+            Event::Forward { asked, reply } => {
+                let (sink, supervisor) = (sink.clone(), supervisor.clone());
+                let events_tx = events_tx.clone();
+                tokio::spawn(async move {
+                    let (outcome, delivery, answer) =
+                        reviews::forward(&sink, &supervisor, &asked).await;
+                    let _ = reply.send((outcome, delivery));
+                    if answer == Answer::Revoke {
+                        let _ = events_tx.send(Event::Stop).await;
+                    }
+                });
             },
             Event::Resize(size) => self.conn.send(&HostMessage::Resize { size }).await?,
             Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
@@ -454,7 +517,7 @@ impl Link {
                 let action = Action::SendInput {
                     input: input.clone(),
                 };
-                let decision = self.mode.decide(&action);
+                let decision = self.mode.decide_as(role_of(guest.as_ref()), &action);
                 if decision == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed).await;
                 }
@@ -471,6 +534,10 @@ impl Link {
                 mode,
                 guest,
             } => {
+                let asked = Action::RequestMode { mode };
+                if self.mode.decide_as(role_of(guest.as_ref()), &asked) == Decision::Deny {
+                    return self.done(request_id, Outcome::NotAllowed).await;
+                }
                 if mode <= self.mode {
                     return self.done(request_id, Outcome::Done).await;
                 }
@@ -499,6 +566,14 @@ impl Link {
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
                 supervisor.note(format!("{who} says: {}", printable(&text, 200)));
+            },
+            RelayMessage::Review { review, guest } => {
+                // Only a share that asked for reviewers takes their notes.
+                if self.review_link.is_none() {
+                    tracing::debug!("review note on a share without reviewers, dropped");
+                } else if let Some(line) = self.reviews.push(guest.as_ref(), review) {
+                    supervisor.note(line);
+                }
             },
             RelayMessage::GuestChanged { guest, change } => {
                 let who = guests::who(Some(&guest));
@@ -557,7 +632,7 @@ impl Link {
                     PageCommand::Lock { locked } => Event::Lock(locked),
                 };
                 // Stop is not among them, so the share goes on.
-                self.on_event(event, events_tx, supervisor).await?;
+                self.on_event(event, events_tx, sink, supervisor).await?;
             },
             RelayMessage::PageCommand { .. } | RelayMessage::Opened { .. } => {},
         }
@@ -573,6 +648,17 @@ impl Link {
             })
             .await
     }
+}
+
+/// A turn ends when the agent goes from working to done: being done from
+/// the start, or a source that does not say, is no turn.
+fn turn_ended(before: Option<bool>, now: Option<bool>) -> bool {
+    before == Some(false) && now == Some(true)
+}
+
+/// What a guest joined as; a relay that predates roles has only guests.
+fn role_of(guest: Option<&Guest>) -> Role {
+    guest.map_or(Role::Guest, |guest| guest.role)
 }
 
 /// Why the host page's request for bypass did nothing.
@@ -771,4 +857,4 @@ fn websocket_url(relay: &str) -> anyhow::Result<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -41,6 +41,7 @@ use tokio::{
 
 use crate::{
     approve,
+    conversation::Rendered,
     host::{self, Event},
     invite,
     sink::Sink,
@@ -57,6 +58,8 @@ pub(crate) struct AcpArgs {
     pub(crate) via: host::Via,
     pub(crate) mode: Mode,
     pub(crate) ttl: Duration,
+    /// Also a reviewer link (#19).
+    pub(crate) reviewer: bool,
     pub(crate) agent: Vec<OsString>,
 }
 
@@ -159,6 +162,9 @@ async fn serve(
         CONVERSATION_SIZE,
         label,
         View::Conversation,
+        host::Offer {
+            reviewers: args.reviewer,
+        },
     )
     .await?;
     let join_link = link.join_link.clone();
@@ -210,6 +216,7 @@ async fn serve(
         banner,
         about,
         host_link: link.host_link.clone(),
+        review_link: link.review_link.clone(),
         events: events_tx.clone(),
     });
     tokio::spawn(feed(proxy.conversation(), events_tx.clone()));
@@ -229,11 +236,16 @@ fn supervisor(surfaces: Vec<Arc<dyn Surface>>, page: Option<Arc<dyn Surface>>) -
     Supervisor::new(surfaces).with_companion(page)
 }
 
-async fn feed(mut updates: watch::Receiver<String>, events: mpsc::Sender<Event>) {
+/// The conversation to guests as it changes, with whether a turn runs, so
+/// the host tells reviewers waiting for a turn's end (#19).
+async fn feed(mut updates: watch::Receiver<Rendered>, events: mpsc::Sender<Event>) {
     loop {
-        let text = updates.borrow_and_update().clone();
-        if events.send(Event::Conversation(text)).await.is_err() || updates.changed().await.is_err()
-        {
+        let rendered = updates.borrow_and_update().clone();
+        let event = Event::Conversation {
+            idle: rendered.idle(),
+            text: rendered.text,
+        };
+        if events.send(event).await.is_err() || updates.changed().await.is_err() {
             return;
         }
     }

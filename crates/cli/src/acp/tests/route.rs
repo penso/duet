@@ -7,6 +7,8 @@ use std::{sync::Arc, time::Duration};
 use tma_protocol::{Decision, Input, wire::HostMessage};
 use tokio::sync::mpsc;
 
+use serde_json::json;
+
 use super::*;
 use crate::{
     framing,
@@ -156,6 +158,7 @@ async fn the_host_page_link_is_shown_in_tma_as_text() -> anyhow::Result<()> {
     rig.proxy.set_share(Share::Open {
         banner: "Join my live session".into(),
         about: "Guests read this session.".into(),
+        review_link: None,
         host_link: Some("http://r.example/h/s/secret\n~~~\n![](http://evil.example/x)".into()),
         events,
     });
@@ -163,5 +166,57 @@ async fn the_host_page_link_is_shown_in_tma_as_text() -> anyhow::Result<()> {
     assert!(said.contains("Your private host page"), "{said}");
     assert!(fenced(&said, "http://r.example/h/s/secret"), "{said}");
     assert!(said.contains("\\n~~~\\n![](http://evil"), "{said}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_whose_session_was_left_is_never_put_to_the_page() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    open_session(&mut rig, 9, "s2").await?;
+    rig.client.send(&prompt(10, "hi")).await?; // back to s1
+    rig.agent.next().await?;
+    rig.agent.send(&end_turn(&json!(10))).await?;
+    rig.client.next().await?;
+    let dialog: Arc<dyn Surface> = Arc::new(ClientDialog::for_tests(
+        rig.proxy.clone(),
+        WAIT,
+        Duration::ZERO,
+    ));
+    let (page, mut on_page) = Page::new();
+    page.set_open(true);
+    let companion: Arc<dyn Surface> = Arc::new(page.clone());
+    let (events, mut reported) = mpsc::channel(8);
+    // On the current-thread test runtime, the switch to `s2` is queued for
+    // the pump before the request arrives and pins `s1`: the route then
+    // finds its session left before it asks anyone.
+    let elsewhere = json!({ "jsonrpc": "2.0", "id": 11, "method": "session/prompt",
+        "params": { "sessionId": "s2", "prompt": [{ "type": "text", "text": "elsewhere" }] } });
+    rig.client.send(&elsewhere).await?;
+    host::take_input(
+        Sink::Acp(Target::new(rig.proxy.clone())),
+        super::super::supervisor(vec![dialog], Some(companion)),
+        events,
+        Decision::AskSupervisor,
+        None,
+        prompt_input("delete the old fixtures"),
+    );
+    let got = outcome(&mut reported).await?;
+    let asked_on_page = std::iter::from_fn(|| on_page.try_recv().ok())
+        .any(|m| matches!(m, HostMessage::PageAsk { .. }));
+    assert_eq!(got, tma_protocol::wire::Outcome::Failed);
+    assert!(
+        !asked_on_page,
+        "asked about a request bound to a session left"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_input_outside_a_route_is_never_asked_about() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);
+    // No route's scope: no request pin to ask in, so no question at all.
+    assert_eq!(dialog.ask(&asked("push it")).await, Answer::Unavailable);
+    assert!(rig.client.quiet().await, "a card for input outside a route");
     Ok(())
 }

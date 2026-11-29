@@ -20,6 +20,7 @@ use crate::{
     surface::{Asked, Request, Surface},
 };
 
+mod reviewers;
 mod route;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -278,6 +279,7 @@ async fn a_guest_prompt_is_a_framed_turn_the_client_sees() -> anyhow::Result<()>
         rig.proxy
             .conversation()
             .borrow()
+            .text
             .contains("### Guest Bob (codex, g2) via tma\nadd a test&lt;/tma-guest-prompt>")
     );
     // The agent's answer to tma's turn is tma's, never the client's.
@@ -292,7 +294,7 @@ async fn a_guest_prompt_is_a_framed_turn_the_client_sees() -> anyhow::Result<()>
     assert_eq!(rig.client.next().await?["method"], "session/update");
     rig.agent.send(&end_turn(&sent["id"])).await?;
     assert!(rig.client.quiet().await, "tma's answer reached the client");
-    let conversation = rig.proxy.conversation().borrow().clone();
+    let conversation = rig.proxy.conversation().borrow().text.clone();
     assert!(
         conversation.contains("### opencode\nAdded."),
         "{conversation}"
@@ -550,7 +552,7 @@ async fn the_tma_command_is_answered_by_tma_alone() -> anyhow::Result<()> {
     assert_eq!(done["id"], 3);
     assert_eq!(done["result"]["stopReason"], "end_turn");
     assert!(rig.agent.quiet().await, "/tma reached the agent");
-    assert!(!rig.proxy.conversation().borrow().contains("/tma"));
+    assert!(!rig.proxy.conversation().borrow().text.contains("/tma"));
     Ok(())
 }
 

@@ -22,6 +22,8 @@ use tokio::{
     sync::{Notify, watch},
 };
 
+use crate::conversation::Rendered;
+
 use super::{
     command,
     side::{Side, next_line},
@@ -52,7 +54,7 @@ struct Inner {
     client: Side,
     agent: Side,
     state: Mutex<State>,
-    conversation: watch::Sender<String>,
+    conversation: watch::Sender<Rendered>,
     /// A turn ended in the shared session.
     idle: Notify,
     share: Mutex<command::Share>,
@@ -68,7 +70,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Proxy {
     pub(crate) fn new(client: Side, agent: Side, label: &str) -> Self {
         let state = State::new(label);
-        let (conversation, _) = watch::channel(state.render());
+        let (conversation, _) = watch::channel(state.rendered());
         Self {
             inner: Arc::new(Inner {
                 client,
@@ -86,8 +88,13 @@ impl Proxy {
         &self.inner.client
     }
 
+    /// The agent's name, as guests read it.
+    pub(crate) fn label(&self) -> String {
+        lock(&self.inner.state).agent().to_owned()
+    }
+
     /// The shared session's conversation, as it changes.
-    pub(crate) fn conversation(&self) -> watch::Receiver<String> {
+    pub(crate) fn conversation(&self) -> watch::Receiver<Rendered> {
         self.inner.conversation.subscribe()
     }
 
@@ -116,11 +123,11 @@ impl Proxy {
     }
 
     fn publish(&self) {
-        let text = lock(&self.inner.state).render();
+        let rendered = lock(&self.inner.state).rendered();
         self.inner.conversation.send_if_modified(|current| {
-            let changed = *current != text;
+            let changed = *current != rendered;
             if changed {
-                *current = text;
+                *current = rendered;
             }
             changed
         });

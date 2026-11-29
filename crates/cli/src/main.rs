@@ -26,6 +26,7 @@ mod page;
 mod pane;
 mod pi;
 mod relay;
+mod reviews;
 mod share;
 mod sheprd;
 mod sink;
@@ -113,6 +114,10 @@ enum Command {
         /// How long the link stays valid, in minutes.
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
+        /// Also print a reviewer link: a guest joining through it reads and
+        /// posts review notes, and never types.
+        #[arg(long)]
+        reviewer: bool,
         #[command(flatten)]
         route: Route,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
@@ -132,6 +137,10 @@ enum Command {
         ttl_minutes: u64,
         #[command(flatten)]
         route: Route,
+        /// Also a reviewer link, shown by `/tma`: a guest joining through
+        /// it reads and posts review notes, and never types.
+        #[arg(long)]
+        reviewer: bool,
         /// The ACP agent command, such as `claude-code-acp` or
         /// `opencode acp`.
         #[arg(last = true, required = true)]
@@ -185,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Share {
             mode,
             ttl_minutes,
+            reviewer,
             route,
             agent,
         } => {
@@ -193,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,
+                reviewer,
                 agent,
             })
             .await?;
@@ -201,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Acp {
             mode,
             ttl_minutes,
+            reviewer,
             route,
             agent,
         } => {
@@ -209,6 +221,7 @@ async fn main() -> anyhow::Result<()> {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,
+                reviewer,
                 agent,
             })
             .await?;
