@@ -38,7 +38,7 @@ pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(110);
 
 /// Answers faster than this are not the person's, like keys pressed
 /// within this long of a question appearing in the approval bar.
-const HUMAN_DELAY: Duration = Duration::from_millis(600);
+pub(crate) const HUMAN_DELAY: Duration = Duration::from_millis(600);
 
 /// How many times a question is asked before fast answers mean the client
 /// answers by itself.

@@ -1,0 +1,252 @@
+//! `tma acp -- <agent>`: share any Agent Client Protocol session.
+//!
+//! An ACP client (Zed, Sheprd, ...) starts `tma acp` as its agent; tma
+//! starts the real agent and sits between them on stdio, passing every
+//! message through as it came. Guests read the shared session's
+//! conversation, rendered from the agent's `session/update` notifications
+//! like every other conversation source, and approved guest prompts reach
+//! the agent as `session/prompt` turns framed as a guest's.
+//!
+//! The person is asked in their client's own permission dialog
+//! (`session/request_permission`, see [`ask`]), and in a `tma approve`
+//! pane when the client runs in tmux or Herdr. `/tma` typed in the client
+//! shows the link and controls the share (see [`command`]).
+
+mod ask;
+mod command;
+mod proxy;
+mod side;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    ffi::OsString,
+    path::Path,
+    process::{ExitStatus, Stdio},
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+pub(crate) use proxy::{Proxy, Target};
+use tma_protocol::{
+    Mode,
+    wire::{TermSize, View},
+};
+use tokio::{
+    process::{Child, Command},
+    sync::{mpsc, watch},
+};
+
+use crate::{
+    approve,
+    conversation::Rendered,
+    host::{self, Event},
+    invite,
+    sink::Sink,
+    source,
+    surface::{ChannelSurface, Supervisor, Surface},
+};
+
+const CONVERSATION_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
+
+/// How long the agent has to exit once the client is gone.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+pub(crate) struct AcpArgs {
+    pub(crate) via: host::Via,
+    pub(crate) mode: Mode,
+    pub(crate) ttl: Duration,
+    /// Also a reviewer link (#19).
+    pub(crate) reviewer: bool,
+    pub(crate) agent: Vec<OsString>,
+}
+
+pub(crate) async fn run(args: AcpArgs) -> anyhow::Result<i32> {
+    let Some(program) = args.agent.first() else {
+        bail!("missing agent command");
+    };
+    let label = Path::new(program).file_name().map_or_else(
+        || "agent".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let mut child = Command::new(program)
+        .args(&args.agent[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("could not start {label}"))?;
+    let agent_in = child.stdin.take().context("no stdin for the agent")?;
+    let agent_out = child.stdout.take().context("no stdout for the agent")?;
+    // One prefix per side: the agent sees the ids of tma's turns, so it
+    // must never learn those of tma's questions to the person.
+    let proxy = Proxy::new(
+        side::Side::new(tokio::io::stdout(), &side::random_prefix()?),
+        side::Side::new(agent_in, &side::random_prefix()?),
+        &label,
+    );
+    let mut from_client = tokio::spawn({
+        let proxy = proxy.clone();
+        async move { proxy.pump_client(tokio::io::stdin()).await }
+    });
+    let mut from_agent = tokio::spawn({
+        let proxy = proxy.clone();
+        async move { proxy.pump_agent(agent_out).await }
+    });
+    let (events_tx, events_rx) = mpsc::channel(256);
+    tokio::spawn(share(args, label, proxy, events_tx.clone(), events_rx));
+
+    let status = tokio::select! {
+        status = child.wait() => status?,
+        // The client is gone and the agent's input closed, or nothing more
+        // can be read from the agent: either way the session is over.
+        _ = &mut from_client => {
+            end(&mut child).await?
+        },
+        _ = &mut from_agent => {
+            end(&mut child).await?
+        },
+    };
+    let _ = events_tx.send(Event::Stop).await;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// The agent's exit, given `EXIT_GRACE` to come before it is killed.
+async fn end(child: &mut Child) -> std::io::Result<ExitStatus> {
+    match tokio::time::timeout(EXIT_GRACE, child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            child.kill().await?;
+            child.wait().await
+        },
+    }
+}
+
+/// Open the share and serve it until it ends. The proxy goes on either
+/// way: a share that cannot start never breaks the client's agent.
+async fn share(
+    args: AcpArgs,
+    label: String,
+    proxy: Proxy,
+    events_tx: mpsc::Sender<Event>,
+    events_rx: mpsc::Receiver<Event>,
+) {
+    let result = serve(&args, &label, &proxy, events_tx, events_rx).await;
+    let share = match result {
+        Ok(()) => command::Share::Ended,
+        Err(error) => {
+            // Partly the relay's words: never raw on the client's log.
+            let error = format!("{error:#}");
+            let shown = host::printable(&error, command::ERROR_CHARS);
+            eprintln!("tma: the share could not start: {shown}");
+            command::Share::Failed(error)
+        },
+    };
+    proxy.set_share(share);
+}
+
+async fn serve(
+    args: &AcpArgs,
+    label: &str,
+    proxy: &Proxy,
+    events_tx: mpsc::Sender<Event>,
+    events_rx: mpsc::Receiver<Event>,
+) -> anyhow::Result<()> {
+    let link = host::open(
+        &args.via,
+        args.mode,
+        args.ttl,
+        CONVERSATION_SIZE,
+        label,
+        View::Conversation,
+        host::Offer {
+            reviewers: args.reviewer,
+        },
+    )
+    .await?;
+    let join_link = link.join_link.clone();
+    let banner = invite::banner(label, args.mode, args.ttl, &join_link);
+    // The agent's stderr is the client's log: no link there, neither the
+    // join link nor the host page's (#17), both secrets.
+    eprintln!(
+        "tma: sharing `{label}` ({}); type /tma in your client for the link",
+        args.mode
+    );
+
+    // The client's own dialog first, where the person already is; then an
+    // approve pane when the client runs in tmux or Herdr.
+    let mut surfaces: Vec<Arc<dyn Surface>> = vec![Arc::new(ask::ClientDialog::new(proxy.clone()))];
+    let mut about = "Guests read this session's conversation; approved guest prompts are sent to \
+                     the agent as prompts of this session, framed as a guest's. You are asked in \
+                     this client's permission dialog"
+        .to_owned();
+    if let Some(found) = source::person_pane(None).await {
+        let (questions_tx, questions_rx) = mpsc::channel(16);
+        let (notes_tx, notes_rx) = mpsc::channel(16);
+        let live = Arc::new(AtomicBool::new(false));
+        let socket = approve::private_socket_path()?;
+        tokio::spawn(approve::serve(
+            socket.clone(),
+            join_link.clone(),
+            questions_rx,
+            notes_rx,
+            events_tx.clone(),
+            live.clone(),
+        ));
+        let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+        let approver = [
+            exe,
+            "approve".into(),
+            "--socket".into(),
+            socket.to_string_lossy().into_owned(),
+        ];
+        found.pane.split_below(&approver).await?;
+        surfaces.push(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)));
+        about.push_str(", or in the tma approve pane below");
+    }
+    let page = link.page_surface();
+    if page.is_some() {
+        about.push_str(", and on your private host page while it is open");
+    }
+    about.push('.');
+    proxy.set_share(command::Share::Open {
+        banner,
+        about,
+        host_link: link.host_link.clone(),
+        review_link: link.review_link.clone(),
+        events: events_tx.clone(),
+    });
+    tokio::spawn(feed(proxy.conversation(), events_tx.clone()));
+    link.run(
+        events_rx,
+        events_tx,
+        Sink::Acp(Target::new(proxy.clone())),
+        supervisor(surfaces, page),
+    )
+    .await
+}
+
+/// The surfaces, and the host page asked alongside the first that can ask
+/// (#17), as `tma share` does: whichever answers first counts. The page
+/// never grants bypass (`Page::can_ask`).
+fn supervisor(surfaces: Vec<Arc<dyn Surface>>, page: Option<Arc<dyn Surface>>) -> Supervisor {
+    Supervisor::new(surfaces).with_companion(page)
+}
+
+/// The conversation to guests as it changes, with whether a turn runs, so
+/// the host tells reviewers waiting for a turn's end (#19).
+async fn feed(mut updates: watch::Receiver<Rendered>, events: mpsc::Sender<Event>) {
+    loop {
+        let rendered = updates.borrow_and_update().clone();
+        let event = Event::Conversation {
+            idle: rendered.idle(),
+            text: rendered.text,
+        };
+        if events.send(event).await.is_err() || updates.changed().await.is_err() {
+            return;
+        }
+    }
+}

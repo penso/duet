@@ -85,7 +85,9 @@ impl Conn {
     pub(crate) async fn close(&mut self) {
         match self {
             Self::Relay(socket) => {
-                let _ = socket.close(None).await;
+                // The WebSocket's own close, which sends a close frame, not
+                // `SinkExt::close` on the box.
+                let _ = (**socket).close(None).await;
             },
             Self::Local { session, .. } => session.end(),
         }
