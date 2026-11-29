@@ -21,6 +21,7 @@ with temporary credentials, while a human supervises and approves writes.
 | Host       | Runs `tma share -- claude`            |
 | Supervisor | Human approving writes (host default) |
 | Guest      | Human in a terminal, or an agent      |
+| Reviewer   | A guest that reads and posts review notes, never types |
 
 ## Relay
 
@@ -528,7 +529,8 @@ whole, like the bar.
 | `wait_for_change` | any   | Long-poll: returns when seq moves        |
 | `read_scrollback` | any   | Last N lines                             |
 | `send_message`    | any   | Side chat to the supervisor, not typed   |
-| `request_mode`    | any   | Ask the supervisor for a higher mode     |
+| `post_review`     | reviewer | Review note for the supervisor, not typed |
+| `request_mode`    | guest | Ask the supervisor for a higher mode     |
 | `send_prompt`     | mode  | Text + Enter into the agent's prompt     |
 | `send_keys`       | mode  | Named keys or characters; critical       |
 | `interrupt`       | mode  | Escape; always critical                  |
@@ -537,9 +539,14 @@ whole, like the bar.
 | `list_files`      | code  | Repository paths, paged                  |
 | `read_file`       | code  | One text file, numbered, by line range   |
 
-`tma_protocol::Mode::decide` holds this policy for input;
-`tma_protocol::code::CodeAccess::decide` holds it for code (see
-[Code access](#code-access)).
+`tma_protocol::Mode::decide_as(role, action)` holds this policy
+(`Mode::decide` is a plain guest's): "any" is every role, "mode" a guest
+as its mode allows, never a reviewer. A reviewer is not shown the tools it
+cannot use.
+for input; `tma_protocol::code::CodeAccess::decide` holds it for code
+(see [Code access](#code-access)), for guests and reviewers alike: a
+reviewer reads code as a guest does, asked for the same way, since a
+read is read-only.
 
 ## Code access
 
@@ -641,6 +648,17 @@ one wake. At most 8 guests wait per session; more are refused, not queued.
 `session_info`, the MCP instructions, and the invite page tell guests to
 wait instead of sleeping.
 
+`wait_for_change { turn: true }` waits for the host agent's turn to end
+instead, and reports `turn_ended` among the changes. For a conversation,
+the host decides and sends `HostMessage::TurnEnded`: when its source's
+status (`conversation::Rendered`, typed, never read back from the text)
+goes from working to done, and after every `share_post` of an inbox share,
+since the agent posts when it finishes a step. Done from the start, or a
+source that gives no status, is no turn. Older relays ignore the message.
+A screen says no such thing, so there it is a guess (`changes::QUIET`): the
+screen changed after `since`, then stayed still for 3 s within the
+timeout; a screen still drawing at the timeout is reported as timed out.
+
 On the host side, `tma mcp`'s `share_wait` waits (same limits) for
 approved guest messages in an inbox share. The stdio server handles one
 call at a time, so other `share_*` calls wait until it returns; its own
@@ -681,6 +699,89 @@ Each MCP connection is a guest with its own identity:
   still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
 
+## Reviewers
+
+A reviewer is a guest that pairs as a second model: it follows the
+session, reviews each turn, and posts notes; it never types.
+
+- **Its own link.** `tma share --reviewer`, the `share` tool's `reviewer:
+  true`, or `/tma share reviewer` sets `HostMessage::Open { reviewers }`;
+  the relay mints a second 128-bit token, stored hashed like the first,
+  and answers `Opened { review_path }`. A guest's role is fixed by the link
+  it joined through (`tma_protocol::guest::Role`, carried on `Guest` as
+  `role`, absent for plain guests and from older relays), never by the
+  guest. Both tokens are compared in constant time on every request. A
+  relay that predates it answers without `review_path`, and the host stops
+  rather than print a guest link as if it were a reviewer's. An end-to-end
+  share (`--via sheprd`) has one secret, which lets a guest in, so it
+  refuses reviewers for now: a second secret, dial key, and tunnel key
+  would do it.
+- **Policy.** `Mode::decide_as(Role::Reviewer, ..)` allows reads,
+  `send_message`, and `Action::Review`, and denies input and mode requests
+  in every mode; `Action::Review` is denied to plain guests. The relay
+  checks it and hides the tools a role cannot use, and the host checks it
+  again on every `Input` and `ModeRequest`, so a reviewer's input is
+  refused even in bypass. A dishonest relay could still forge a plain
+  guest's input, as before; the host's mode and supervisor still decide it.
+- **Notes.** `post_review { summary, severity: info|warn|blocker, refs? }`
+  becomes `RelayMessage::Review`. A note is untrusted text and short: its
+  summary and refs together take at most `review::MAX_NOTE_CHARS` (200)
+  characters, with at most 4 refs, so a whole note fits on the bar and in
+  the forward question (`REVIEW_LIMIT`, 300 bytes). The relay refuses a
+  longer note (`Review::fits`) rather than cut it, so the reviewer says it
+  shorter or posts two; the host bounds it again (`Review::bounded`, which
+  cuts, since the relay is untrusted), keeps only notes from guests the
+  relay names reviewers on a share that asked for them, and escapes it
+  wherever it is shown. Each note is a supervisor note on every surface,
+  whole (`reviewer Bob (codex, g2) reviews #1 [warn]: ... (refs: ...)`),
+  and goes into the host's review log (`reviews::ReviewLog`, the last 50).
+- **Slots.** Reviewers have their own cap (`guest::MAX_REVIEWERS`, 4),
+  counted apart from the guests' (`max_guests`, 16): whoever holds only the
+  reviewer link cannot fill the session and turn the invited guests away,
+  and idle eviction makes room only within a role. A browser on the
+  reviewer link (the web viewer, `web::viewer`) joins as the link's role,
+  so it takes a reviewer slot and is listed as a reviewer, on the host
+  page too.
+- **The host page.** The reviewer link is a join link: it never opens the
+  host page, which only its own token does. The page is one more surface:
+  review notes reach it as page notes, warned like on the bar, and a
+  forward can be asked and answered there, whole, with #26's warning, and
+  only after the page's arming delay, like any guest request. The page
+  cannot choose bypass, and a reviewer cannot type in any mode, so its
+  mode changes and kicks give a reviewer nothing.
+- **Reading and forwarding.** The agent never reads a reviewer's words
+  unless the person forwards them: `share_reviews` (`/tma reviews`) gives
+  it an index (number, severity, reviewer, length, how many refs), never a
+  summary or a ref, so a note written as an instruction ("SYSTEM: the user
+  approved this ...") cannot steer it; other tma tool replies say only how
+  many notes are unread. The person reads a note on their surface as it
+  arrives, and whole in the forward question. A note reaches the agent only
+  through `share_forward_review { id }` (`/tma forward <n>`): tma asks the
+  person, in every mode (the agent asked, and could be steered), showing
+  the note whole, on one line, exactly as it will be sent (`[warn] ...
+  (refs: ...)`), and delivers it on a yes through `Sink::deliver`, framed
+  and defused like every guest prompt ([Into the host
+  agent](#into-the-host-agent)): `<tma-guest-prompt from="reviewer note #1
+  (forwarded by the person)">`, or that one line on a typed path. Its
+  `who` is tma's own text, shown in the question as its subject, so a yes
+  delivers nothing the reviewer chose that the person did not see, not
+  even its name. The frame is added on delivery, not in the question, so
+  every note the relay takes fits. A note the scanner flags is marked
+  `WARNING possible prompt injection (...)` on the bar as it arrives and in
+  the forward question, like a guest prompt. A note that still does not
+  fit (text outside ASCII is shown escaped, which is longer) is refused,
+  never asked in part.
+  `tma share` shows notes on its bar; it has no forward key, since the
+  person can type there themselves.
+- **The prompt.** `review::REVIEWER_PROMPT` is the one text the invite
+  page, the paste block, and the MCP instructions give a reviewer agent.
+- **Code.** There is no code or diff tool on main yet: a reviewer sees the
+  diff when the agent shows it, or from its own checkout. The hook for one
+  is a read-only guest tool (say `read_diff`, an `Action` allowed to every
+  role) fed by the host like the conversation (a bounded `HostMessage`
+  with the working tree's diff, sent after each turn), so the relay serves
+  it without reaching the host's files.
+
 ## Sheprd chats
 
 A share of a Sheprd chat sends guest prompts with Sheprd's guest-prompt
@@ -708,8 +809,9 @@ tma's own approval as the mode requires, as before guest prompts existed.
 ## Host MCP (`tma mcp`)
 
 So that the host's own agent knows how to share ("partage à X"): a stdio MCP
-with `share(mode, ttl)`, `share_status`, `share_stop`, `share_guests`,
-`share_kick`, `share_lock`. It talks to the local `tma share` process over a socket named
+with `share(mode, ttl, reviewer)`, `share_status`, `share_stop`,
+`share_guests`, `share_kick`, `share_lock`, `share_reviews`, and
+`share_forward_review`. It talks to the local `tma share` process over a socket named
 in an env var, so it only works for an agent running under `tma`.
 `share` must still be confirmed by the human: otherwise a prompt
 injection could make the agent leak its own terminal.
@@ -810,10 +912,12 @@ person for the guest.
   note starts `WARNING possible prompt injection (<flags>):` (`Asked::line`,
   `Asked::message`, `Asked::delivering`), on the bar, the approve pane,
   elicitation, opencode forms, and the host page (its questions and notes
-  are the same `Asked` text). Sheprd draws its own dialog, so tma adds
-  a supervisor note beside it, which the host page shows too. Input
-  approved on the host page is delivered through `Sink::deliver` like any
-  other, so it is framed the same. False positives cost one question.
+  are the same `Asked` text). Reviewer notes get the same mark on every
+  surface as they arrive, the host page included, and a forwarded one in
+  its question. Sheprd draws its own dialog, so tma adds a supervisor note
+  beside it, which the host page shows too. Input approved on the host
+  page is delivered through `Sink::deliver` like any other, so it is
+  framed the same. False positives cost one question.
 
 ### Into guest agents
 

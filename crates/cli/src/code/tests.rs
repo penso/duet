@@ -213,6 +213,7 @@ fn guest(id: &str) -> Guest {
         id: id.into(),
         name: "Bob".into(),
         client: "codex".into(),
+        role: tma_protocol::guest::Role::Guest,
     }
 }
 
@@ -577,5 +578,40 @@ async fn the_host_page_can_answer_a_code_question() -> TestResult {
         "the page's yes did not let the read through"
     );
     assert_eq!(code.answers().get("g1"), Some(&true), "the yes holds");
+    Ok(())
+}
+
+/// A reviewer's first read asks the person like a guest's, named as a
+/// reviewer, and the answer holds for it alone.
+#[tokio::test]
+async fn reviewers_are_asked_as_reviewers() -> TestResult {
+    let fixture = fixture("reviewer")?;
+    let code = Arc::new(Code::new(CodeAccess::Ask, &fixture.root).await);
+    let (surface, mut questions, _notes, _live) = live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let kicked = Kicked::default();
+    let reviewer = Guest {
+        role: tma_protocol::guest::Role::Reviewer,
+        ..guest("r1")
+    };
+    let read = tokio::spawn({
+        let (code, supervisor, kicked) = (code.clone(), supervisor.clone(), kicked.clone());
+        async move {
+            code.serve(&reviewer, read_lib(), &supervisor, &kicked)
+                .await
+        }
+    });
+    let question = questions.recv().await.ok_or("not asked")?;
+    assert!(
+        question
+            .text
+            .starts_with("reviewer Bob (codex, r1) wants to read this repo's code"),
+        "{}",
+        question.text
+    );
+    let _ = question.reply.send(Answer::Once);
+    assert!(is_ok(&read.await?));
+    assert_eq!(code.answers().get("r1"), Some(&true));
+    assert_eq!(code.answers().get("g1"), None, "no other guest is let in");
     Ok(())
 }

@@ -6,8 +6,8 @@
  * pi has no MCP elicitation, so this extension runs `tma mcp` as its own
  * child and is its MCP client:
  *
- * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask]`,
- *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit`, and the same
+ * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer]`,
+ *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit|reviews|forward <n>`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
  *   tma as it changes (no reasoning);
@@ -68,7 +68,7 @@ function guestPrompt(text: string): { name: string; text: string } | undefined {
 }
 
 const MODES = ["read-only", "ask", "auto", "bypass"];
-const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit"];
+const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit", "reviews", "forward"];
 
 type Json = any;
 
@@ -375,7 +375,7 @@ export default function (pi: ExtensionAPI) {
 		// Always ask: `shared` is only this extension's view, and a share can
 		// end without it knowing (the link expired, the relay closed it).
 		if (name === "share" && fromModel) {
-			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}, code ${args.code ?? "ask"}`;
+			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}, code ${args.code ?? "ask"}${args.reviewer ? ", with a reviewer link" : ""}`;
 			const allowed = await ask(
 				ctx,
 				"tma: share this session?",
@@ -406,6 +406,7 @@ export default function (pi: ExtensionAPI) {
 					else if (/^\d+$/.test(word)) share.ttl_minutes = Number(word);
 					else if (word === "relay" || word === "sheprd") share.via = word;
 					else if (/^code:(off|ask)$/.test(word)) share.code = word.slice(5);
+					else if (word === "reviewer") share.reviewer = true;
 					else return `unknown share option \`${word}\``;
 				}
 				return { name: "share", args: share };
@@ -414,7 +415,12 @@ export default function (pi: ExtensionAPI) {
 			case "stop":
 			case "guests":
 			case "audit":
+			case "reviews":
 				return { name: `share_${command}`, args: {} };
+			case "forward":
+				return /^\d+$/.test(rest[0] ?? "")
+					? { name: "share_forward_review", args: { id: Number(rest[0]) } }
+					: "say which note: /tma forward <number from /tma reviews>";
 			case "kick":
 				return rest.length ? { name: "share_kick", args: { guest: rest.join(" ") } } : "say which guest: /tma kick <name or id>";
 			case "lock":
@@ -427,10 +433,10 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] | status | stop | guests | kick <guest> | lock | unlock | audit";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] | status | stop | guests | kick <guest> | lock | unlock | audit | reviews | forward <n>";
 
 	pi.registerCommand("tma", {
-		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit",
+		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit, reviews",
 		getArgumentCompletions: (prefix: string) => {
 			const items = COMMANDS.filter((c) => c.startsWith(prefix)).map((c) => ({ value: c, label: c }));
 			return items.length ? items : null;

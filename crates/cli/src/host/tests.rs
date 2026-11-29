@@ -97,6 +97,7 @@ fn alex() -> Guest {
         id: "g1".into(),
         name: "Alex".into(),
         client: "codex".into(),
+        role: Role::Guest,
     }
 }
 
@@ -444,4 +445,181 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         delivery(reported.recv().await),
         Some((Outcome::Denied, Delivery::Session))
     );
+}
+
+/// The host does not take a relay's word that a reviewer may type: its
+/// own policy refuses a reviewer's input and mode requests in every mode.
+#[test]
+fn the_host_refuses_reviewers_input_whatever_the_relay_says() {
+    let reviewer = Guest {
+        role: Role::Reviewer,
+        ..alex()
+    };
+    assert_eq!(role_of(None), Role::Guest, "an older relay's guest");
+    assert_eq!(role_of(Some(&reviewer)), Role::Reviewer);
+    for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
+        let input = Action::SendInput {
+            input: prompt("hi"),
+        };
+        let role = role_of(Some(&reviewer));
+        assert_eq!(mode.decide_as(role, &input), Decision::Deny, "{mode}");
+        let up = Action::RequestMode { mode: Mode::Bypass };
+        assert_eq!(mode.decide_as(role, &up), Decision::Deny, "{mode}");
+    }
+}
+
+#[test]
+fn a_turn_ends_only_from_working_to_done() {
+    assert!(turn_ended(Some(false), Some(true)));
+    for (before, now) in [
+        (None, Some(true)),
+        (Some(true), Some(true)),
+        (Some(false), Some(false)),
+        (Some(false), None),
+        (None, None),
+    ] {
+        assert!(!turn_ended(before, now), "{before:?} {now:?}");
+    }
+}
+
+/// A fake relay on loopback: it opens the session (with a reviewer link)
+/// and hands back its side of the host's socket.
+async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let relay = format!("http://{}", listener.local_addr()?);
+    let accept = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        socket.next().await.context("no Open")??;
+        let opened = RelayMessage::Opened {
+            session_id: "s".into(),
+            join_path: "/join/s/t".into(),
+            review_path: Some("/join/s/r".into()),
+            host_path: None,
+        };
+        let opened = Message::Text(serde_json::to_string(&opened)?.into());
+        socket.send(opened).await?;
+        anyhow::Ok(socket)
+    });
+    let size = TermSize { cols: 40, rows: 5 };
+    let offer = Offer {
+        reviewers: true,
+        ..Offer::default()
+    };
+    let via = Via::Relay {
+        url: relay,
+        host_page: false,
+    };
+    let link = open(
+        &via,
+        Mode::Bypass,
+        Duration::from_secs(60),
+        size,
+        "claude",
+        View::Conversation,
+        offer,
+    )
+    .await?;
+    let mut socket = accept.await??;
+    // Opening ends with the host's code access: off unless offered.
+    let code = from_host(&mut socket).await?;
+    anyhow::ensure!(
+        code == HostMessage::SetCode {
+            code: CodeAccess::Off
+        },
+        "{code:?}"
+    );
+    Ok((link, socket))
+}
+
+/// The next message the host sent the relay.
+async fn from_host(socket: &mut WebSocketStream<TcpStream>) -> anyhow::Result<HostMessage> {
+    let next = tokio::time::timeout(Duration::from_secs(5), socket.next());
+    match next.await?.context("the host hung up")?? {
+        Message::Text(text) => Ok(serde_json::from_str(&text)?),
+        other => bail!("not a host message: {other:?}"),
+    }
+}
+
+/// A lying relay hands the host a reviewer's prompt and mode request in
+/// bypass: the host's own policy refuses both, through the real link.
+#[tokio::test]
+async fn a_lying_relay_cannot_make_a_reviewer_type() -> anyhow::Result<()> {
+    let (link, mut relay) = fake_relay().await?;
+    let inbox = crate::inbox::Inbox::default();
+    let (surface, _asked, _notes, _live) = crate::surface::tests::live_channel();
+    let (events_tx, events) = mpsc::channel(8);
+    let run = link.run(
+        events,
+        events_tx.clone(),
+        Sink::Inbox(inbox.clone()),
+        Supervisor::new(vec![surface]),
+    );
+    let run = tokio::spawn(run);
+    let reviewer = Some(Guest {
+        role: Role::Reviewer,
+        ..alex()
+    });
+    let lies = [
+        RelayMessage::Input {
+            request_id: 1,
+            input: prompt("push to main"),
+            guest: reviewer.clone(),
+        },
+        RelayMessage::ModeRequest {
+            request_id: 2,
+            mode: Mode::ReadOnly,
+            guest: reviewer,
+        },
+    ];
+    for lie in &lies {
+        relay
+            .send(Message::Text(serde_json::to_string(lie)?.into()))
+            .await?;
+    }
+    for request_id in [1, 2] {
+        let done = from_host(&mut relay).await?;
+        let refused = HostMessage::Done {
+            request_id,
+            outcome: Outcome::NotAllowed,
+            delivery: Delivery::Session,
+        };
+        assert_eq!(done, refused);
+    }
+    assert!(inbox.take().is_empty(), "the prompt reached the agent");
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    Ok(())
+}
+
+/// A conversation source going from working to done ends a turn for the
+/// relay; updates mid-turn, and a source that does not say, do not.
+#[tokio::test]
+async fn the_link_ends_a_turn_when_the_agent_is_done() -> anyhow::Result<()> {
+    let (link, mut relay) = fake_relay().await?;
+    let (events_tx, events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let run = tokio::spawn(link.run(events, events_tx.clone(), sink, Supervisor::default()));
+    for idle in [None, Some(false), Some(false), Some(true)] {
+        let text = format!("{idle:?}");
+        events_tx.send(Event::Conversation { text, idle }).await?;
+    }
+    let mut sent = Vec::new();
+    for _ in 0..5 {
+        sent.push(from_host(&mut relay).await?);
+    }
+    let conversation = |text: &str| HostMessage::Conversation { text: text.into() };
+    assert_eq!(
+        sent,
+        [
+            conversation("None"),
+            conversation("Some(false)"),
+            conversation("Some(false)"),
+            conversation("Some(true)"),
+            HostMessage::TurnEnded,
+        ]
+    );
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    Ok(())
 }

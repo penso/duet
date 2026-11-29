@@ -26,6 +26,7 @@ mod page;
 mod pane;
 mod pi;
 mod relay;
+mod reviews;
 mod share;
 mod sheprd;
 mod sink;
@@ -117,6 +118,10 @@ enum Command {
         /// off, ask (you are asked on each guest's first read), or on.
         #[arg(long, default_value = "ask")]
         code: CodeAccess,
+        /// Also print a reviewer link: a guest joining through it reads and
+        /// posts review notes, and never types.
+        #[arg(long)]
+        reviewer: bool,
         #[command(flatten)]
         route: Route,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
@@ -172,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
             mode,
             ttl_minutes,
             code,
+            reviewer,
             route,
             agent,
         } => {
@@ -181,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 ttl,
                 code,
+                reviewer,
                 agent,
             })
             .await?;

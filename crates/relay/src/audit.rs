@@ -110,6 +110,7 @@ mod tests {
             id: id.into(),
             name: "Alex".into(),
             client: "claude-code".into(),
+            role: tma_protocol::guest::Role::Guest,
         }
     }
 
@@ -177,10 +178,14 @@ mod tests {
 
     #[test]
     fn every_guest_tool_is_audited_by_name() {
-        let tools = crate::tools::list();
+        let roles = [
+            tma_protocol::guest::Role::Guest,
+            tma_protocol::guest::Role::Reviewer,
+        ];
+        let tools: Vec<_> = roles.into_iter().map(crate::tools::list).collect();
         let names: Vec<&str> = tools
-            .as_array()
-            .into_iter()
+            .iter()
+            .filter_map(|tools| tools.as_array())
             .flatten()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
