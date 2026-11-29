@@ -67,6 +67,10 @@ pub(crate) fn summary(session: &SharedSession) -> Summary {
 /// Guests connected at once, per session, unless the relay says otherwise.
 pub(crate) const MAX_GUESTS: usize = 16;
 
+/// Reviewers connected at once, per session, counted apart from guests: a
+/// reviewer link, the lower-trust one, can never fill the guests' slots.
+pub(crate) const MAX_REVIEWERS: usize = 4;
+
 /// A full session makes room by dropping a guest idle at least this long.
 const EVICT_IDLE: Duration = Duration::from_secs(5 * 60);
 
@@ -134,10 +138,14 @@ impl Guests {
         if self.locked {
             return Err(JoinError::Locked);
         }
-        if self.entries.len() >= self.max {
-            self.evict_idle();
+        let max = match role {
+            Role::Guest => self.max,
+            Role::Reviewer => MAX_REVIEWERS,
+        };
+        if self.count(role) >= max {
+            self.evict_idle(role);
         }
-        if self.entries.len() >= self.max {
+        if self.count(role) >= max {
             return Err(JoinError::Full);
         }
         let token = random_hex(16).map_err(|_| JoinError::Token)?;
@@ -157,12 +165,22 @@ impl Guests {
         Ok((guest, token))
     }
 
-    fn evict_idle(&mut self) {
+    /// Connected with `role`.
+    fn count(&self, role: Role) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.role == role)
+            .count()
+    }
+
+    /// Drop the longest idle entry with `role`, if one is idle enough.
+    fn evict_idle(&mut self, role: Role) {
         let now = Instant::now();
         let oldest = self
             .entries
             .iter()
             .enumerate()
+            .filter(|(_, entry)| entry.role == role)
             .filter(|(_, entry)| now.duration_since(entry.seen) >= EVICT_IDLE)
             .min_by_key(|(_, entry)| entry.seen)
             .map(|(index, _)| index);
@@ -264,6 +282,22 @@ mod tests {
             "g17",
             "ids are never reused"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reviewers_never_take_the_guests_slots() -> Result<(), JoinError> {
+        let mut guests = Guests::with_max(2);
+        for _ in 0..MAX_REVIEWERS {
+            guests.join("x", Role::Reviewer)?;
+        }
+        assert_eq!(
+            guests.join("x", Role::Reviewer).err(),
+            Some(JoinError::Full)
+        );
+        guests.join("x", Role::Guest)?;
+        guests.join("x", Role::Guest)?;
+        assert_eq!(guests.join("x", Role::Guest).err(), Some(JoinError::Full));
         Ok(())
     }
 }

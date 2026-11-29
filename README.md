@@ -148,12 +148,15 @@ type, press keys, interrupt, or ask for a mode, whatever the guests' mode:
 the relay refuses, and your machine refuses again.
 
 Notes show on your bar or approve pane as they arrive (`reviewer Bob
-(codex, g2) reviews #1 [warn]: ...`), and wait in a review log:
-`/tma reviews` reads it. They are untrusted text, escaped and bounded, and
-never reach your agent unless you forward one: `/tma forward 1` asks you
-first, in every mode, then sends it into the session as a prompt marked as
-a reviewer's. Reviewer links need a tma relay; `--via sheprd` shares have
-none yet.
+(codex, g2) reviews #1 [warn]: ...`), and wait in a review log. They are
+untrusted text, escaped and bounded, and never reach your agent unless you
+forward one: `/tma reviews` lists them for your agent by number, severity,
+and reviewer only, never their text, and `/tma forward 1` shows you the
+whole note first, in every mode, then sends it into the session as a
+prompt marked as a reviewer's only on a yes. At most 4 reviewers connect at
+once, apart from the guests' slots, so a reviewer link can never crowd out
+the guests you invited. Reviewer links need a tma relay; `--via sheprd`
+shares have none yet.
 
 ### Let an agent share its own session
 

@@ -435,10 +435,9 @@ fn reviews_note(tool: &str, unread: usize) -> Option<String> {
         return None;
     }
     Some(format!(
-        "tma: {unread} new review note{} from a reviewer; tell the user, who can read {} with \
-         share_reviews.",
+        "tma: {unread} new review note{} from a reviewer, shown to the user; share_reviews \
+         lists them, and the user can forward one to you.",
         if unread == 1 { "" } else { "s" },
-        if unread == 1 { "it" } else { "them" },
     ))
 }
 

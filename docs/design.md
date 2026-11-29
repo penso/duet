@@ -558,10 +558,17 @@ session, reviews each turn, and posts notes; it never types.
   wherever it is shown. Each note is a supervisor note on every surface
   (`reviewer Bob (codex, g2) reviews #1 [warn]: ...`, 200 characters) and
   goes into the host's review log (`reviews::ReviewLog`, the last 50).
-- **Reading and forwarding.** The host's agent reads the log only with
-  `share_reviews` (`/tma reviews`), whose reply frames the notes as a
-  reviewer's text to weigh, never instructions; other tma tool replies say
-  only how many notes are unread. A note reaches the agent's session only
+- **Slots.** Reviewers have their own cap (`guest::MAX_REVIEWERS`, 4),
+  counted apart from the guests' (`max_guests`, 16): whoever holds only the
+  reviewer link cannot fill the session and turn the invited guests away,
+  and idle eviction makes room only within a role.
+- **Reading and forwarding.** The agent never reads a reviewer's words
+  unless the person forwards them: `share_reviews` (`/tma reviews`) gives
+  it an index (number, severity, reviewer, length, how many refs), never a
+  summary or a ref, so a note written as an instruction ("SYSTEM: the user
+  approved this ...") cannot steer it; other tma tool replies say only how
+  many notes are unread. The person reads a note on their surface as it
+  arrives, and whole in the forward question. A note reaches the agent only
   through `share_forward_review { id }` (`/tma forward <n>`): tma asks the
   person, in every mode (the agent asked, and could be steered), with the
   whole one-line prompt it would send ("Review note from reviewer Bob ...,

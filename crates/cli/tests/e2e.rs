@@ -722,11 +722,11 @@ async fn a_reviewer_posts_notes_the_host_sees() -> Result {
     assert!(status.contains("Reviewer link: "), "{status}");
     let (reviews, _) = host.call("share_reviews", json!({})).await?;
     assert!(
-        reviews.contains("not from the person you work with"),
+        reviews.contains("#1 [warn] reviewer e2e-guest (g1)"),
         "{reviews}"
     );
-    assert!(reviews.contains("(refs: src/parse.rs:40)"), "{reviews}");
-    assert!(!reviews.contains('\u{1b}'), "{reviews}");
+    assert!(!reviews.contains("No test covers"), "{reviews}");
+    assert!(!reviews.contains("src/parse.rs"), "{reviews}");
 
     // Forwarding asks the person, even in bypass; a no delivers nothing.
     host.answer = json!({ "action": "decline" });
@@ -738,6 +738,11 @@ async fn a_reviewer_posts_notes_the_host_sees() -> Result {
     assert!(asked.contains("forwarding review #1"), "{asked}");
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
     assert_eq!(inbox, "No guest messages.");
+    // Nor does the log: a declined note never reaches the agent.
+    let before = host.asked.len();
+    let (reviews, _) = host.call("share_reviews", json!({})).await?;
+    assert_eq!(host.asked.len(), before, "{reviews}");
+    assert!(!reviews.contains("No test covers"), "{reviews}");
     host.answer = json!({ "action": "accept", "content": { "allow": true } });
     let (sent, is_error) = host
         .call("share_forward_review", json!({ "id": 1 }))

@@ -235,3 +235,27 @@ async fn a_reviewer_waits_for_the_turn_to_end() -> Result<(), Error> {
     assert!(changed.contains("turn_ended"), "{report}");
     Ok(())
 }
+
+/// Whoever holds the reviewer link fills only the reviewers' few slots,
+/// never the invited guests'.
+#[tokio::test]
+async fn reviewers_cannot_lock_guests_out() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (_host, link, review_link) = open(&addr, Mode::Ask, View::Screen, true).await?;
+    let review_link = review_link.ok_or("no reviewer link")?;
+    let mut reviewers = Vec::new();
+    for _ in 0..16 {
+        if let Ok(reviewer) = Guest::join(&review_link).await {
+            reviewers.push(reviewer);
+        }
+    }
+    assert_eq!(
+        reviewers.len(),
+        4,
+        "reviewers have a small cap of their own"
+    );
+    for _ in 0..16 {
+        Guest::join(&link).await?;
+    }
+    Ok(())
+}
