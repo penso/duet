@@ -193,6 +193,7 @@ async fn serve(
                 let proxy = proxy.clone();
                 crate::code::Place::Follow(Arc::new(move || proxy.shared_cwd()))
             },
+            ..host::Offer::default()
         },
         args.record.then(Store::open).transpose()?,
     )

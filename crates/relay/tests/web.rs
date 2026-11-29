@@ -45,6 +45,7 @@ async fn open_as(host_page: bool, recorded: bool) -> Result<Share, Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        admit: None,
         reviewers: false,
         host_page,
         recorded,

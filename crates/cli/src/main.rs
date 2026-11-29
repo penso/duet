@@ -35,6 +35,7 @@ mod share;
 mod sheprd;
 mod sink;
 mod source;
+mod specialist;
 mod surface;
 mod transcript;
 
@@ -173,7 +174,9 @@ enum Command {
         /// `claude mcp add tma -- tma join --mcp <link>`.
         #[arg(long)]
         mcp: bool,
-        /// A join link: `tma+sheprd://…` or `http(s)://…/j/…`.
+        /// A join link: `tma+sheprd://…` or `http(s)://…/j/…`. From
+        /// `TMA_JOIN_LINK` when left out, so it stays off the command line.
+        #[arg(env = "TMA_JOIN_LINK", hide_env_values = true)]
         link: String,
     },
     /// Serve the stdio MCP an agent uses to share its own session.
@@ -207,6 +210,11 @@ enum Command {
     },
     /// Run a relay.
     Relay(relay::RelayArgs),
+    /// Keep the specialists `tma mcp`'s ask_specialist may consult.
+    Specialist {
+        #[command(subcommand)]
+        command: specialist::Command,
+    },
     /// Play a recorded share in the terminal, or with `--serve` in a browser.
     Replay(recording::ReplayArgs),
     /// List recorded shares, or delete some.
@@ -277,6 +285,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Doctor { relay } => doctor::run(&config::relay(relay)?).await,
         Command::Approve { socket } => approve::client(&socket).await,
         Command::Relay(args) => relay::run(args).await,
+        Command::Specialist { command } => specialist::run(command),
         Command::Replay(args) => recording::replay(args).await,
         Command::Recordings { delete, delete_all } => recording::manage(&delete, delete_all),
     }

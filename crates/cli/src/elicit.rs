@@ -147,19 +147,76 @@ impl Surface for Elicitation {
                 return Answer::Unavailable;
             };
             let params = form(&message, title, &description);
-            for _ in 0..ATTEMPTS {
-                let started = Instant::now();
-                let reply = peer
-                    .request("elicitation/create", params.clone(), timeout)
-                    .await;
-                if started.elapsed() >= human_delay {
-                    return answer(reply);
-                }
-            }
-            tracing::debug!("the client answers tma's questions by itself; not asking it again");
-            automatic.store(true, Ordering::Relaxed);
-            Answer::Unavailable
+            asking(&peer, params, timeout, human_delay, &automatic).await
         })
+    }
+}
+
+/// Ask one form, at a person's pace: see the module docs.
+async fn asking(
+    peer: &Peer,
+    params: Value,
+    timeout: Duration,
+    human_delay: Duration,
+    automatic: &AtomicBool,
+) -> Answer {
+    for _ in 0..ATTEMPTS {
+        let started = Instant::now();
+        let reply = peer
+            .request("elicitation/create", params.clone(), timeout)
+            .await;
+        if started.elapsed() >= human_delay {
+            return answer(reply);
+        }
+    }
+    tracing::debug!("the client answers tma's questions by itself; not asking it again");
+    automatic.store(true, Ordering::Relaxed);
+    Answer::Unavailable
+}
+
+impl Elicitation {
+    /// `text` (already safe to print) cut into dialogs that each show
+    /// whole: wrapped to the dialog's width, [`MAX_LINES`] rows each.
+    pub(crate) fn pages(&self, text: &str) -> Vec<String> {
+        let width = self.width.unwrap_or_else(line_width);
+        let wrapped = wrap(text, width);
+        let lines: Vec<&str> = wrapped.lines().collect();
+        lines
+            .chunks(MAX_LINES)
+            .map(|rows| rows.join("\n"))
+            .collect()
+    }
+
+    /// Ask the person to approve something their own agent wants, shown
+    /// whole over `pages` (from [`Self::pages`]), one dialog each: every
+    /// page but the last needs a tick to go on, and the last a tick to say
+    /// yes, so the person never says yes to a part. Anything but a tick
+    /// on every page is that answer.
+    pub(crate) async fn confirm(&self, pages: &[String], title: &str, description: &str) -> Answer {
+        if !self.reach().asks || pages.is_empty() {
+            return Answer::Unavailable;
+        }
+        let count = pages.len();
+        for (index, page) in pages.iter().enumerate() {
+            let title = if index + 1 == count {
+                title.to_owned()
+            } else {
+                format!("Seen part {} of {count}: show the rest", index + 1)
+            };
+            let params = form(page, &title, description);
+            let answer = asking(
+                &self.peer,
+                params,
+                self.timeout,
+                self.human_delay,
+                &self.automatic,
+            )
+            .await;
+            if answer != Answer::Once {
+                return answer;
+            }
+        }
+        Answer::Once
     }
 }
 
@@ -191,13 +248,25 @@ fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, 
     }
 }
 
+/// The terminal's width less the margin: `COLUMNS` when set (so a run
+/// without a terminal can say its width), else the terminal `tma mcp`
+/// shares with its harness, else [`FALLBACK_WIDTH`].
 fn line_width() -> usize {
-    crossterm::terminal::size()
+    std::env::var("COLUMNS")
         .ok()
-        .map_or(FALLBACK_WIDTH, |(cols, _)| {
+        .and_then(|cols| cols.trim().parse::<u16>().ok())
+        .or_else(|| crossterm::terminal::size().ok().map(|(cols, _)| cols))
+        .map_or(FALLBACK_WIDTH, |cols| {
             usize::from(cols.saturating_sub(MARGIN))
         })
         .clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
+/// Whether a dialog message shows whole in the narrowest dialog that asks:
+/// [`MAX_LINES`] rows of [`FALLBACK_WIDTH`] columns.
+#[cfg(test)]
+pub(crate) fn fits_narrowest_dialog(message: &str) -> bool {
+    wrap(message, FALLBACK_WIDTH).lines().count() <= MAX_LINES
 }
 
 /// Break every line of `text` into lines of at most `width` characters, at
@@ -565,6 +634,64 @@ mod tests {
         assert_eq!(
             mode.message().as_deref(),
             Some("guest Bob (codex, g2) via tma asks for mode auto")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirming_takes_a_tick_on_every_page() -> anyhow::Result<()> {
+        let (surface, mut client) = elicitation(true, Duration::from_secs(5));
+        let text = "word ".repeat(60);
+        let pages = surface.pages(text.trim());
+        assert!(pages.len() > 1, "{pages:?}");
+        assert!(pages.iter().all(|page| page.lines().count() <= MAX_LINES));
+        assert_eq!(
+            pages.join(" ").split_whitespace().count(),
+            60,
+            "nothing is lost between pages"
+        );
+        let count = pages.len();
+        let asking = tokio::spawn({
+            let pages = pages.clone();
+            async move { surface.confirm(&pages, "Send it", "From your agent").await }
+        });
+        for (index, page) in pages.iter().enumerate() {
+            let request = client.next().await?;
+            assert_eq!(request["params"]["message"], *page);
+            let title = request["params"]["requestedSchema"]["properties"][ALLOW]["title"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if index + 1 == count {
+                assert_eq!(title, "Send it");
+            } else {
+                assert!(title.starts_with("Seen part"), "{title}");
+            }
+            let yes = json!({ "action": "accept", "content": { "allow": true } });
+            client
+                .send(json!({ "jsonrpc": "2.0", "id": request["id"], "result": yes }))
+                .await?;
+        }
+        assert_eq!(asking.await?, Answer::Once);
+
+        // A no on the first page ends it there.
+        let (surface, mut client) = elicitation(true, Duration::from_secs(5));
+        let asking = tokio::spawn({
+            let pages = pages.clone();
+            async move { surface.confirm(&pages, "Send it", "x").await }
+        });
+        let request = client.next().await?;
+        let no = json!({ "action": "accept", "content": { "allow": false } });
+        client
+            .send(json!({ "jsonrpc": "2.0", "id": request["id"], "result": no }))
+            .await?;
+        assert_eq!(asking.await?, Answer::Deny);
+
+        // A client without forms is nobody to ask.
+        let (surface, _client) = elicitation(false, Duration::from_secs(5));
+        assert_eq!(
+            surface.confirm(&pages, "Send it", "x").await,
+            Answer::Unavailable
         );
         Ok(())
     }
