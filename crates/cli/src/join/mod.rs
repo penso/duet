@@ -70,7 +70,7 @@ impl Target {
 /// The host's output is untrusted: keep line breaks, and show every other
 /// control or invisible character as `?`, so it cannot drive this
 /// terminal.
-pub(super) fn sanitize(text: &str) -> String {
+pub(crate) fn sanitize(text: &str) -> String {
     text.chars()
         .filter(|c| *c != '\r')
         .map(|c| match c {

@@ -375,9 +375,20 @@ impl Opening<'_> {
         // One guest, admitted and locked out to others atomically by the
         // relay; the lock after the first join stays for older relays.
         let via = without_host_page(self.via);
-        let mut link = host::open(&via, Mode::ReadOnly, self.ttl, size, label, view, OFFER)
-            .await
-            .map_err(|error| format!("could not open a share for the specialist: {error:#}"))?;
+        // Never recorded (#24): a one-off share for one answer, which
+        // would otherwise keep the session, question, and files on disk.
+        let mut link = host::open(
+            &via,
+            Mode::ReadOnly,
+            self.ttl,
+            size,
+            label,
+            view,
+            OFFER,
+            None,
+        )
+        .await
+        .map_err(|error| format!("could not open a share for the specialist: {error:#}"))?;
         if link.host_link.is_some() {
             // Nobody would watch it, and a host page can set the mode.
             return Err("the relay opened a host page for the specialist's share".into());

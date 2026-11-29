@@ -115,7 +115,7 @@ async fn next_request(host: &mut Host) -> Result<RelayMessage, Error> {
 }
 
 async fn open_session(addr: &str, mode: Mode) -> Result<(Host, String), Error> {
-    open_admitting(addr, mode, None).await
+    open_with(addr, mode, None, false).await
 }
 
 /// Open a session that lets at most `admit` guests ever join.
@@ -123,6 +123,19 @@ async fn open_admitting(
     addr: &str,
     mode: Mode,
     admit: Option<u32>,
+) -> Result<(Host, String), Error> {
+    open_with(addr, mode, admit, false).await
+}
+
+async fn open_recorded(addr: &str, mode: Mode, recorded: bool) -> Result<(Host, String), Error> {
+    open_with(addr, mode, None, recorded).await
+}
+
+async fn open_with(
+    addr: &str,
+    mode: Mode,
+    admit: Option<u32>,
+    recorded: bool,
 ) -> Result<(Host, String), Error> {
     let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
     let open = HostMessage::Open {
@@ -132,6 +145,7 @@ async fn open_admitting(
         label: "claude".into(),
         view: Default::default(),
         admit,
+        recorded,
         reviewers: false,
         host_page: false,
     };
@@ -255,6 +269,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
         label: "claude".into(),
         view: Default::default(),
         admit: None,
+        recorded: false,
         reviewers: false,
         host_page: false,
     };
@@ -532,6 +547,29 @@ async fn a_share_for_one_guest_closes_as_it_admits_it() -> Result<(), Error> {
         specialist.rpc("tools/list", json!({})).await.is_ok(),
         "the one guest stays"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guests_are_told_a_recorded_session_is_recorded() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    for recorded in [false, true] {
+        let (_host, url) = open_recorded(&addr, Mode::ReadOnly, recorded).await?;
+        let guest = Guest::join(&url, "codex").await?;
+        let info = guest.call("session_info", json!({})).await?;
+        let info: Value =
+            serde_json::from_str(info["content"][0]["text"].as_str().unwrap_or_default())?;
+        assert_eq!(info["recorded"], recorded, "{info}");
+        let page = reqwest::get(url.trim_end_matches(MCP_SUFFIX))
+            .await?
+            .text()
+            .await?;
+        assert_eq!(
+            page.contains("The host records this session"),
+            recorded,
+            "{page}"
+        );
+    }
     Ok(())
 }
 

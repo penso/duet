@@ -29,6 +29,7 @@ async fn open(mode: Mode) -> Result<(Host, String), Error> {
         admit: None,
         host_page: false,
         reviewers: false,
+        recorded: false,
     };
     send(&mut host, &open).await?;
     let Some(Ok(Message::Text(reply))) = host.next().await else {

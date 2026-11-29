@@ -95,6 +95,11 @@ impl LocalSession {
         }
     }
 
+    /// The host records the session: guests are told in `session_info`.
+    pub fn set_recorded(&self, recorded: bool) {
+        lock(&self.session).recorded = recorded;
+    }
+
     /// The host stopped sharing: wake guests waiting for a change, since
     /// nothing will change again.
     pub fn end(&self) {
@@ -393,6 +398,7 @@ mod tests {
             label: String::new(),
             view: View::Screen,
             admit: None,
+            recorded: false,
             reviewers: false,
             host_page: false,
         }));

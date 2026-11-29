@@ -38,12 +38,21 @@ pub(crate) fn page(summary: &Summary, instructions: &str) -> Response {
         let body = super::fill(CLOSED, &[("label", &summary.label)]);
         return html(StatusCode::FORBIDDEN, body);
     }
+    let recorded = if summary.recorded { RECORDED } else { "" };
     let body = super::fill(
         TEMPLATE,
-        &[("label", &summary.label), ("instructions", instructions)],
+        &[
+            ("label", &summary.label),
+            ("recorded", recorded),
+            ("instructions", instructions),
+        ],
     );
     html(StatusCode::OK, body)
 }
+
+/// What a viewer of a recorded share is told, above the screen's notes.
+const RECORDED: &str = "The host records this session: what it shares, and what its guests do, \
+                        this viewer joining included.";
 
 const CLOSED: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\

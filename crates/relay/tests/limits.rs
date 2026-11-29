@@ -60,6 +60,7 @@ async fn open(addr: &str) -> Result<(Host, String), Error> {
         label: "claude".into(),
         view: Default::default(),
         admit: None,
+        recorded: false,
         reviewers: false,
         host_page: false,
     };

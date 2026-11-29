@@ -40,6 +40,22 @@ pub(crate) const CSP: &str = "default-src 'none'; script-src 'self'; style-src '
 const SCRIPT: &str = include_str!("assets/tma.js");
 const STYLE: &str = include_str!("assets/tma.css");
 
+/// What another local server needs to show a terminal the way the viewer
+/// does: `tma replay --serve` plays recordings with it.
+pub mod viewer_assets {
+    /// The pages' script: it draws each state from `<page>/events`.
+    pub const SCRIPT: &str = super::SCRIPT;
+    pub const STYLE: &str = super::STYLE;
+    pub const CSP: &str = super::CSP;
+
+    /// `screen` as the viewer draws it: rows of text runs with checked
+    /// colors, never markup.
+    #[must_use]
+    pub fn screen(screen: &vt100::Screen) -> serde_json::Value {
+        serde_json::to_value(super::screen::grid(screen)).unwrap_or_default()
+    }
+}
+
 /// Routes for the host page and the pages' assets. The viewer itself is
 /// served at the join link, by `invite::page`.
 pub(crate) fn routes() -> Router<AppState> {
