@@ -101,6 +101,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
         size,
         label,
         view,
+        recorded,
         reviewers,
         host_page,
     }) = serde_json::from_str(&first)
@@ -132,6 +133,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     );
     session.review_token = review_token.as_deref().map(TokenHash::of);
     session.audit = Audit::new(session_id.clone(), audit_tx);
+    session.recorded = recorded;
     session.guests = Guests::with_max(limits.max_guests);
     if host_page {
         session.desk = Desk::with_token(TokenHash::of(&host_token));
@@ -149,6 +151,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
         review_path: review_token.map(|token| join_path(&session_id, &token)),
         host_path: host_page.then(|| host_path(&session_id, &host_token)),
         session_id: session_id.clone(),
+        recorded,
     };
     if send(&mut socket, &opened).await {
         debug!(%session_id, ?mode, "session opened");

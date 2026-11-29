@@ -162,6 +162,39 @@ relay instead, and `TMA_VIA=sheprd` makes it the default, for `tma mcp`
 too. An agent sharing itself can ask for it with the `share` tool's
 `via: sheprd`.
 
+### Record a share, replay it later
+
+```bash
+tma share --record --mode auto -- claude
+```
+
+`--record` (or `/tma share --record`, the `share` tool's `record: true`,
+or `tma acp --record`)
+keeps what guests were sent, and what they did, on your machine: the
+screen as an [asciinema](https://asciinema.org) v2 `.cast` file, or the
+conversation as timestamped JSONL, with every join, rename, leave, guest
+request and its outcome, guest message, and mode change as events. Nothing
+your guests did not see is recorded. Guests are told: `session_info`
+says `recorded: true`, and the invite page and `tma join` say so too.
+
+```bash
+tma recordings                     # list them, oldest first
+tma replay <name>                  # play in the terminal
+tma replay <name> --serve          # play in the web viewer, on this machine only
+tma replay <name> --at 90          # print the screen at 1:30 and the events so far
+tma recordings --delete <name>     # or --delete-all
+```
+
+In the terminal player: space pauses, ←/→ move 5 s, +/- change the speed,
+`n`/`p` jump to the next or previous guest event, `0`-`9` jump to 0-90 %,
+`q` quits. `--speed`, `--from`, and `--idle-limit` set them up front.
+Printed to a pipe, a replay comes as `<tma-untrusted>` blocks, like what
+guests read, and flagged guest prompts keep their injection warning.
+Recordings live in `$XDG_DATA_HOME/tma/recordings` (else
+`~/.local/share/tma/recordings`), private to you. Output stops being
+recorded at 64 MiB; guest events go on, with 1 MiB of their own. A share
+that opens removes the oldest recordings past 50 or 1 GiB, and says which.
+
 ### Share an ACP session (Zed and others)
 
 Any [Agent Client Protocol](https://agentclientprotocol.com) client can run
@@ -448,7 +481,8 @@ access off for repositories that hold such files. Diffs and files come in bounde
 up to 4 MiB), and guests get them inside `<tma-untrusted>` blocks, like
 the screen, with hidden characters shown as `\u{...}` escapes so a
 review sees them. The audit log records which paths guests read, never their
-content, and flags a path that looks like a prompt injection.
+content, and flags a path that looks like a prompt injection; a
+recorded share keeps the same, never the code.
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
@@ -535,6 +569,12 @@ tma exposes a live terminal, so it is built to fail closed:
   nothing there. Answers count only for a question still open, and not in
   the first 0.6 s.
 
+- **Recording is yours, and visible.** A recorded share keeps only what
+  guests were sent and what they did, in files only you can read, bounded
+  in size and count. Guests are told before they join and in
+  `session_info`; a relay too old to tell them gets no recorded share.
+  The relay never sees the files.
+
 - **Or the relay sees nothing.** The tma relay sees the shared screen in
   plain text, as tmate's does. With `--via sheprd`, Sheprd's relays carry
   only a Noise tunnel (hybrid with ML-KEM-768) that the host and guest run
@@ -560,6 +600,7 @@ and opencode as guests:
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [x] Structured sharing of any ACP session (`tma acp`, Zed and others)
 - [x] Named guests: list, kick one, lock the link to newcomers
+- [x] Recording and replay: `--record`, `tma replay`, `tma recordings`
 - [x] A room: several guests and the host chat in one share
 - [x] Reviewer guests: a second model reviews every turn, never types
 - [x] A web viewer for humans, and approving guests from a phone
@@ -570,7 +611,7 @@ and opencode as guests:
 |---|---|
 | [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
 | [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints, and the same session served in-process (`local`) for encrypted shares |
-| [`tma`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay` |
+| [`tma`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay`, `replay`, `recordings` |
 
 [docs/design.md](docs/design.md) holds the design, decisions, and open
 questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.

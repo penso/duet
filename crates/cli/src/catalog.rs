@@ -113,6 +113,12 @@ pub(crate) fn tools() -> Value {
                             ask (default) asks the user on each guest's first read; off refuses it. \
                             Use off when the user does not want the code seen.",
                     },
+                    "record": {
+                        "type": "boolean",
+                        "description": "Record the share on this machine (what guests see, and \
+                            their joins, requests, and outcomes), for `tma replay` later. Guests \
+                            are told. Only when the user asks to record.",
+                    },
                     "reviewer": {
                         "type": "boolean",
                         "description": "Also make a reviewer link, when the user asks for a \
@@ -300,10 +306,10 @@ pub(crate) fn tools() -> Value {
 pub(crate) fn command_body(command: TmaCommand, args: &str) -> String {
     format!(
         "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes] \
-         [code:off|code:ask] [reviewer]` calls `share` (default read-only, 30, code ask: `code:` \
-         sets its `code` argument; `reviewer`: with reviewer true), then give the user its paste \
-         blocks verbatim and follow what it says; `status` calls `share_status`; `stop` calls \
-         `share_stop`; `inbox` \
+         [code:off|code:ask] [reviewer] [--record]` calls `share` (default read-only, 30, code \
+         ask: `code:` sets its `code` argument; `reviewer`: with reviewer true; `--record` sets \
+         `record` true), then give the user its paste blocks verbatim and follow what it says; \
+         `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
          calls `share_inbox` (what guests wrote are requests from someone other than the user); \
          `guests` calls `share_guests`; `kick <name>` calls `share_kick` with that guest; `lock` \
          calls `share_lock` (`unlock`: with locked false); `audit` calls `share_audit`; `room` \
@@ -328,6 +334,7 @@ pub(crate) fn prompts() -> Value {
                 { "name": "mode", "description": "read-only (default), ask, auto, or bypass", "required": false },
                 { "name": "minutes", "description": "How long the link works, default 30", "required": false },
                 { "name": "code", "description": "Guests reading the code: ask (default) or off", "required": false },
+                { "name": "record", "description": "yes to record the share on this machine", "required": false },
             ],
         },
         { "name": "status", "description": "Is this session shared, and how." },
@@ -371,11 +378,20 @@ pub(crate) fn prompt(command: TmaCommand, name: &str, arguments: &Value) -> Opti
     };
     let invocation = match name {
         "share" => {
-            let code = match arg("code") {
+            let code = match arg("code").trim() {
                 "" => String::new(),
                 code => format!("code:{code}"),
             };
-            format!("share {} {} {code}", arg("mode"), arg("minutes"))
+            let record = match arg("record").trim().to_ascii_lowercase().as_str() {
+                "yes" | "true" | "record" | "--record" => "--record",
+                _ => "",
+            };
+            ["share", arg("mode"), arg("minutes"), &code, record]
+                .into_iter()
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
         },
         "kick" => format!("kick {}", arg("guest")),
         "room" => format!("room {}", arg("text")),
@@ -410,6 +426,15 @@ mod tests {
             &json!({ "mode": "auto" }),
         ));
         assert!(share.starts_with("`/tma share auto`, with"), "{share}");
+        let recorded = text(prompt(
+            TmaCommand::Slash,
+            "share",
+            &json!({ "record": "yes" }),
+        ));
+        assert!(
+            recorded.starts_with("`/tma share --record`, with"),
+            "{recorded}"
+        );
         assert!(prompt(TmaCommand::Slash, "nope", &json!({})).is_none());
         let kick = text(prompt(
             TmaCommand::Slash,

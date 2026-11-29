@@ -59,6 +59,7 @@ async fn open(addr: &str) -> Result<(Host, String), Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        recorded: false,
         reviewers: false,
         host_page: false,
     };

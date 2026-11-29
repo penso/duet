@@ -36,7 +36,7 @@ use tma_protocol::{
 };
 use tokio::{
     process::{Child, Command},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
 };
 
 use crate::{
@@ -44,6 +44,7 @@ use crate::{
     conversation::Rendered,
     host::{self, Event},
     invite,
+    recording::Store,
     sink::Sink,
     source,
     surface::{ChannelSurface, Supervisor, Surface},
@@ -63,6 +64,8 @@ pub(crate) struct AcpArgs {
     /// Whether guests may read the repository's code: the person's own
     /// command line chose it, as with `tma share --code`.
     pub(crate) code: tma_protocol::code::CodeAccess,
+    /// Record the share on this machine; guests are told.
+    pub(crate) record: bool,
     pub(crate) agent: Vec<OsString>,
 }
 
@@ -100,7 +103,15 @@ pub(crate) async fn run(args: AcpArgs) -> anyhow::Result<i32> {
         async move { proxy.pump_agent(agent_out).await }
     });
     let (events_tx, events_rx) = mpsc::channel(256);
-    tokio::spawn(share(args, label, proxy, events_tx.clone(), events_rx));
+    let (closer_tx, mut closer) = oneshot::channel();
+    let mut sharing = tokio::spawn(share(
+        args,
+        label,
+        proxy,
+        events_tx.clone(),
+        events_rx,
+        closer_tx,
+    ));
 
     let status = tokio::select! {
         status = child.wait() => status?,
@@ -113,7 +124,13 @@ pub(crate) async fn run(args: AcpArgs) -> anyhow::Result<i32> {
             end(&mut child).await?
         },
     };
+    // Let the link send what is queued and finish its recording, in time:
+    // returning first would end the process mid-write.
+    if let Ok(closer) = closer.try_recv() {
+        closer.within(crate::share::CLOSE);
+    }
     let _ = events_tx.send(Event::Stop).await;
+    let _ = tokio::time::timeout(crate::share::CLOSE, &mut sharing).await;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -136,8 +153,9 @@ async fn share(
     proxy: Proxy,
     events_tx: mpsc::Sender<Event>,
     events_rx: mpsc::Receiver<Event>,
+    closer: oneshot::Sender<host::Closer>,
 ) {
-    let result = serve(&args, &label, &proxy, events_tx, events_rx).await;
+    let result = serve(&args, &label, &proxy, events_tx, events_rx, closer).await;
     let share = match result {
         Ok(()) => command::Share::Ended,
         Err(error) => {
@@ -157,8 +175,9 @@ async fn serve(
     proxy: &Proxy,
     events_tx: mpsc::Sender<Event>,
     events_rx: mpsc::Receiver<Event>,
+    closer: oneshot::Sender<host::Closer>,
 ) -> anyhow::Result<()> {
-    let link = host::open(
+    let mut link = host::open(
         &args.via,
         args.mode,
         args.ttl,
@@ -175,8 +194,10 @@ async fn serve(
                 crate::code::Place::Follow(Arc::new(move || proxy.shared_cwd()))
             },
         },
+        args.record.then(Store::open).transpose()?,
     )
     .await?;
+    let _ = closer.send(link.closer());
     let join_link = link.join_link.clone();
     let banner = invite::banner(label, args.mode, args.ttl, &join_link);
     // The agent's stderr is the client's log: no link there, neither the
@@ -185,6 +206,9 @@ async fn serve(
         "tma: sharing `{label}` ({}); type /tma in your client for the link",
         args.mode
     );
+    if let Some(path) = &link.recording {
+        eprintln!("tma: recording to {} (guests are told)", path.display());
+    }
 
     // The client's own dialog first, where the person already is; then an
     // approve pane when the client runs in tmux or Herdr.
@@ -222,6 +246,12 @@ async fn serve(
         about.push_str(", and on your private host page while it is open");
     }
     about.push('.');
+    if let Some(path) = &link.recording {
+        about.push_str(&format!(
+            " The share is recorded to {} (guests are told); `tma replay` plays it.",
+            path.display()
+        ));
+    }
     proxy.set_share(command::Share::Open {
         banner,
         about,

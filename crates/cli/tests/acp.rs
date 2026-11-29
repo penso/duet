@@ -429,3 +429,98 @@ async fn acp_code_reads_come_from_the_shared_sessions_repository() -> Result {
     let _ = std::fs::remove_dir_all(&session_cwd);
     Ok(())
 }
+
+/// `tma acp --record`: the client is told, guests are told, and the
+/// recording keeps the conversation, the guest's request and its outcome,
+/// and its end, though `tma acp` exits as soon as its client leaves.
+#[tokio::test]
+async fn a_recorded_acp_share_keeps_its_audit_trail_to_the_end() -> Result {
+    let mut nonce = [0_u8; 6];
+    getrandom::fill(&mut nonce)?;
+    let data = std::env::temp_dir().join(format!("tma-e2e-acp-rec-{}", hex::encode(nonce)));
+    let mut relay = tma()
+        .env("XDG_DATA_HOME", &data)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
+    let url = line_with(&mut relay_err, |line| {
+        line.strip_prefix("tma relay listening on ")
+            .map(str::to_owned)
+    })
+    .await?;
+    let mut acp: Child = tma()
+        .env("XDG_DATA_HOME", &data)
+        .args(["acp", "--record", "--mode", "ask", "--relay", &url])
+        .args(["--", "sh", "-c", AGENT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr = lines(acp.stderr.take().ok_or("no stderr")?);
+    let mut client = Client {
+        stdin: acp.stdin.take().ok_or("no stdin")?,
+        stdout: lines(acp.stdout.take().ok_or("no stdout")?),
+    };
+    let recording = line_with(&mut stderr, |line| {
+        let (_, rest) = line.split_once("recording to ")?;
+        rest.split_once(" (guests")
+            .map(|(path, _)| std::path::PathBuf::from(path))
+    })
+    .await?;
+    assert!(
+        recording.starts_with(data.join("tma/recordings")),
+        "{recording:?}"
+    );
+    client
+        .request(1, "initialize", json!({ "protocolVersion": 1 }))
+        .await?;
+    client
+        .request(2, "session/new", json!({ "cwd": "/", "mcpServers": [] }))
+        .await?;
+    client.prompt(3, "hello agent").await?;
+    let mut said = String::new();
+    for id in 4..40 {
+        said = client.tma(id, "/tma").await?;
+        if said.contains("fetch ") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(said.contains("The share is recorded to"), "{said}");
+    let link = said
+        .split_once("fetch ")
+        .and_then(|(_, rest)| rest.split_once(" and follow"))
+        .map(|(link, _)| link.to_owned())
+        .ok_or_else(|| format!("no link in {said}"))?;
+    let mcp = format!("{link}/mcp");
+    let token = join(&mcp).await?;
+    let (info, _) = guest_call(&mcp, &token, "session_info", json!({})).await?;
+    assert!(info.contains(r#""recorded":true"#), "{info}");
+    let sending = tokio::spawn({
+        let (mcp, token) = (mcp.clone(), token.clone());
+        async move { guest_call(&mcp, &token, "send_prompt", json!({ "text": "add a test" })).await }
+    });
+    client.answer("tma-allow").await?;
+    let (said, refused) = sending.await??;
+    assert!(!refused, "{said}");
+    read_until(&mcp, &token, "answered the guest").await?;
+
+    drop(client);
+    let status = tokio::time::timeout(WAIT, acp.wait()).await??;
+    assert!(status.success(), "{status}");
+    let recorded = std::fs::read_to_string(&recording)?;
+    for line in [
+        "answered the person",
+        "guest acp-guest (g1) joined",
+        "guest acp-guest (g1) request 1: send prompt",
+        "request 1: done",
+        "answered the guest",
+        "the share ended",
+    ] {
+        assert!(recorded.contains(line), "missing {line:?} in {recorded}");
+    }
+    let _ = relay.kill().await;
+    let _ = std::fs::remove_dir_all(&data);
+    Ok(())
+}

@@ -52,6 +52,10 @@ pub enum HostMessage {
         label: String,
         #[serde(default)]
         view: View,
+        /// The host records the session locally; guests are told. Left
+        /// out when false, so older relays read the message as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recorded: bool,
         /// Also mint a reviewer link: guests joining through it read and
         /// post reviews, never type. Older relays ignore it, and answer
         /// [`RelayMessage::Opened`] without a `review_path`.
@@ -209,6 +213,11 @@ pub enum RelayMessage {
         /// Path of the join link, relative to the relay. It embeds the
         /// guest token, so it is a secret: whoever holds it can join.
         join_path: String,
+        /// The relay tells guests the session is recorded. Absent from
+        /// relays that predate recording, which never tell them: a host
+        /// asked to record then refuses to open.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recorded: bool,
         /// Path of the reviewer link, when the host asked for one. A
         /// secret like `join_path`, but it never lets anyone type.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -470,6 +479,7 @@ mod tests {
             size: TermSize { cols: 80, rows: 24 },
             label: "claude".into(),
             view: View::Conversation,
+            recorded: false,
             reviewers: false,
             host_page: false,
         };
@@ -480,11 +490,35 @@ mod tests {
         );
         assert!(json.contains("\"type\":\"open\""));
         assert!(json.contains("\"mode\":\"auto\""));
+        assert!(!json.contains("recorded"), "left out when false: {json}");
         assert!(
             !json.contains("reviewers"),
             "older relays see what they know"
         );
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, open);
+        let recorded = HostMessage::Open {
+            mode: Mode::Auto,
+            ttl_secs: 60,
+            size: TermSize { cols: 80, rows: 24 },
+            label: "claude".into(),
+            view: View::Screen,
+            recorded: true,
+            reviewers: false,
+            host_page: false,
+        };
+        let json = serde_json::to_string(&recorded)?;
+        assert!(json.contains("\"recorded\":true"), "{json}");
+        assert_eq!(serde_json::from_str::<HostMessage>(&json)?, recorded);
+        // A relay that predates recording never confirms it.
+        let old: RelayMessage =
+            serde_json::from_str(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#)?;
+        assert!(matches!(
+            old,
+            RelayMessage::Opened {
+                recorded: false,
+                ..
+            }
+        ));
         Ok(())
     }
 
@@ -498,6 +532,7 @@ mod tests {
                 join_path: "/j/s/t".into(),
                 review_path: None,
                 host_path: None,
+                recorded: false,
             }
         );
         let command = RelayMessage::PageCommand {
