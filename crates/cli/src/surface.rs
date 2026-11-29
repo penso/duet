@@ -57,6 +57,11 @@ use crate::host::{Answer, Note, Question, REVIEW_LIMIT, describe, escaped, what}
 pub(crate) enum Request {
     Input(Input),
     Mode(Mode),
+    /// Read this repository's code, read-only, for the rest of the share.
+    /// `repo` is its name, already safe to print.
+    Code {
+        repo: String,
+    },
     /// The host's own agent wants to give guests more: a mode, a looser
     /// budget or rule. Safe to print, already whole: "give guest Alex
     /// (codex, g2) mode auto for 10 min". The agent may have been asked by
@@ -84,6 +89,10 @@ impl Asked {
         let line = match &self.request {
             Request::Input(input) => describe(&self.who, input)?,
             Request::Mode(mode) => format!("{} asks for mode {mode}", self.who),
+            Request::Code { repo } => format!(
+                "{} wants to read this repo's code ({repo}), read-only, for the share",
+                self.who
+            ),
             Request::Grant { change, .. } => {
                 let question = format!("{} wants to {change}", self.who);
                 if question.len() > REVIEW_LIMIT {
@@ -106,6 +115,11 @@ impl Asked {
             },
             Request::Input(input) => format!("{} via tma wants to {}", self.who, what(input)),
             Request::Mode(mode) => format!("{} via tma asks for mode {mode}", self.who),
+            Request::Code { repo } => format!(
+                "{} via tma wants to read this repo's code ({repo}), read-only, until the \
+                 share ends",
+                self.who
+            ),
             Request::Grant { change, .. } => format!("{} wants tma to {change}", self.who),
         };
         Some(self.warned(message))
@@ -117,7 +131,7 @@ impl Asked {
         match &self.request {
             Request::Mode(mode) => *mode == Mode::Bypass,
             Request::Grant { bypass, .. } => *bypass,
-            Request::Input(_) => false,
+            Request::Input(_) | Request::Code { .. } => false,
         }
     }
 
@@ -129,7 +143,7 @@ impl Asked {
                 let note = format!("delivering for {}: {}", self.who, what(input));
                 Some(self.warned(note))
             },
-            Request::Mode(_) | Request::Grant { .. } => None,
+            Request::Mode(_) | Request::Code { .. } | Request::Grant { .. } => None,
         }
     }
 
@@ -139,7 +153,7 @@ impl Asked {
     pub(crate) fn warning(&self) -> Option<String> {
         match &self.request {
             Request::Input(input) => injection::warning(&input.injection_flags()),
-            Request::Mode(_) | Request::Grant { .. } => None,
+            Request::Mode(_) | Request::Code { .. } | Request::Grant { .. } => None,
         }
     }
 

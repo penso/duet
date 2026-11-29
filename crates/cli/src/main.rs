@@ -4,6 +4,7 @@ mod audit;
 mod catalog;
 mod channel;
 mod client_source;
+mod code;
 mod config;
 mod conn;
 mod conversation;
@@ -42,7 +43,7 @@ mod usage;
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use tma_protocol::Mode;
+use tma_protocol::{Mode, code::CodeAccess};
 
 /// `tma --version`: the package version and the commit it was built from.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TMA_GIT_COMMIT"), ")");
@@ -148,6 +149,10 @@ enum Command {
         /// How long the link stays valid, in minutes.
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
+        /// Whether guests may read this git repository's code, read-only:
+        /// off, ask (you are asked on each guest's first read), or on.
+        #[arg(long, default_value = "ask")]
+        code: CodeAccess,
         /// Record the share under tma's data dir: what guests are sent, and
         /// what they do. Guests are told. See `tma recordings`.
         #[arg(long)]
@@ -181,6 +186,11 @@ enum Command {
         /// it reads and posts review notes, and never types.
         #[arg(long)]
         reviewer: bool,
+        /// Whether guests may read the code of the git repository tma acp
+        /// starts in, read-only: off, ask (you are asked on each guest's
+        /// first read), or on.
+        #[arg(long, default_value = "ask")]
+        code: CodeAccess,
         /// Record the share under tma's data dir: what guests are sent, and
         /// what they do. Guests are told. See `tma recordings`.
         #[arg(long)]
@@ -256,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Share {
             mode,
             ttl_minutes,
+            code,
             cap,
             record,
             reviewer,
@@ -267,6 +278,7 @@ async fn main() -> anyhow::Result<()> {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,
+                code,
                 cap: cap.cap()?,
                 record,
                 reviewer,
@@ -279,6 +291,7 @@ async fn main() -> anyhow::Result<()> {
             mode,
             ttl_minutes,
             reviewer,
+            code: code_access,
             record,
             route,
             agent,
@@ -289,6 +302,7 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 ttl,
                 reviewer,
+                code: code_access,
                 record,
                 agent,
             })

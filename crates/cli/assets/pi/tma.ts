@@ -6,7 +6,7 @@
  * pi has no MCP elicitation, so this extension runs `tma mcp` as its own
  * child and is its MCP client:
  *
- * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] [--record]`,
+ * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record]`,
  *   `/tma status|stop|guests|guest-mode|limits|rules|kick <guest>|lock|unlock|audit|reviews|forward <n>`,
  *   `/tma room [text | mute <guest> | unmute <guest> | close | open]`, and the same
  *   tools for the model (`share` asks you first);
@@ -410,11 +410,11 @@ export default function (pi: ExtensionAPI) {
 		// Always ask: `shared` is only this extension's view, and a share can
 		// end without it knowing (the link expired, the relay closed it).
 		if (name === "share" && fromModel) {
-			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}${args.reviewer ? ", with a reviewer link" : ""}${args.record ? ", recorded on this machine" : ""}`;
+			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}, code ${args.code ?? "ask"}${args.reviewer ? ", with a reviewer link" : ""}${args.record ? ", recorded on this machine" : ""}`;
 			const allowed = await ask(
 				ctx,
 				"tma: share this session?",
-				`The agent wants to share this pi session with tma (${what}). Guests will read the conversation.`,
+				`The agent wants to share this pi session with tma (${what}). Guests will read the conversation${args.code === "off" ? "" : ", and may read this repository's code"}.`,
 			);
 			if (!allowed) return { text: "The user did not allow sharing this session.", isError: true };
 		}
@@ -440,6 +440,7 @@ export default function (pi: ExtensionAPI) {
 					if (MODES.includes(word)) share.mode = word;
 					else if (/^\d+$/.test(word)) share.ttl_minutes = Number(word);
 					else if (word === "relay" || word === "sheprd") share.via = word;
+					else if (/^code:(off|ask)$/.test(word)) share.code = word.slice(5);
 					else if (word === "--record" || word === "record") share.record = true;
 					else if (word === "reviewer") share.reviewer = true;
 					else return `unknown share option \`${word}\``;
@@ -500,7 +501,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] [--record] | status | stop | guests | guest-mode [guest] <mode> [minutes] | limits [prompts N] [chars N] [per-minute N] | rules [deny "<pattern>"] [allow "<pattern>"] [questions-only] | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n>";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record] | status | stop | guests | guest-mode [guest] <mode> [minutes] | limits [prompts N] [chars N] [per-minute N] | rules [deny "<pattern>"] [allow "<pattern>"] [questions-only] | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n>";
 
 	pi.registerCommand("tma", {
 		description: "Share this session with tma: share, status, stop, guests, guest-mode, limits, rules, kick, lock, audit, room, reviews",

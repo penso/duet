@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tma_protocol::{
     Action, Decision, Input, Key, Mode,
+    code::CodeAccess,
     guest::{Guest, Role, clean_name},
     injection::untrusted_block,
     review::{MAX_NOTE_CHARS, MAX_REFS, Review, Severity},
@@ -15,6 +16,7 @@ use tma_protocol::{
 
 use crate::{
     changes::{Change, DEFAULT_WAIT, MAX_WAIT, QUIET, Until},
+    code,
     guest::summary,
     mcp::INVALID_PARAMS,
     room,
@@ -139,7 +141,7 @@ fn all_tools() -> Value {
             "additionalProperties": false,
         })
     };
-    json!([
+    let mut tools = json!([
         {
             "name": "session_info",
             "description": "What this shared session is, your permission mode, and when access expires. Call first.",
@@ -254,7 +256,24 @@ fn all_tools() -> Value {
             },
             "annotations": { "readOnlyHint": true },
         },
-    ])
+    ]);
+    if let Some(all) = tools.as_array_mut() {
+        all.extend(code::list());
+    }
+    tools
+}
+
+/// The tools this session offers a guest joined as `role`: the code tools
+/// only while the host shares code. Reviewers get them too: reading code
+/// is read-only, and the host asks or refuses as for any guest.
+pub(crate) fn offered(session: &SharedSession, role: Role) -> Value {
+    let mut tools = list(role);
+    if lock(session).code == CodeAccess::Off
+        && let Some(all) = tools.as_array_mut()
+    {
+        all.retain(|tool| !code::TOOLS.contains(&tool["name"].as_str().unwrap_or_default()));
+    }
+    tools
 }
 
 pub(crate) async fn call(
@@ -361,6 +380,9 @@ pub(crate) async fn call(
                 change: GuestChange::Renamed,
             });
             Ok(ok(format!("The host now sees you as `{name}`.")))
+        },
+        code if code::TOOLS.contains(&code) => {
+            code::call(session, guest, code, call.arguments).await
         },
         "room_post" => {
             let TextArgs { text } = args(name, call.arguments)?;
@@ -673,12 +695,23 @@ fn session_info(session: &SharedSession, guest: &Guest) -> String {
         "seq": lock(session).changes.seq(),
         "mode": mode,
         "you_can": can,
+        "code": code_note(lock(session).code),
         "expires_in_secs": info.expires_in.as_secs(),
         "your_usage": your_usage(lock(session).guests.usage(&guest.id)),
         "recorded": info.recorded,
         "notes": if info.recorded { RECORDED_NOTES } else { NOTES },
     })
     .to_string()
+}
+
+fn code_note(code: CodeAccess) -> &'static str {
+    match code {
+        CodeAccess::Off => "not shared",
+        CodeAccess::Ask => {
+            "read_diff, list_files, read_file: read-only; the host is asked the first time you read"
+        },
+        CodeAccess::On => "read_diff, list_files, read_file: read-only",
+    }
 }
 
 /// What a guest's prompts have cost the host so far, as the host reports

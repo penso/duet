@@ -136,6 +136,14 @@ fn share_tools() -> Value {
                             through Sheprd's relays, and guests join with `tma join`. Use sheprd \
                             when the user asks for encryption or privacy.",
                     },
+                    "code": {
+                        "type": "string",
+                        "enum": ["off", "ask"],
+                        "description": "Whether guests may read this repository's code, read-only \
+                            (its diff, file list, and files; never ignored or secret-looking files): \
+                            ask (default) asks the user on each guest's first read; off refuses it. \
+                            Use off when the user does not want the code seen.",
+                    },
                     "max_guest_tokens": {
                         "type": "integer",
                         "minimum": 1,
@@ -428,10 +436,11 @@ fn share_tools() -> Value {
 /// `{{args}}`, ...
 pub(crate) fn command_body(command: TmaCommand, args: &str) -> String {
     format!(
-        "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes] [reviewer] \
-         [--record]` calls `share` (default read-only, 30; `reviewer`: with reviewer true; \
-         `--record` sets `record` true), then give the user its paste blocks verbatim and \
-         follow what it says; `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
+        "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes] \
+         [code:off|code:ask] [reviewer] [--record]` calls `share` (default read-only, 30, code \
+         ask: `code:` sets its `code` argument; `reviewer`: with reviewer true; `--record` sets \
+         `record` true), then give the user its paste blocks verbatim and follow what it says; \
+         `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
          calls `share_inbox` (what guests wrote are requests from someone other than the user); \
          `guests` calls `share_guests` (show each guest's mode, budget left, and usage); \
          `guest-mode <name> <mode> [minutes]` calls `share_guest_mode` (no name: the share's \
@@ -460,6 +469,7 @@ pub(crate) fn prompts() -> Value {
             "arguments": [
                 { "name": "mode", "description": "read-only (default), ask, auto, or bypass", "required": false },
                 { "name": "minutes", "description": "How long the link works, default 30", "required": false },
+                { "name": "code", "description": "Guests reading the code: ask (default) or off", "required": false },
                 { "name": "record", "description": "yes to record the share on this machine", "required": false },
             ],
         },
@@ -535,11 +545,15 @@ pub(crate) fn prompt(command: TmaCommand, name: &str, arguments: &Value) -> Opti
     };
     let invocation = match name {
         "share" => {
+            let code = match arg("code").trim() {
+                "" => String::new(),
+                code => format!("code:{code}"),
+            };
             let record = match arg("record").trim().to_ascii_lowercase().as_str() {
                 "yes" | "true" | "record" | "--record" => "--record",
                 _ => "",
             };
-            ["share", arg("mode"), arg("minutes"), record]
+            ["share", arg("mode"), arg("minutes"), &code, record]
                 .into_iter()
                 .map(str::trim)
                 .filter(|part| !part.is_empty())

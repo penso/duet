@@ -5,7 +5,10 @@
 //! Everything here is pure: the proxy feeds it every JSON-RPC message it
 //! passes along, in order, and reads back what it needs.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+};
 
 use agent_client_protocol::v1::schema::{
     AGENT_METHOD_NAMES, CLIENT_METHOD_NAMES, ContentBlock, LoadSessionRequest, NewSessionResponse,
@@ -28,6 +31,12 @@ const REPLAY_LIMIT: usize = 64 * 1024;
 /// A JSON-RPC id as a map key: its JSON text, so `1` and `"1"` differ.
 pub(crate) fn id_key(id: &Value) -> String {
     id.to_string()
+}
+
+/// The absolute working directory a `session/new` or `session/load` names.
+fn cwd(params: &Value) -> Option<PathBuf> {
+    let dir = PathBuf::from(params.get("cwd")?.as_str()?);
+    dir.is_absolute().then_some(dir)
 }
 
 /// The shape of one JSON-RPC message.
@@ -117,8 +126,12 @@ pub(crate) struct State {
     conversations: HashMap<String, Conversation>,
     /// Sessions in the order they were last used, oldest first.
     order: VecDeque<String>,
-    /// `session/new` requests waiting for their session id.
-    new_sessions: HashSet<String>,
+    /// `session/new` requests waiting for their session id, with the
+    /// working directory each asked for.
+    new_sessions: HashMap<String, Option<PathBuf>>,
+    /// Each session's working directory, as the client opened it: the
+    /// repository guests may read code from (`shared_cwd`).
+    cwds: HashMap<String, PathBuf>,
     /// `session/load` requests waiting for their answer: the session of each.
     loads: HashMap<String, String>,
     /// Sessions the agent sent its command list for.
@@ -153,6 +166,12 @@ impl State {
         })
     }
 
+    /// The shared session's working directory, as the client opened it:
+    /// `None` before a session, or for one opened without an absolute one.
+    pub(crate) fn shared_cwd(&self) -> Option<&Path> {
+        self.cwds.get(self.shared.as_ref()?).map(PathBuf::as_path)
+    }
+
     /// The pinned session, if it has stayed the shared one since.
     pub(crate) fn pinned<'a>(&self, pin: &'a Pin) -> Option<&'a str> {
         (pin.generation == self.generation && self.shared.as_ref() == Some(&pin.session))
@@ -173,13 +192,17 @@ impl State {
             return;
         };
         if method == AGENT_METHOD_NAMES.session_new {
-            self.new_sessions.insert(id_key(id));
+            self.new_sessions.insert(id_key(id), cwd(params));
         } else if method == AGENT_METHOD_NAMES.session_load {
             if let Ok(load) = serde_json::from_value::<LoadSessionRequest>(params.clone()) {
                 // The agent replays the session as updates: start afresh.
                 let session = load.session_id.0.to_string();
                 self.conversations.remove(&session);
                 self.share(&session);
+                match cwd(params) {
+                    Some(dir) => self.cwds.insert(session.clone(), dir),
+                    None => self.cwds.remove(&session),
+                };
                 self.loads.insert(id_key(id), session);
             }
         } else if method == AGENT_METHOD_NAMES.session_prompt
@@ -204,10 +227,13 @@ impl State {
                 self.turns.remove(&key);
                 let loaded = self.loads.remove(&key);
                 let result = value.get("result")?;
-                let opened = if self.new_sessions.remove(&key) {
+                let opened = if let Some(dir) = self.new_sessions.remove(&key) {
                     let new = serde_json::from_value::<NewSessionResponse>(result.clone()).ok()?;
                     let session = new.session_id.0.to_string();
                     self.share(&session);
+                    if let Some(dir) = dir {
+                        self.cwds.insert(session.clone(), dir);
+                    }
                     session
                 } else {
                     loaded?
@@ -279,6 +305,7 @@ impl State {
         while self.order.len() > MAX_SESSIONS {
             if let Some(old) = self.order.pop_front() {
                 self.conversations.remove(&old);
+                self.cwds.remove(&old);
                 self.listed.remove(&old);
                 self.replaying.remove(&old);
             }
@@ -657,5 +684,27 @@ mod tests {
         }
         assert_eq!(state.order.len(), MAX_SESSIONS);
         assert!(state.conversations.len() <= MAX_SESSIONS);
+    }
+
+    /// The shared session's working directory is the one the client
+    /// opened it with, new or loaded; a relative one counts as none.
+    #[test]
+    fn the_shared_session_keeps_its_working_directory() {
+        let mut state = State::new("agent");
+        assert_eq!(state.shared_cwd(), None);
+        state.client_sent(&json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new",
+                                   "params": { "cwd": "/repo/b", "mcpServers": [] } }));
+        state.agent_sent(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }));
+        assert_eq!(state.shared_cwd(), Some(Path::new("/repo/b")));
+        state.client_sent(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/load",
+            "params": { "sessionId": "s2", "cwd": "/repo/c", "mcpServers": [] } }),
+        );
+        assert_eq!(state.shared_cwd(), Some(Path::new("/repo/c")));
+        state.client_sent(
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "session/load",
+            "params": { "sessionId": "s3", "cwd": "relative", "mcpServers": [] } }),
+        );
+        assert_eq!(state.shared_cwd(), None, "a relative directory is none");
     }
 }

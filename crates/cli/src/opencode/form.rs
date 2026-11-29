@@ -113,6 +113,10 @@ fn field(request: &Request) -> &'static str {
         Request::Grant { .. } => {
             "Give guests this? Your agent asks, but a guest may have asked it to."
         },
+        Request::Code { .. } => {
+            "Let this guest read the code, read-only, until the share ends? It comes from a \
+             guest of your shared session, not from you."
+        },
         Request::Input(_) | Request::Mode(_) => {
             "Let it through to your agent? It comes from a guest of your shared session, not \
              from you."
@@ -193,7 +197,6 @@ mod tests {
     use tma_protocol::{Input, Mode};
 
     use super::*;
-    use crate::surface::Request;
 
     fn bob_asks(text: &str) -> Asked {
         Asked {
@@ -353,5 +356,14 @@ mod tests {
         let probed = FormSurface::new(Opencode::at("http://127.0.0.1:9", "ses_1")?).await;
         assert!(!probed.reach().asks, "no forms without a server");
         Ok(())
+    }
+
+    /// Each question's field says what a yes does: a code question lets a
+    /// guest read, it sends nothing to the agent.
+    #[test]
+    fn a_code_question_asks_about_reading_the_code() {
+        let code = field(&Request::Code { repo: "tma".into() });
+        assert!(code.starts_with("Let this guest read the code"), "{code}");
+        assert_ne!(code, field(&bob_asks("x").request));
     }
 }

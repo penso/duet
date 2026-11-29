@@ -789,3 +789,39 @@ async fn guest_prompts_behind_a_turn_go_one_at_a_time() -> anyhow::Result<()> {
     second.await??;
     Ok(())
 }
+
+/// A guest's first code read is asked in the client's own dialog, outside
+/// any route (nothing is delivered), whole, and only the person's allow
+/// lets it through.
+#[tokio::test]
+async fn code_questions_are_asked_in_the_client_dialog() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);
+    let answer = tokio::spawn(dialog.ask(&Asked {
+        who: "guest Bob (codex, g2)".into(),
+        request: Request::Code { repo: "tma".into() },
+    }));
+    let request = question(&mut rig.client).await?;
+    let params = &request["params"];
+    assert_eq!(params["sessionId"], "s1");
+    assert_eq!(
+        params["toolCall"]["title"],
+        "guest Bob (codex, g2) via tma wants to read this repo's code (tma), read-only, until \
+         the share ends"
+    );
+    let names: Vec<&str> = params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option["name"].as_str())
+        .collect();
+    assert!(names.contains(&"Let this guest read the code"), "{names:?}");
+    rig.agent.send(&pick(&request, "tma-allow")).await?;
+    assert!(
+        rig.client.quiet().await,
+        "the agent answered for the person"
+    );
+    rig.client.send(&pick(&request, "tma-allow")).await?;
+    assert_eq!(answer.await?, Answer::Once);
+    Ok(())
+}

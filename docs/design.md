@@ -635,7 +635,8 @@ a guest's `request_mode bypass` is never asked there (`Page::can_ask`), only
 on this machine's surfaces, so with none it is refused. Nor is the page
 asked for a source that refuses guest input. End-to-end shares have no
 host page, nor do a specialist's shares, and an `ask_specialist`
-approval is never put on it (see [Specialists](#specialists)).
+approval is never put on it (see [Specialists](#specialists)). The page also answers
+code-access questions (`Request::Code`), whole, like the bar.
 
 ## Guest MCP tools
 
@@ -653,6 +654,9 @@ approval is never put on it (see [Specialists](#specialists)).
 | `send_keys`       | mode  | Named keys or characters; critical       |
 | `interrupt`       | mode  | Escape; always critical                  |
 | `set_name`        | any   | Tell the host who you are                |
+| `read_diff`       | code  | Unified diff: working, branch, or all    |
+| `list_files`      | code  | Repository paths, paged                  |
+| `read_file`       | code  | One text file, numbered, by line range   |
 | `room_post`       | any   | A message to the room; never typed       |
 | `room_read`       | any   | The room's messages after `since`        |
 
@@ -660,6 +664,110 @@ approval is never put on it (see [Specialists](#specialists)).
 (`Mode::decide` is a plain guest's): "any" is every role, "mode" a guest
 as its mode allows, never a reviewer. A reviewer is not shown the tools it
 cannot use.
+for input; `tma_protocol::code::CodeAccess::decide` holds it for code
+(see [Code access](#code-access)), for guests and reviewers alike: a
+reviewer reads code as a guest does, asked for the same way, since a
+read is read-only.
+
+## Code access
+
+Guests can review the host's actual changes, read-only, under the
+[Visibility](#visibility) rule: the person decides who reads code, and
+nothing is read from anywhere but the host's own disk, by the host.
+
+- **Setting**: `code: off | ask | on` per share (`tma share --code`,
+  `tma acp --code`, the `share` tool's `code`, `/tma share code:<value>`),
+  default `ask`. An
+  agent's `share` (`tma mcp`) takes `off` or `ask` only: the model chose
+  the arguments, so `on` from it counts as `ask` and the person still
+  approves each guest. Only `tma share --code on` skips the question. The
+  host sends it as `HostMessage::SetCode` right after opening; the relay
+  offers the code tools only once it is not `off`. A session that never
+  says (an older host) is `off` on the relay, so it is never sent a call
+  it cannot answer. A specialist's share (#20, `specialist::ask`) is
+  always `off`: the specialist reads only the files the person approved
+  for its question, and the relay never offers it the code tools. Code
+  reads spend none of the host's model tokens (they run git, not the
+  agent), so the cost caps (#25) do not count them; the guest's requests
+  a minute does.
+- **Ask**: the first code read by a guest asks the person on their
+  surfaces, as any question (`Request::Code`: "guest Bob (codex, g2)
+  wants to read this repo's code (tma), read-only, for the share"). Yes or
+  no holds for that guest until the share ends (a yes for that repository
+  only, which matters for ACP shares, whose repository follows the shared
+  session); "end share" ends it; no
+  answer (nobody there) refuses this read and asks again next time. One
+  question at a time, so a burst of reads asks once. Join notes say
+  which access the guest has. A kicked guest reads nothing. An answer
+  decides who reads, not where it goes next: a guest let in can repeat
+  what it read, in the room (#21) as anywhere, so approve only guests
+  you would show the code to. The host
+  page, while open, is asked too, as for input (see [Web pages](#web-pages)):
+  approving a read from it extends the same trust in the relay that
+  approving input there does, and is less than that (a read is read-only
+  and fenced; input can run commands). `--no-host-page` keeps code
+  questions on this machine.
+- **Transport**: the relay forwards each call as `RelayMessage::Code
+  { request_id, call, guest }` and the host answers
+  `HostMessage::CodeResult { request_id, result }` (text, or a refusal
+  for the guest). With `--via sheprd` the same session code runs in the
+  host's process, so both transports share one path. At most 8 reads wait
+  per session on the relay, each for two minutes. The host bounds reads
+  itself rather than trusting the relay: at most 32 in flight and 4 per
+  guest, questions waiting for the person included, and at most 8 running
+  git, a slot taken only once the read is allowed, so a question one guest
+  left waiting never blocks another's reads. More are refused at once,
+  never queued.
+- **Scope**, checked on the host (`crates/cli/src/code/`): the git root
+  (`git rev-parse --show-toplevel`) of the directory the share started
+  in. Paths are relative, without `..`, `.`, empty parts, backslashes, or
+  NUL; `.git` is refused anywhere in a path. A file must be one git lists
+  (`ls-files --cached --others --exclude-standard`), so ignored files are
+  never read; every component is checked not to be a symbolic link, and
+  the resolved path must stay under the root. Paths with a git `filter`
+  attribute (set, unset, or valued: git-crypt, LFS, any clean/smudge
+  driver) are never read, listed, or diffed: the working copy of a
+  git-crypt file is its plaintext. Every git call is limited to the
+  pathspec `:(attr:!filter)`, so git skips them before running any
+  driver; `read_file` names the reason. Submodules are compared by their
+  recorded commit only (`--ignore-submodules=dirty`, `--submodule=short`,
+  whatever the host's `diff.submodule`): their files fall under none of
+  these rules, and checking one for local changes would run its filters.
+  Their files are not listed or read either. Secret-looking paths
+  (`tma_protocol::code::is_secret_path`: `.env*`, key and certificate
+  extensions, `*.tfstate`, `*.tfvars`, `*.ppk`, names holding `key`,
+  `secret`, `credential`, or `password`, names holding `token` unless
+  they are source or docs (`token.rs` is code, `token.json` a token),
+  `.ssh`, `.aws`, `.kube`, `.docker`, `kubeconfig`, `.netrc`, `.s3cfg`,
+  `.my.cnf`, `.dev.vars`, `service-account*`, `id_rsa*` but not `*.pub`,
+  ...) are refused with a clear message, left
+  out of listings, and excluded from diffs by pathspec (the diff header
+  counts them). The match is on names only, never content: a secret
+  in an ordinarily named file is read like any other, which the README
+  says.
+- **Reads**: `read_diff { scope: working | branch | all, offset }` runs
+  `git diff` with external diff drivers and text conversion off, against
+  `HEAD` (working) or the merge base with the remote's default branch,
+  else `main` or `master`; working and all also name new untracked files.
+  Output is paged by byte offset, cut at line ends, 64 KiB a page; git
+  output past 8 MiB is cut and said so. `list_files { under, offset }`
+  pages 1,000 paths. `read_file { path, start_line, end_line }` reads
+  UTF-8 text up to 4 MiB, numbered, a page at a time. Git runs with a
+  10 s limit, `core.fsmonitor` off, no optional locks, and `GIT_DIR`-style
+  variables removed. With filtered paths skipped and external diff and
+  text conversion off, a read runs no program the repository configures
+  (hooks never run for these commands).
+- **Audit**: code calls are audited like any tool, with the path a
+  `read_file` or `list_files` named (`AuditEvent::Call::path`, at most
+  256 characters), never what was read. The guest chose that path and
+  the host's agent can read the report (`share_audit`), so the host
+  shows it defused (`injection::defuse`) and, when the scanner flags it,
+  followed by `[WARNING possible prompt injection (...)]`. A recorded
+  share (#24) keeps each read the same way, with what came of it
+  (`recording::events::code_read`: "guest Bob (codex, g2) read_file
+  src/lib.rs: read", or "refused (...)"), and never the code itself.
+- **Untrusted output**: the guest gets each read inside a
+  `<tma-untrusted>` block (see [Threat model](#into-guest-agents)).
 
 ### Waiting for changes
 
@@ -845,8 +953,9 @@ with budgets and rules. All of it lives on the host
 this order, before the visibility step (so a refusal is never shown or
 asked, only noted to the person):
 
-1. **Rate**: requests a minute (input and mode requests the host handles),
-   per guest. A flood gets one note a minute, not one per request.
+1. **Rate**: requests a minute (input, mode requests, reviewer notes, and
+   code reads the host handles), per guest. A code read past it is
+   refused before it is admitted, asked, or run. A flood gets one note a minute, not one per request.
 2. **Mode**: `Mode::decide` with the guest's mode, as before.
 3. **Rules**, then **budgets**, on input the mode does not deny.
 
@@ -1490,6 +1599,19 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   as the `share_room_*` tools (`room::tool`), so mutes and closes wait for
   the relay as there. Room messages never reach the ACP agent: `tma acp`
   has no tma tools for it, and `/tma` answers go to the client alone.
+- **Code** (`tma acp --code off|ask|on`, default `ask`): reads follow
+  the shared session (`code::Place::Follow`): each goes to the git root of
+  that session's working directory, the absolute `cwd` the client opened
+  it with (`session/new` or `session/load`, `State::shared_cwd`), never
+  the directory the client started `tma acp` in. With no session yet, or
+  one opened without an absolute `cwd`, there is nothing to read. A yes
+  holds for the repository it was given for only: after the person
+  switches to a session in another repository, each guest is asked again;
+  a no holds for the share. The question names the repository. It is
+  asked in the client's permission dialog ("Let this guest read the
+  code"), bound to the shared session like a mode request since nothing
+  is delivered; the person's command line, never the agent, sets the
+  access.
 - **Reviewers** (#19, `tma acp --reviewer`): the reviewer link and its
   paste block are in `/tma`'s answer (printable, in a code block). The
   conversation goes to the host with its typed status (`State::rendered`,
@@ -1631,7 +1753,15 @@ person for the guest.
   output cannot close the block. Every new guest tool that returns session
   content (code, reviews, rooms) must use it, and so does any host text a
   guest reads: a refusal by one of the host's rules names the rule
-  (cleaned) inside `<tma-untrusted source="rule">`. `tma join`'s human viewer
+  (cleaned) inside `<tma-untrusted source="rule">`. The code tools do, as
+  `source="diff"`, `"files"`, and `"file"` (wrapped on the relay, in
+  `crates/relay/src/code.rs`, so both transports share it; a refusal
+  stays plain text, as the screen tools' errors do). Code is wrapped by
+  `untrusted_code_block`: hidden characters there are shown as `\u{200d}`
+  escapes, with a line before the block counting them, instead of being
+  dropped, since in code they change meaning (`isAdmin` and `isAdmin`
+  plus a zero-width joiner are two variables) and a review must see
+  them. `tma join`'s human viewer
   unwraps it (`untrusted_body`); it shows the defused text (`&lt;`,
   `(tma`) in the rare places the screen held such markup. The browser
   viewer at the join link is for people: it puts the screen in the page as

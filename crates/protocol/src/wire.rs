@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Input, Mode,
+    code::{CodeAccess, CodeCall, CodeResult},
     guest::{Guest, GuestStatus},
     review::Review,
     room::RoomMessage,
@@ -118,6 +119,16 @@ pub enum HostMessage {
     /// keep their access.
     Lock {
         locked: bool,
+    },
+    /// Whether guests may read the repository's code. Sent after
+    /// [`HostMessage::Open`]; until then, and from older hosts, it is off.
+    SetCode {
+        code: CodeAccess,
+    },
+    /// Answer to [`RelayMessage::Code`].
+    CodeResult {
+        request_id: u64,
+        result: CodeResult,
     },
     /// What one guest's prompts have cost so far, by [`Guest::id`], for
     /// the guest's own `session_info`. Sent before a refusal it explains.
@@ -316,6 +327,15 @@ pub enum RelayMessage {
     Audit {
         entry: AuditEntry,
     },
+    /// A guest reads code. The host decides on its own (its code access,
+    /// the person's answer, its path rules) and answers
+    /// [`HostMessage::CodeResult`]. Sent only to hosts that sent
+    /// [`HostMessage::SetCode`].
+    Code {
+        request_id: u64,
+        call: CodeCall,
+        guest: Guest,
+    },
     /// A message posted to the room, by a guest or by the host. Never
     /// input: the host shows it and keeps it, and its agent reads it only
     /// by asking. Hosts that predate rooms ignore it.
@@ -382,6 +402,10 @@ pub enum AuditEvent {
         outcome: CallOutcome,
         request_bytes: u64,
         response_bytes: u64,
+        /// The path a code read named, never what it read; absent for
+        /// other tools and from older relays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
 }
 
@@ -399,6 +423,9 @@ pub enum GuestTool {
     RequestMode,
     SendMessage,
     SetName,
+    ReadDiff,
+    ListFiles,
+    ReadFile,
     RoomPost,
     RoomRead,
     PostReview,
@@ -693,12 +720,17 @@ mod tests {
                     outcome: CallOutcome::Ok,
                     request_bytes: 80,
                     response_bytes: 2_000,
+                    path: None,
                 },
             },
         };
         let json = serde_json::to_string(&audit)?;
         assert!(json.contains("\"tool\":\"read_screen\""), "{json}");
         assert!(json.contains("\"kind\":\"call\""), "{json}");
+        assert!(
+            !json.contains("path"),
+            "older hosts see what they know: {json}"
+        );
         assert_eq!(serde_json::from_str::<RelayMessage>(&json)?, audit);
         Ok(())
     }

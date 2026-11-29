@@ -639,7 +639,16 @@ pub(super) async fn fake_relay_recording(
         record,
     )
     .await?;
-    Ok((link, accept.await??))
+    let mut socket = accept.await??;
+    // Opening ends with the host's code access: off unless offered.
+    let code = from_host(&mut socket).await?;
+    anyhow::ensure!(
+        code == HostMessage::SetCode {
+            code: tma_protocol::code::CodeAccess::Off
+        },
+        "{code:?}"
+    );
+    Ok((link, socket))
 }
 
 /// The next message the host sent the relay.

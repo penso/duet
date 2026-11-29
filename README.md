@@ -229,7 +229,11 @@ never sees it), and `/tma mode <mode>`, `/tma guests`, `/tma kick <name>`,
 <name> | close | open]`, or `/tma stop` to control the share.
 `tma acp --reviewer` adds a reviewer link to `/tma`'s answer: reviewers
 read, wake when a turn ends, and post notes, which `/tma` lists; they
-can never prompt the agent.
+can never prompt the agent. `tma acp --code off|ask|on` (default `ask`)
+sets [code access](#code-access) to the repository of the session you
+are in (its working directory, not where the client started `tma acp`);
+with `ask`, the client's permission dialog asks you on each guest's first
+read, and again if you switch to a session in another repository.
 
 Guests read the session the client used last: prompts, answers, and tool
 calls, never the agent's reasoning or the context a client adds to a
@@ -578,8 +582,42 @@ Guest tools:
 | `send_message` | A note to the human, never typed |
 | `post_review` | Reviewers only: a review note for the human, never typed |
 | `set_name` | Tell the host who you are |
+| `read_diff` | The host's changes as a unified diff: uncommitted, the branch's commits, or both |
+| `list_files` | Paths in the host's repository |
+| `read_file` | One text file of the repository, with line numbers |
 | `room_post` | Post to the share's room, a chat with the host and the other guests |
 | `room_read` | Read the room: newer messages with `since` |
+
+### Code access
+
+Guests can review the code your agent works on, read-only: the code tools
+read the git repository of the directory the share started in.
+`tma share --code off|ask|on`, the `share` tool's `code` argument, and
+`/tma share code:off` set it; the default is `ask`. Only `tma share --code
+on`, your own command line, lets guests read unasked: an agent's `share`
+can ask for `off` or `ask`, and `on` from it counts as `ask`, so a prompt
+injection cannot open your code. With `ask`, the first time each
+guest reads code you are asked ("guest Bob (codex, g2) wants to read this
+repo's code"), on your terminal and on your private host page if it is
+open, and your answer holds for that guest until the share ends. Join
+notes say which access a guest has. Reviewers read code the same way,
+asked as reviewers.
+
+Your machine decides and serves every read, never the relay. Reads stay
+inside the repository: no `..`, absolute paths, or symbolic links; never
+`.git`, files git ignores, files with a git `filter` attribute (git-crypt,
+LFS: their working copy may be the decrypted form of a secret), or
+secret-looking paths (`.env*`, `*.pem`, `*key*`, `*.tfstate`,
+`kubeconfig`, `.docker/`, token files, credentials files, and the like),
+all of which are also left out of listings and diffs. A submodule shows
+only as its commit changing: its files are never diffed, listed, or read. Secrets are recognized by name only: a secret in a
+file with an ordinary name is shared like any other file, so keep code
+access off for repositories that hold such files. Diffs and files come in bounded pages (64 KiB; files
+up to 4 MiB), and guests get them inside `<tma-untrusted>` blocks, like
+the screen, with hidden characters shown as `\u{...}` escapes so a
+review sees them. The audit log records which paths guests read, never their
+content, and flags a path that looks like a prompt injection; a
+recorded share keeps the same, never the code.
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
@@ -647,6 +685,10 @@ tma exposes a live terminal, so it is built to fail closed:
   caps, guests per session, request size, host bandwidth, and an idle
   timeout, with `429` and `Retry-After`. The host sees who joined, from
   where, and every guest call (tool, outcome, size, never content).
+- **Code is read-only, opt-in per guest, and fenced.** With code access
+  on or approved, guests read your repository's diff and files, never
+  ignored, secret-looking, or `.git` files, nothing outside it, and
+  through no symbolic link (see [Code access](#code-access)).
 - **Guest content is untrusted, both ways.** Your agent gets every guest
   prompt inside a `<tma-guest-prompt from="guest Alex (codex, g2)">` block
   (one bracketed line where it is typed into a terminal) saying it is an

@@ -324,13 +324,17 @@ async fn consult(
 }
 
 /// What a specialist's share offers: one guest, admitted and closed to
-/// others in the same step, and no reviewer link (#19), which would be a
-/// second way in.
-const OFFER: host::Offer = host::Offer {
-    reviewers: false,
-    admit: Some(1),
-};
-const _: () = assert!(!OFFER.reviewers && matches!(OFFER.admit, Some(1)));
+/// others in the same step, no reviewer link (#19), which would be a
+/// second way in, and no code (#18): the specialist reads only the files
+/// the person approved for its question, never the repository.
+fn offer() -> host::Offer {
+    host::Offer {
+        reviewers: false,
+        admit: Some(1),
+        code: tma_protocol::code::CodeAccess::Off,
+        ..host::Offer::default()
+    }
+}
 
 /// `via`, asking for no host page (#17): a specialist's share is answered
 /// by nobody, and a page could post mode changes, kicks, and locks.
@@ -384,7 +388,7 @@ impl Opening<'_> {
             size,
             label,
             view,
-            OFFER,
+            offer(),
             None,
         )
         .await
@@ -518,6 +522,16 @@ impl Surface for NotesOnly {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A specialist's share lets one guest in, no reviewer, and no code:
+    /// it reads only the files approved for its question (#18).
+    #[test]
+    fn a_specialists_share_offers_one_guest_and_no_code() {
+        let offer = offer();
+        assert!(!offer.reviewers);
+        assert_eq!(offer.admit, Some(1));
+        assert_eq!(offer.code, tma_protocol::code::CodeAccess::Off);
+    }
     use crate::{
         mcp_peer::{Client, tests::pair},
         surface::Request,
