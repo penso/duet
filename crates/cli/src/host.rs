@@ -67,11 +67,26 @@ pub(crate) struct Question {
 pub(crate) struct Note {
     pub(crate) text: String,
     pub(crate) shown: Option<oneshot::Sender<bool>>,
+    /// Guests or the relay caused it (a room post, a join, an audit line),
+    /// rather than the person or tma: the `tma share` bar queues these, so
+    /// a flood of them never holds back the person's own notes.
+    pub(crate) from_guest: bool,
 }
 
 impl Note {
     pub(crate) fn plain(text: String) -> Self {
-        Self { text, shown: None }
+        Self {
+            text,
+            shown: None,
+            from_guest: false,
+        }
+    }
+
+    pub(crate) fn from_guest(text: String) -> Self {
+        Self {
+            from_guest: true,
+            ..Self::plain(text)
+        }
     }
 }
 
@@ -471,7 +486,7 @@ impl Link {
             },
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
-                supervisor.note(format!("{who} says: {}", printable(&text, 200)));
+                supervisor.guest_note(format!("{who} says: {}", printable(&text, 200)));
             },
             RelayMessage::GuestChanged { guest, change } => {
                 let who = guests::who(Some(&guest));
@@ -480,7 +495,7 @@ impl Link {
                     GuestChange::Renamed => "renamed itself",
                     GuestChange::Left => "left",
                 };
-                supervisor.note(format!("{who} {what}"));
+                supervisor.guest_note(format!("{who} {what}"));
             },
             RelayMessage::Guests { guests } => {
                 if let Some(reply) = self.lists.pop_front() {
@@ -489,16 +504,16 @@ impl Link {
             },
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
-                    supervisor.note(note);
+                    supervisor.guest_note(note);
                 }
             },
             RelayMessage::Room { message } => {
                 if let Some(note) = self.room.receive(message) {
-                    supervisor.note(note);
+                    supervisor.guest_note(note);
                 }
             },
             RelayMessage::Error { message } => {
-                supervisor.note(format!("relay says: {}", printable(&message, 200)));
+                supervisor.guest_note(format!("relay says: {}", printable(&message, 200)));
             },
             RelayMessage::Opened { .. } => {},
         }

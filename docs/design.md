@@ -273,10 +273,14 @@ confirms it showed the note whole (`Surface::show_input`): the approve pane
 once the line is written to a connected pane; the `tma share` bar only when
 no question or other delivery note holds it and the note fits the window,
 and then the note stays its full five seconds, other notes waiting behind it
-and a question drawn below it rather than over it. Any other note stays at
-least two seconds before the next one waiting replaces it, so a quick
-second note (a guest's room post, then another) never hides the first; up
-to 64 wait, and past that the bar says how many it skipped. A note not confirmed (a
+and a question drawn below it rather than over it. Notes guests or the
+relay caused (room posts, joins, audit lines; `Supervisor::guest_note`)
+queue: each stays at least two seconds before the next replaces it, so a
+quick second note never hides the first. Up to 64 wait, and past that the
+bar says how many it skipped. The person's own notes (a mode change, the
+link, the share ending) never wait behind them: they show at once, and a
+guest's note they cut short shows again after. A question hides plain
+notes, so their time waits for it to go. A note not confirmed (a
 full queue, a pane gone, a busy bar) turns into a question, or a refusal
 with nothing to ask. Denials and timeouts reach the
 guest as `Denied` and `NoSupervisor`. Joins, renames, leaves, mode changes,

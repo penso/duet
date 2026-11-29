@@ -139,7 +139,7 @@ pub(crate) async fn serve(
                     let _ = reply.send(Answer::Unavailable);
                 }
             },
-            Some(Note { text, shown }) = notes.recv() => {
+            Some(Note { text, shown, .. }) = notes.recv() => {
                 // The pane prints every note on its own line and never
                 // replaces one: written to a connected pane is shown.
                 let sent = match client.as_mut() {

@@ -17,14 +17,18 @@ pub(crate) const PREFIX: u8 = 0x1d;
 
 const NOTE_FOR: Duration = Duration::from_secs(5);
 
-/// A note is up at least this long before the next one waiting replaces
+/// A note is up at least this long before a guest's note waiting replaces
 /// it, so a quick second note (a guest's room post, then another) can
 /// never hide the first from the person.
 const NOTE_AT_LEAST: Duration = Duration::from_secs(2);
 
-/// Notes kept waiting for the bar; past this, the oldest are skipped and
-/// the bar says how many.
+/// Guests' notes kept waiting for the bar; past this, the oldest are
+/// skipped and the bar says how many.
 const PENDING_NOTES: usize = 64;
+
+/// The person's own notes kept waiting while a question or a delivery note
+/// holds the bar; they are few, and the newest matter most.
+const OWN_NOTES: usize = 8;
 
 /// What a key press meant.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,9 +55,12 @@ pub(crate) struct Overlay {
     /// The note up is a delivery note ("delivering for ..."): it stays for
     /// its whole time, and other notes wait behind it.
     sticky: bool,
-    /// Notes waiting for the bar, oldest first.
-    pending: VecDeque<String>,
-    /// Notes skipped because too many waited, not yet told.
+    /// The person's own notes waiting for the bar, oldest first: they go
+    /// before any guest's note.
+    own: VecDeque<String>,
+    /// Notes guests or the relay caused, waiting for the bar, oldest first.
+    guests: VecDeque<String>,
+    /// Guests' notes skipped because too many waited, not yet told.
     skipped: usize,
     prefix: bool,
     /// The agent's screen as the host terminal shows it, to repaint the
@@ -70,7 +77,8 @@ impl Overlay {
             shown_at: None,
             note: None,
             sticky: false,
-            pending: VecDeque::new(),
+            own: VecDeque::new(),
+            guests: VecDeque::new(),
             skipped: 0,
             prefix: false,
             screen: parser(rows, cols),
@@ -101,24 +109,62 @@ impl Overlay {
         self.draw(out)
     }
 
-    /// Show a note. It waits while the note up is a delivery note, has
-    /// been up less than [`NOTE_AT_LEAST`], or others wait before it.
+    /// A note from the person's side or tma: a mode change, the link, the
+    /// share ending. It shows at once, unless a question or a delivery note
+    /// holds the bar, and then right after: never behind guests' notes.
     pub(crate) fn note(&mut self, out: &mut impl Write, text: String) -> std::io::Result<()> {
-        if self.delivery_note_up() || !self.pending.is_empty() || self.note_is_new() {
+        if !self.questions.is_empty() || self.delivery_note_up() {
+            if self.own.len() == OWN_NOTES {
+                self.own.pop_front();
+            }
+            self.own.push_back(text);
+            return Ok(());
+        }
+        self.put_up(Note::new(text, false), false);
+        self.draw(out)
+    }
+
+    /// A note guests or the relay caused: a room post, a join, an audit
+    /// line. It waits its turn, behind the person's notes, a question, a
+    /// delivery note, the note up until it had [`NOTE_AT_LEAST`], and the
+    /// guests' notes before it, so each one gets its time on the bar.
+    pub(crate) fn guest_note(&mut self, out: &mut impl Write, text: String) -> std::io::Result<()> {
+        if !self.questions.is_empty()
+            || self.delivery_note_up()
+            || self.note_is_new()
+            || !self.own.is_empty()
+            || !self.guests.is_empty()
+        {
             self.wait(text);
             return Ok(());
         }
-        self.note = Some(Note::new(text));
-        self.sticky = false;
+        self.put_up(Note::new(text, true), false);
         self.draw(out)
     }
 
     fn wait(&mut self, text: String) {
-        if self.pending.len() == PENDING_NOTES {
-            self.pending.pop_front();
+        if self.guests.len() >= PENDING_NOTES {
+            self.guests.pop_front();
             self.skipped += 1;
         }
-        self.pending.push_back(text);
+        self.guests.push_back(text);
+    }
+
+    /// Put `note` up. A guest's note it replaces before its time shows
+    /// again next; so does one of the person's when `keep_own` (a delivery
+    /// note replaces it), though not when a newer one of theirs does.
+    fn put_up(&mut self, note: Note, keep_own: bool) {
+        if self.note_is_new()
+            && let Some(old) = self.note.take()
+        {
+            if old.from_guest {
+                self.guests.push_front(old.text);
+            } else if keep_own {
+                self.own.push_front(old.text);
+            }
+        }
+        self.note = Some(note);
+        self.sticky = false;
     }
 
     /// The note up is still within its [`NOTE_AT_LEAST`].
@@ -146,12 +192,7 @@ impl Overlay {
             return Ok(false);
         }
         // A plain note it replaces before its time shows again after it.
-        if self.note_is_new()
-            && let Some(note) = self.note.take()
-        {
-            self.pending.push_front(note.text);
-        }
-        self.note = Some(Note::new(text));
+        self.put_up(Note::new(text, false), true);
         self.sticky = true;
         self.draw(out)?;
         Ok(true)
@@ -165,17 +206,35 @@ impl Overlay {
                 .is_some_and(|note| Instant::now() < note.until)
     }
 
-    /// Drop an expired note, and show the next one waiting once the note
-    /// up has had its time: a delivery note its whole time, any other
-    /// [`NOTE_AT_LEAST`].
+    /// Drop an expired note, and show the next one waiting: the person's
+    /// own first, at once, then guests' notes, each once the note up had
+    /// its time (a delivery note its whole time, any other
+    /// [`NOTE_AT_LEAST`]). A question hides plain notes, so their time
+    /// waits for it to go.
     pub(crate) fn tick(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        let now = Instant::now();
+        let expired = self.note.as_ref().is_some_and(|note| now >= note.until);
+        if !self.questions.is_empty() {
+            // A delivery note shows beside a question and runs out as usual.
+            if self.sticky && expired {
+                self.note = None;
+                self.sticky = false;
+                self.draw(out)?;
+            }
+            return Ok(());
+        }
+        if self.delivery_note_up() {
+            return Ok(());
+        }
+        if let Some(text) = self.own.pop_front() {
+            self.put_up(Note::new(text, false), false);
+            return self.draw(out);
+        }
         let Some(note) = &self.note else {
             return self.next(out);
         };
-        let now = Instant::now();
-        let expired = now >= note.until;
-        let had_its_time = !self.sticky && now >= note.shown + NOTE_AT_LEAST;
-        if expired || (had_its_time && !self.pending.is_empty()) {
+        let had_its_time = now >= note.shown + NOTE_AT_LEAST;
+        if expired || (had_its_time && !self.guests.is_empty()) {
             self.note = None;
             self.sticky = false;
             self.next(out)?;
@@ -186,21 +245,29 @@ impl Overlay {
         Ok(())
     }
 
-    /// With the bar free, show the next note waiting, or how many were
-    /// skipped.
+    /// With the bar free, show the next guest's note waiting, or how many
+    /// were skipped.
     fn next(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         let text = if self.skipped > 0 {
             let skipped = std::mem::take(&mut self.skipped);
-            format!(
-                "{skipped} notes skipped: too many at once (share_room_read and the audit log keep them)"
-            )
-        } else if let Some(next) = self.pending.pop_front() {
+            format!("{skipped} guest notes skipped: too many at once")
+        } else if let Some(next) = self.guests.pop_front() {
             next
         } else {
             return Ok(());
         };
-        self.note = Some(Note::new(text));
+        self.note = Some(Note::new(text, true));
         self.draw(out)
+    }
+
+    /// The last question went: a plain note it hid gets its whole time.
+    fn question_gone(&mut self) {
+        if self.sticky {
+            return;
+        }
+        if let Some(note) = &mut self.note {
+            *note = Note::new(std::mem::take(&mut note.text), note.from_guest);
+        }
     }
 
     pub(crate) fn key(&mut self, out: &mut impl Write, bytes: &[u8]) -> std::io::Result<KeyAction> {
@@ -221,6 +288,9 @@ impl Overlay {
             {
                 let _ = question.reply.send(answer);
                 self.shown_at = (!self.questions.is_empty()).then(Instant::now);
+                if self.questions.is_empty() {
+                    self.question_gone();
+                }
                 self.draw(out)?;
             }
             return Ok(KeyAction::Nothing);
@@ -348,20 +418,23 @@ impl Overlay {
     }
 }
 
-/// A note on the bar: its text, when it went up, and until when it stays.
+/// A note on the bar: its text, when it went up, until when it stays, and
+/// whether guests or the relay caused it.
 struct Note {
     text: String,
     shown: Instant,
     until: Instant,
+    from_guest: bool,
 }
 
 impl Note {
-    fn new(text: String) -> Self {
+    fn new(text: String, from_guest: bool) -> Self {
         let shown = Instant::now();
         Self {
             text,
             shown,
             until: shown + NOTE_FOR,
+            from_guest,
         }
     }
 }
@@ -510,11 +583,11 @@ mod tests {
     fn quick_notes_each_get_their_time_on_the_bar() -> std::io::Result<()> {
         let mut overlay = Overlay::new(24, 80);
         let mut out = Vec::new();
-        overlay.note(
+        overlay.guest_note(
             &mut out,
             "room: guest Bo (codex, g2): the real message".into(),
         )?;
-        overlay.note(&mut out, "room: guest Bo (codex, g2): never mind".into())?;
+        overlay.guest_note(&mut out, "room: guest Bo (codex, g2): never mind".into())?;
         // The second waits: the first is up, not replaced.
         assert!(overlay.text().is_some_and(|text| text.contains("real")));
         overlay.tick(&mut out)?;
@@ -527,13 +600,13 @@ mod tests {
             ]
         );
         // A note alone stays its whole time.
-        overlay.note(&mut out, "alone".into())?;
+        overlay.guest_note(&mut out, "alone".into())?;
         overlay.age_note(NOTE_AT_LEAST);
         overlay.tick(&mut out)?;
         assert!(overlay.text().is_some_and(|text| text.contains("alone")));
         // A delivery note shows at once; the note it replaced comes back.
         let mut overlay = Overlay::new(24, 80);
-        overlay.note(&mut out, "room: first".into())?;
+        overlay.guest_note(&mut out, "room: first".into())?;
         assert!(overlay.show_whole(&mut out, "delivering for guest: x".into())?);
         assert_eq!(
             shown_until_empty(&mut overlay, &mut out)?,
@@ -543,20 +616,100 @@ mod tests {
     }
 
     #[test]
-    fn too_many_notes_at_once_are_counted_not_lost_silently() -> std::io::Result<()> {
+    fn too_many_guest_notes_at_once_are_counted() -> std::io::Result<()> {
         let mut overlay = Overlay::new(24, 80);
         let mut out = Vec::new();
         for n in 0..=PENDING_NOTES + 3 {
-            overlay.note(&mut out, format!("note {n}"))?;
+            overlay.guest_note(&mut out, format!("note {n}"))?;
         }
         let shown = shown_until_empty(&mut overlay, &mut out)?;
         assert_eq!(shown.first().map(String::as_str), Some("tma > note 0"));
-        assert!(shown[1].contains("3 notes skipped"), "{shown:?}");
+        assert_eq!(shown[1], "tma > 3 guest notes skipped: too many at once");
         assert_eq!(shown.len(), 2 + PENDING_NOTES, "{shown:?}");
         assert_eq!(
             shown.last().map(String::as_str),
             Some(format!("tma > note {}", PENDING_NOTES + 3).as_str())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn guests_notes_never_hold_back_the_persons_own() -> std::io::Result<()> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        for n in 0..20 {
+            overlay.guest_note(&mut out, format!("room: spam {n}"))?;
+        }
+        overlay.note(&mut out, "guests are now in mode auto".into())?;
+        assert!(
+            overlay
+                .text()
+                .is_some_and(|text| text.contains("mode auto"))
+        );
+        // A flood after it does not replace it before its time, nor skip it.
+        for n in 0..8 {
+            overlay.guest_note(&mut out, format!("room: more {n}"))?;
+        }
+        overlay.tick(&mut out)?;
+        assert!(
+            overlay
+                .text()
+                .is_some_and(|text| text.contains("mode auto"))
+        );
+        // The guest's note it cut short shows again after it.
+        let shown = shown_until_empty(&mut overlay, &mut out)?;
+        assert_eq!(shown[1], "tma > room: spam 0", "{shown:?}");
+        assert_eq!(shown.len(), 1 + 20 + 8, "{shown:?}");
+        // Past the queue's limit, the person's note is still never skipped.
+        for n in 0..PENDING_NOTES + 20 {
+            overlay.guest_note(&mut out, format!("room: spam {n}"))?;
+        }
+        overlay.note(&mut out, "guests are now in mode bypass".into())?;
+        assert!(
+            overlay
+                .text()
+                .is_some_and(|text| text.contains("mode bypass"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn notes_wait_out_a_question_rather_than_run_out_under_it() -> std::io::Result<()> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        let _answer = question(&mut overlay, &mut out)?;
+        overlay.guest_note(
+            &mut out,
+            "room: guest Bo (codex, g2): the real message".into(),
+        )?;
+        overlay.guest_note(&mut out, "room: guest Bo (codex, g2): never mind".into())?;
+        overlay.note(&mut out, "guests are now in mode ask".into())?;
+        for _ in 0..5 {
+            overlay.age_note(NOTE_FOR);
+            overlay.tick(&mut out)?;
+            assert!(overlay.text().is_some_and(|text| text.contains("y once")));
+        }
+        overlay.arm_now();
+        overlay.key(&mut out, b"n")?;
+        overlay.tick(&mut out)?;
+        assert_eq!(
+            shown_until_empty(&mut overlay, &mut out)?,
+            [
+                "tma > guests are now in mode ask",
+                "tma > room: guest Bo (codex, g2): the real message",
+                "tma > room: guest Bo (codex, g2): never mind",
+            ]
+        );
+        // A note already up when a question comes gets its time after it.
+        let mut overlay = Overlay::new(24, 80);
+        overlay.guest_note(&mut out, "room: up first".into())?;
+        let _answer = question(&mut overlay, &mut out)?;
+        overlay.age_note(NOTE_FOR);
+        overlay.tick(&mut out)?;
+        overlay.arm_now();
+        overlay.key(&mut out, b"n")?;
+        overlay.tick(&mut out)?;
+        assert_eq!(overlay.text().as_deref(), Some("tma > room: up first"));
         Ok(())
     }
 
