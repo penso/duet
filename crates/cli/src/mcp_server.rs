@@ -53,6 +53,10 @@ struct Active {
     mode: Mode,
     ttl: Duration,
     link: String,
+    /// An owner-only file holding the private host page's link. The link
+    /// itself never goes in a tool reply: guests may read this agent's
+    /// conversation or screen.
+    host_link_file: Option<invite::HostPageFile>,
     audit: AuditLog,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -220,7 +224,7 @@ async fn call(
             match create(relay, peer, feed, args).await {
                 Ok(share) => {
                     let text = format!(
-                        "{}\nShared: {}.\n{}\nGive the user this block to send.{}",
+                        "{}\nShared: {}.\n{}\nGive the user this block to send.{}{}",
                         invite::banner(&share.label, share.mode, share.ttl, &share.link),
                         share.about,
                         share.approvals,
@@ -235,6 +239,7 @@ async fn call(
                             },
                             _ => "",
                         },
+                        host_link_note(&share),
                     );
                     *active = Some(share);
                     ok(text)
@@ -244,8 +249,12 @@ async fn call(
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}) at {}\nHow it works: {}.",
-                share.label, share.mode, share.link, share.about,
+                "Shared as {} ({}) at {}\nHow it works: {}.{}",
+                share.label,
+                share.mode,
+                share.link,
+                share.about,
+                host_link_note(share),
             ),
             None => "Not shared.".into(),
         }),
@@ -390,6 +399,10 @@ async fn create(
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
     let link = host::open(&via, mode, ttl, source.size, &source.label, source.view).await?;
     let join_link = link.join_link.clone();
+    let host_link_file = match &link.host_link {
+        Some(host_link) => Some(invite::HostPageFile::save(host_link)?),
+        None => None,
+    };
     let audit = link.audit.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
@@ -445,7 +458,7 @@ async fn create(
         None => false,
     };
     source.start_feed(events_tx.clone());
-    let supervisor = Supervisor::new(surfaces);
+    let supervisor = supervisor(surfaces, link.page_surface(), source.takes_input);
     let task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),
@@ -462,10 +475,38 @@ async fn create(
         mode,
         ttl,
         link: join_link,
+        host_link_file,
         audit,
         events: events_tx,
         task,
     })
+}
+
+/// The host page, while open, is asked alongside `surfaces`; never for a
+/// source that cannot show guest input at all, whose input stays refused.
+fn supervisor(
+    surfaces: Vec<Arc<dyn Surface>>,
+    page: Option<Arc<dyn Surface>>,
+    takes_input: bool,
+) -> Supervisor {
+    Supervisor::new(surfaces).with_companion(page.filter(|_| takes_input))
+}
+
+/// The private host page, for the user only: told apart from the paste
+/// block, which goes to guests.
+fn host_link_note(share: &Active) -> String {
+    share
+        .host_link_file
+        .as_ref()
+        .map(invite::HostPageFile::path)
+        .map_or_else(String::new, |path| {
+            format!(
+                "\n\nThe user's private host page (watch and approve guests from any browser or \
+                 phone) is in {}: tell the user to open that file themselves. Never read it, \
+                 print it, or pass it on: guests may see this conversation.",
+                path.display()
+            )
+        })
 }
 
 /// The agent cannot be told the moment an approved message lands in the
@@ -509,13 +550,43 @@ fn error_result(text: String) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use tma_protocol::{Input, wire::HostMessage};
+
     use super::*;
+    use crate::{
+        host::Answer,
+        page::Page,
+        surface::{Asked, Request as Asking},
+    };
 
     #[test]
     fn opencode_1_shares_say_guests_cannot_send() {
         let text = approvals(Kind::Inbox, false, true, true);
         assert!(text.contains("guests can read what you post but not send"));
         assert!(approvals(Kind::Transcript, true, true, false).contains("as a tma question"));
+    }
+
+    #[tokio::test]
+    async fn the_host_page_cannot_approve_input_a_source_refuses() {
+        let (page, mut out) = Page::new();
+        page.set_open(true);
+        let asked = Asked {
+            who: "guest Bob (codex, g2)".into(),
+            request: Asking::Input(Input::Prompt {
+                text: "run the tests".into(),
+            }),
+        };
+        let page: Arc<dyn Surface> = Arc::new(page);
+        let refusing = supervisor(Vec::new(), Some(page.clone()), false);
+        let refused = tokio::time::timeout(Duration::from_secs(1), refusing.ask(&asked)).await;
+        assert!(matches!(refused, Ok(Answer::Unavailable)), "{refused:?}");
+        assert!(out.try_recv().is_err(), "the page was asked");
+        let taking = supervisor(Vec::new(), Some(page), true);
+        drop(taking.ask(&asked));
+        assert!(
+            matches!(out.try_recv(), Ok(HostMessage::PageAsk { .. })),
+            "the page is asked when the source takes input"
+        );
     }
 
     #[test]
