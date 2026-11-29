@@ -27,6 +27,9 @@ fn tma() -> Command {
         "HC_TERMINAL_ID",
         "SHEPRD_CHAT_ENDPOINT",
         "TMA_RELAY",
+        // The host page stays on (#17's default): the specialist's shares
+        // must still ask for none.
+        "TMA_NO_HOST_PAGE",
     ] {
         command.env_remove(var);
     }

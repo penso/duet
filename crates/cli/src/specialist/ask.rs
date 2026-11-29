@@ -320,6 +320,18 @@ async fn consult(
     Ok((ended, joined.load(Ordering::Relaxed)))
 }
 
+/// `via`, asking for no host page (#17): a specialist's share is answered
+/// by nobody, and a page could post mode changes, kicks, and locks.
+fn without_host_page(via: &host::Via) -> host::Via {
+    match via {
+        host::Via::Relay { url, .. } => host::Via::Relay {
+            url: url.clone(),
+            host_page: false,
+        },
+        other => other.clone(),
+    }
+}
+
 /// What a share for a specialist is opened with.
 struct Opening<'a> {
     via: &'a host::Via,
@@ -350,17 +362,14 @@ impl Opening<'_> {
     ) -> Result<Share, String> {
         // One guest, admitted and locked out to others atomically by the
         // relay; the lock after the first join stays for older relays.
-        let mut link = host::open_for(
-            self.via,
-            Mode::ReadOnly,
-            self.ttl,
-            size,
-            label,
-            view,
-            Some(1),
-        )
-        .await
-        .map_err(|error| format!("could not open a share for the specialist: {error:#}"))?;
+        let via = without_host_page(self.via);
+        let mut link = host::open_for(&via, Mode::ReadOnly, self.ttl, size, label, view, Some(1))
+            .await
+            .map_err(|error| format!("could not open a share for the specialist: {error:#}"))?;
+        if link.host_link.is_some() {
+            // Nobody would watch it, and a host page can set the mode.
+            return Err("the relay opened a host page for the specialist's share".into());
+        }
         let (watch_tx, watch_rx) = mpsc::channel(16);
         link.watch(watch_tx);
         let join_link = link.join_link.clone();
@@ -510,6 +519,18 @@ mod tests {
         assert!(handle.is_finished(), "aborted");
         let done = tokio::spawn(async { Ok(()) });
         assert!(!end(done, Duration::from_secs(5)).await);
+    }
+
+    #[test]
+    fn a_specialist_share_never_asks_for_a_host_page() {
+        let via = host::Via::Relay {
+            url: "https://r".into(),
+            host_page: true,
+        };
+        assert!(matches!(
+            without_host_page(&via),
+            host::Via::Relay { url, host_page: false } if url == "https://r"
+        ));
     }
 
     #[test]
