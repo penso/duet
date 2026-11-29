@@ -45,7 +45,6 @@ pub(crate) fn code_read(who: &str, call: &CodeCall, result: &CodeResult) -> Stri
         },
         CodeCall::ReadFile { path, .. } => format!("read_file {}", printable(path, 120)),
     };
-    let what = injection::defuse(&what);
     let flag = call
         .path()
         .and_then(|path| injection::warning(&injection::scan(path)))
@@ -55,7 +54,8 @@ pub(crate) fn code_read(who: &str, call: &CodeCall, result: &CodeResult) -> Stri
         CodeResult::Ok { .. } => "read".to_owned(),
         CodeResult::Error { message } => format!("refused ({})", printable(message, 200)),
     };
-    format!("{flag}{who} {what}: {came}")
+    // Defused whole: a refusal quotes the guest's path too.
+    injection::defuse(&format!("{flag}{who} {what}: {came}"))
 }
 
 /// What came of request `request_id`, as the relay names it.
