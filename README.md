@@ -126,7 +126,8 @@ reply names an owner-only file holding it instead.
 Open it on your phone to see each guest request in full, who sent it and
 when, with **Allow** and **Deny**; the guest list with **Remove**; close
 the share to newcomers; and change the guests' mode (except to bypass,
-which only your terminal can grant). While the page is in front of you,
+which only your terminal can grant: a guest asking for bypass is never
+asked on the page either). While the page is in front of you,
 each request is asked there **and** where you would be asked anyway (the
 terminal bar, the approve pane, your harness's dialog): the first answer
 wins and the other question goes away, so a tab left open elsewhere takes

@@ -27,12 +27,12 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use tma_protocol::{visibility::Reach, wire::HostMessage};
+use tma_protocol::{Mode, visibility::Reach, wire::HostMessage};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     host::Answer,
-    surface::{Asked, Surface},
+    surface::{Asked, Request, Surface},
 };
 
 /// Answers this soon after a question was sent are not the person's.
@@ -177,13 +177,20 @@ impl Surface for Page {
         })
     }
 
+    /// Never bypass: it turns supervision off, so only a surface on this
+    /// machine may grant it, never a link that could leak (or the relay
+    /// that serves the page).
+    fn can_ask(&self, asked: &Asked) -> bool {
+        self.reach().asks && !matches!(asked.request, Request::Mode(Mode::Bypass))
+    }
+
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
+        if !self.can_ask(asked) {
+            return Box::pin(async { Answer::Unavailable });
+        }
         let Some(text) = asked.line() else {
             return Box::pin(async { Answer::Unavailable });
         };
-        if !self.reach().asks {
-            return Box::pin(async { Answer::Unavailable });
-        }
         let id = self.next_id();
         let (reply, answer) = oneshot::channel();
         self.waiting().asks.insert(id, (Instant::now(), reply));
@@ -213,10 +220,10 @@ impl Surface for Page {
 
 #[cfg(test)]
 mod tests {
-    use tma_protocol::{Input, Mode};
+    use tma_protocol::Input;
 
     use super::*;
-    use crate::surface::{Request, Supervisor, tests::live_channel};
+    use crate::surface::{Supervisor, tests::live_channel};
 
     fn asked() -> Asked {
         Asked {
@@ -278,16 +285,50 @@ mod tests {
         page.set_open(true);
         let asked = Asked {
             who: "guest Bob (codex, g2)".into(),
-            request: Request::Mode(Mode::Bypass),
+            request: Request::Mode(Mode::Auto),
         };
         let answer = page.ask(&asked);
         let Some(HostMessage::PageAsk { id, text, .. }) = out.recv().await else {
             anyhow::bail!("not asked");
         };
-        assert_eq!(text, "guest Bob (codex, g2) asks for mode bypass");
+        assert_eq!(text, "guest Bob (codex, g2) asks for mode auto");
         tokio::time::sleep(ARM_AFTER).await;
         page.answered(id, true);
         assert_eq!(answer.await, Answer::Once);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bypass_is_never_asked_on_the_page() -> anyhow::Result<()> {
+        let (page, mut out) = Page::new();
+        page.set_open(true);
+        let asked = Asked {
+            who: "guest Bob (codex, g2)".into(),
+            request: Request::Mode(Mode::Bypass),
+        };
+        assert!(!page.can_ask(&asked));
+        assert_eq!(page.ask(&asked).await, Answer::Unavailable);
+        assert!(
+            out.try_recv().is_err(),
+            "the page was sent a bypass question"
+        );
+        // Alongside the terminal, only the terminal is asked, and the page
+        // answering anyway changes nothing.
+        let (bar, mut terminal, _notes, _live) = live_channel();
+        let companion: Arc<dyn Surface> = Arc::new(page.clone());
+        let supervisor = Supervisor::new(vec![bar]).with_companion(Some(companion));
+        let answer = supervisor.ask(&asked);
+        assert!(
+            out.try_recv().is_err(),
+            "the page was sent a bypass question"
+        );
+        tokio::time::sleep(ARM_AFTER).await;
+        page.answered(1, true);
+        let Some(question) = terminal.recv().await else {
+            anyhow::bail!("the terminal was not asked");
+        };
+        let _ = question.reply.send(Answer::Deny);
+        assert_eq!(answer.await, Answer::Deny);
         Ok(())
     }
 

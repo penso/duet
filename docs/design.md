@@ -499,8 +499,11 @@ person already gives that relay with the session. So it can be turned
 off: `--no-host-page` on `tma share` and `tma mcp`, `TMA_NO_HOST_PAGE`, or
 `host_page = false` in the config file; the host then asks for none
 (`Open { host_page: false }`) and the relay mints no host token. Bypass is
-never granted from the page either way. End-to-end shares have no host
-page.
+never granted from the page either way: the page refuses the command, and
+a guest's `request_mode bypass` is never asked there (`Page::can_ask`), only
+on this machine's surfaces, so with none it is refused. Nor is the page
+asked for a source that refuses guest input. End-to-end shares have no
+host page.
 
 ## Guest MCP tools
 

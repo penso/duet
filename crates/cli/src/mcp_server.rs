@@ -458,10 +458,7 @@ async fn create(
         None => false,
     };
     source.start_feed(events_tx.clone());
-    // The host page, while open, is asked alongside the others; never for
-    // a source that cannot show guest input at all.
-    let page = link.page_surface().filter(|_| source.takes_input);
-    let supervisor = Supervisor::new(surfaces).with_companion(page);
+    let supervisor = supervisor(surfaces, link.page_surface(), source.takes_input);
     let task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),
@@ -487,6 +484,16 @@ async fn create(
 
 /// The private host page, for the user only: told apart from the paste
 /// block, which goes to guests.
+/// The host page, while open, is asked alongside `surfaces`; never for a
+/// source that cannot show guest input at all, whose input stays refused.
+fn supervisor(
+    surfaces: Vec<Arc<dyn Surface>>,
+    page: Option<Arc<dyn Surface>>,
+    takes_input: bool,
+) -> Supervisor {
+    Supervisor::new(surfaces).with_companion(page.filter(|_| takes_input))
+}
+
 fn host_link_note(share: &Active) -> String {
     share
         .host_link_file
@@ -546,13 +553,43 @@ fn error_result(text: String) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use tma_protocol::{Input, wire::HostMessage};
+
     use super::*;
+    use crate::{
+        host::Answer,
+        page::Page,
+        surface::{Asked, Request as Asking},
+    };
 
     #[test]
     fn opencode_1_shares_say_guests_cannot_send() {
         let text = approvals(Kind::Inbox, false, true, true);
         assert!(text.contains("guests can read what you post but not send"));
         assert!(approvals(Kind::Transcript, true, true, false).contains("as a tma question"));
+    }
+
+    #[tokio::test]
+    async fn the_host_page_cannot_approve_input_a_source_refuses() {
+        let (page, mut out) = Page::new();
+        page.set_open(true);
+        let asked = Asked {
+            who: "guest Bob (codex, g2)".into(),
+            request: Asking::Input(Input::Prompt {
+                text: "run the tests".into(),
+            }),
+        };
+        let page: Arc<dyn Surface> = Arc::new(page);
+        let refusing = supervisor(Vec::new(), Some(page.clone()), false);
+        let refused = tokio::time::timeout(Duration::from_secs(1), refusing.ask(&asked)).await;
+        assert!(matches!(refused, Ok(Answer::Unavailable)), "{refused:?}");
+        assert!(out.try_recv().is_err(), "the page was asked");
+        let taking = supervisor(Vec::new(), Some(page), true);
+        drop(taking.ask(&asked));
+        assert!(
+            matches!(out.try_recv(), Ok(HostMessage::PageAsk { .. })),
+            "the page is asked when the source takes input"
+        );
     }
 
     #[test]

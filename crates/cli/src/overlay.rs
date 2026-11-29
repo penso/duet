@@ -138,12 +138,17 @@ impl Overlay {
     /// Drop an expired note, and show the next one waiting.
     pub(crate) fn tick(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         // A question answered elsewhere (the host page) is withdrawn.
-        let front = self.questions.front().map(|q| q.text.clone());
+        // When the one on show goes, the next is armed afresh, even with
+        // the same text: a key meant for the first must not answer it.
+        let front_gone = self
+            .questions
+            .front()
+            .is_some_and(|question| question.reply.is_closed());
         let before = self.questions.len();
         self.questions
             .retain(|question| !question.reply.is_closed());
         if self.questions.len() != before {
-            if self.questions.front().map(|q| q.text.clone()) != front {
+            if front_gone {
                 self.shown_at = (!self.questions.is_empty()).then(Instant::now);
             }
             self.draw(out)?;
@@ -373,6 +378,28 @@ mod tests {
             KeyAction::Forward(b"x".to_vec()),
             "the keyboard is the agent's again"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_question_rearms_for_an_identical_next_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        let first = question(&mut overlay, &mut out)?;
+        let mut second = question(&mut overlay, &mut out)?;
+        overlay.arm_now();
+        // Answered on the host page, as the person reaches for `y`.
+        drop(first);
+        overlay.tick(&mut out)?;
+        overlay.key(&mut out, b"y")?;
+        assert!(
+            second.try_recv().is_err(),
+            "a key meant for the withdrawn question answered the next one"
+        );
+        overlay.arm_now();
+        overlay.key(&mut out, b"y")?;
+        assert_eq!(second.try_recv()?, Answer::Once);
         Ok(())
     }
 
