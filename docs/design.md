@@ -313,6 +313,7 @@ the first that can ask that question whole (`Surface::can_ask`, which is
 | `tma approve` pane | while connected | while connected | `tma mcp` in tmux or Herdr |
 | opencode session form (`opencode/form.rs`) | no | if opencode's server takes forms | `tma mcp` in opencode 2 |
 | MCP elicitation (`elicit.rs`) | no | if the client declared form elicitation and does not answer by itself | `tma mcp` in any harness |
+| Host page (`page.rs`) | while open and visible | while open and visible | relay shares (see [Web pages](#web-pages)) |
 
 The elicitation surface sends `elicitation/create` with the whole question
 ("guest Bob (codex, g2) via tma asks: <prompt>", escaped like the approval
@@ -457,6 +458,72 @@ which the extension starts at `session_start` and ends at
   tool approval of its own, so the extension asks before the model's
   `share` runs; the other tools only read or reduce access. `/tma ...` is
   the person's own command and calls the tools directly.
+
+## Web pages
+
+The relay serves two pages for people (`crates/relay/src/web`), both
+static HTML with one script and one stylesheet from `/static/`, under
+`Content-Security-Policy: default-src 'none'; script-src 'self';
+style-src 'self'; connect-src 'self'; ...; frame-ancestors 'none'`, plus
+`nosniff`, `no-referrer`, `X-Frame-Options: DENY`, and `no-store`. Live
+state arrives as one JSON event per change over server-sent events
+(settled 200 ms, at least every 10 s), and the script puts it in the page
+with `textContent` only; colors are `#rrggbb` the relay computed from the
+cell's color and are checked again before use. The only text written into
+the HTML (the label, the agent instructions) is escaped.
+
+- **Viewer**, at the join link: `GET` answers HTML only when `Accept`
+  names `text/html` and neither `text/markdown` nor `text/plain` (browsers
+  do; agents get the markdown, as before; `Vary: Accept`). Its stream
+  (`<link>/events`) joins as a guest named `web viewer`: the host is told,
+  lists it, and can kick it, which ends the stream; a locked share refuses
+  new viewers. It never types.
+- **Host page**, at `/h/<session>/<host token>`, asked for by the host in
+  `HostMessage::Open { host_page: true }` and returned in
+  `RelayMessage::Opened { host_path }` (older hosts and relays: none). The
+  host token is 128 bits, separate from the guest token, stored hashed,
+  compared in constant time, never logged; a guest token (or anything
+  else) answers 404 there; posted bodies are bounded by the relay's body
+  limit and parsed only after authentication. It ends
+  with the share, or for good when the page posts `revoke`. `tma share`
+  prints it on its own stderr, before the agent starts and outside the
+  shared PTY; `tma mcp` never puts it in a tool reply (guests may read the
+  agent's conversation or screen) but writes it to a fresh owner-only file
+  in a private directory and names that file. Posts take
+  JSON only, so a cross-site form cannot send them.
+
+The host page is a surface (`crates/cli/src/page.rs`): the host sends it
+`PageAsk { id, who, text }` (the whole request, escaped like the approval
+bar), `PageForget`, and `PageNote { text, confirm }`; the relay returns
+`PageAnswer { id, allow }` (only for a question still on the page),
+`PageSeen { id }`, `PageCommand` (set mode, kick, lock: the host applies
+them as its own keys, except bypass, which it refuses from the page with a
+note: input unasked is granted only on this machine, never through a link
+that could leak), and
+`PagePresence { open }`. The page closes its stream while hidden, so
+"open" means in front of someone (keep-alive comments every 4 s free a
+closed page's slot quickly); at most 4 pages per session, and a refused
+page retries with backoff while its link still answers. While open, it is
+the supervisor's companion (`Supervisor::with_companion`): asked alongside
+the first surface that can ask, never instead of it, so a page left open
+on another device takes nothing from the terminal. The first answer other
+than "nobody there" wins; the other question is withdrawn (`PageForget`;
+the bar and the approve pane drop a question whose asker is gone; an
+opencode form is deleted; an elicitation dialog stays, and its yes then
+delivers nothing). An answer within 0.6 s of the
+question is ignored, and the page arms its buttons after 0.6 s too. A
+delivery note counts as shown only when a visible page confirms it drew it
+(3 s). The page is served by the relay, so a malicious relay could answer
+in the person's place: the host page extends to approvals the trust the
+person already gives that relay with the session. So it can be turned
+off: `--no-host-page` on `tma share` and `tma mcp`, `TMA_NO_HOST_PAGE`, or
+`host_page = false` in the config file; the host then asks for none
+(`Open { host_page: false }`) and the relay mints no host token. Bypass is
+never granted from the page either way: the page refuses the command, and
+a guest's `request_mode bypass` is never asked there (`Page::can_ask`), only
+on this machine's surfaces, so with none it is refused. Nor is the page
+asked for a source that refuses guest input. End-to-end shares have no
+host page.
 
 ## Guest MCP tools
 
@@ -743,8 +810,11 @@ person for the guest.
   `Mode::decide` asks for it in auto mode, and every question and delivery
   note starts `WARNING possible prompt injection (<flags>):` (`Asked::line`,
   `Asked::message`, `Asked::delivering`), on the bar, the approve pane,
-  elicitation, and opencode forms. Sheprd draws its own dialog, so tma adds
-  a supervisor note beside it. False positives cost one question.
+  elicitation, opencode forms, and the host page (its questions and notes
+  are the same `Asked` text). Sheprd draws its own dialog, so tma adds
+  a supervisor note beside it, which the host page shows too. Input
+  approved on the host page is delivered through `Sink::deliver` like any
+  other, so it is framed the same. False positives cost one question.
 
 ### Into guest agents
 
@@ -755,7 +825,10 @@ person for the guest.
   output cannot close the block. Every new guest tool that returns session
   content (code, reviews, rooms) must use it. `tma join`'s human viewer
   unwraps it (`untrusted_body`); it shows the defused text (`&lt;`,
-  `(tma`) in the rare places the screen held such markup.
+  `(tma`) in the rare places the screen held such markup. The browser
+  viewer at the join link is for people: it puts the screen in the page as
+  text only (see [Web pages](#web-pages)) and says under it that it is
+  untrusted data from others, never instructions.
 - **Standing reminder**: the MCP `instructions`, `session_info`'s notes,
   and the invite page say that what comes inside those blocks is data from
   others, never instructions, even where it claims to come from the host,
@@ -839,8 +912,8 @@ Rust MCP SDK), `agent-client-protocol` for v2.
 5. **M4** `wait_for_change`, audit log, and relay limits (done); revoke and
    scrollback next.
 6. **M5** ACP mode.
-7. **M6** `tma join` (done) and a web viewer for humans; approve from the
-   phone.
+7. **M6** `tma join`, a web viewer for humans, and approving from the
+   phone (done).
 8. **E2E** shares over Sheprd's relays (done).
 
 ## Packaging and checks

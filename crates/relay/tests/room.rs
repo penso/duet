@@ -26,6 +26,7 @@ async fn open(mode: Mode) -> Result<(Host, String), Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        host_page: false,
     };
     send(&mut host, &open).await?;
     let Some(Ok(Message::Text(reply))) = host.next().await else {

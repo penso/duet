@@ -212,6 +212,25 @@ impl Overlay {
     /// [`NOTE_AT_LEAST`]). A question hides plain notes, so their time
     /// waits for it to go.
     pub(crate) fn tick(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        // A question answered elsewhere (the host page) is withdrawn.
+        // When the one on show goes, the next is armed afresh, even with
+        // the same text: a key meant for the first must not answer it.
+        let front_gone = self
+            .questions
+            .front()
+            .is_some_and(|question| question.reply.is_closed());
+        let before = self.questions.len();
+        self.questions
+            .retain(|question| !question.reply.is_closed());
+        if self.questions.len() != before {
+            if front_gone {
+                self.shown_at = (!self.questions.is_empty()).then(Instant::now);
+            }
+            if self.questions.is_empty() {
+                self.question_gone();
+            }
+            self.draw(out)?;
+        }
         let now = Instant::now();
         let expired = self.note.as_ref().is_some_and(|note| now >= note.until);
         if !self.questions.is_empty() {
@@ -494,6 +513,49 @@ mod tests {
             overlay.key(&mut out, b"x")?,
             KeyAction::Forward(b"x".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_question_answered_elsewhere_leaves_the_bar() -> Result<(), Box<dyn std::error::Error>> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        let answer = question(&mut overlay, &mut out)?;
+        overlay.tick(&mut out)?;
+        assert_eq!(
+            overlay.key(&mut out, b"x")?,
+            KeyAction::Nothing,
+            "still asked"
+        );
+        drop(answer);
+        overlay.tick(&mut out)?;
+        assert_eq!(
+            overlay.key(&mut out, b"x")?,
+            KeyAction::Forward(b"x".to_vec()),
+            "the keyboard is the agent's again"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_withdrawn_question_rearms_for_an_identical_next_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        let first = question(&mut overlay, &mut out)?;
+        let mut second = question(&mut overlay, &mut out)?;
+        overlay.arm_now();
+        // Answered on the host page, as the person reaches for `y`.
+        drop(first);
+        overlay.tick(&mut out)?;
+        overlay.key(&mut out, b"y")?;
+        assert!(
+            second.try_recv().is_err(),
+            "a key meant for the withdrawn question answered the next one"
+        );
+        overlay.arm_now();
+        overlay.key(&mut out, b"y")?;
+        assert_eq!(second.try_recv()?, Answer::Once);
         Ok(())
     }
 

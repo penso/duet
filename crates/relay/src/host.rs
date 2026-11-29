@@ -9,7 +9,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use tma_protocol::wire::{HostMessage, MAX_FRAME_BYTES, RelayMessage, join_path};
+use tma_protocol::wire::{HostMessage, MAX_FRAME_BYTES, RelayMessage, host_path, join_path};
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -29,6 +29,7 @@ use crate::{
     limits::{Bucket, Slot},
     session::{Applied, Session, TO_HOST_QUEUE, lock},
     token::{TokenHash, random_hex},
+    web::Desk,
 };
 
 pub(crate) async fn upgrade(
@@ -100,11 +101,14 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
         size,
         label,
         view,
+        host_page,
     }) = serde_json::from_str(&first)
     else {
         return refuse(socket, "expected an open message").await;
     };
-    let (Ok(session_id), Ok(guest_token)) = (random_hex(8), random_hex(16)) else {
+    let (Ok(session_id), Ok(guest_token), Ok(host_token)) =
+        (random_hex(8), random_hex(16), random_hex(16))
+    else {
         return refuse(socket, "relay could not generate a token").await;
     };
     let limits = state.config.limits.clone();
@@ -122,6 +126,9 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     );
     session.audit = Audit::new(session_id.clone(), audit_tx);
     session.guests = Guests::with_max(limits.max_guests);
+    if host_page {
+        session.desk = Desk::with_token(TokenHash::of(&host_token));
+    }
     let expires_at = session.expires_at;
     let Ok(session) = state
         .sessions
@@ -132,6 +139,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     state.metrics.session_opened();
     let opened = RelayMessage::Opened {
         join_path: join_path(&session_id, &guest_token),
+        host_path: host_page.then(|| host_path(&session_id, &host_token)),
         session_id: session_id.clone(),
     };
     if send(&mut socket, &opened).await {

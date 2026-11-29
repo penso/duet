@@ -20,6 +20,7 @@ mod room;
 mod session;
 mod token;
 mod tools;
+mod web;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -81,6 +82,7 @@ fn router(state: AppState) -> Router {
                 .get(mcp::no_stream)
                 .merge(delete(mcp::leave)),
         )
+        .merge(web::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             guard::guest_rate,
@@ -89,6 +91,7 @@ fn router(state: AppState) -> Router {
         .route(HOST_PATH, get(host::upgrade))
         .route("/healthz", get(metrics::healthz))
         .merge(guests)
+        .merge(web::assets())
         .layer(DefaultBodyLimit::max(state.config.limits.max_body_bytes))
         .with_state(state)
 }

@@ -68,6 +68,8 @@ impl Seqs {
 
 pub(crate) struct Changes {
     tx: watch::Sender<Seqs>,
+    /// The same sequence for web pages, which are not counted as waiters.
+    feed: watch::Sender<u64>,
 }
 
 /// Too many guests are already waiting on this session.
@@ -86,6 +88,7 @@ impl Default for Changes {
     fn default() -> Self {
         Self {
             tx: watch::Sender::new(Seqs::default()),
+            feed: watch::Sender::new(0),
         }
     }
 }
@@ -96,6 +99,18 @@ impl Changes {
             seqs.seq += 1;
             seqs.last[change as usize] = seqs.seq;
         });
+        self.feed.send_replace(self.seq());
+    }
+
+    /// A receiver that wakes on every change, for web pages; they are
+    /// bounded by the guest list, not by [`MAX_WAITERS`].
+    pub(crate) fn feed(&self) -> watch::Receiver<u64> {
+        self.feed.subscribe()
+    }
+
+    /// Whether the session ended: nothing will change again.
+    pub(crate) fn ended(&self) -> bool {
+        self.tx.borrow().ended()
     }
 
     pub(crate) fn seq(&self) -> u64 {
