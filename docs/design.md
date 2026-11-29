@@ -634,7 +634,8 @@ room (`crates/relay/src/room.rs`), and the host keeps its own copy
   ([Reviewers](#reviewers)) reads the room but never posts to it
   (`decide_as(Role::Reviewer, RoomPost)` denies it, and the relay hides
   `room_post` from it): its words reach the person only, as review notes,
-  never other guests' agents.
+  never other guests' agents. The host drops a reviewer's room message too,
+  whatever the relay passes on.
 - **Text** is checked by `room::check_text` on the relay and again on the
   host: trimmed, at most 8 lines and 280 columns as the host shows it
   (`room::shown_len`: printable ASCII is one column, every other character
@@ -736,7 +737,9 @@ session, reviews each turn, and posts notes; it never types.
   shorter or posts two; the host bounds it again (`Review::bounded`, which
   cuts, since the relay is untrusted), keeps only notes from guests the
   relay names reviewers on a share that asked for them, and escapes it
-  wherever it is shown. Each note is a supervisor note on every surface,
+  wherever it is shown. Each note is a supervisor note on every surface
+  (a guest's note, `Supervisor::guest_note`, so the `tma share` bar queues
+  it like a room post and a burst never hides one or the person's notes),
   whole (`reviewer Bob (codex, g2) reviews #1 [warn]: ... (refs: ...)`),
   and goes into the host's review log (`reviews::ReviewLog`, the last 50).
 - **Slots.** Reviewers have their own cap (`guest::MAX_REVIEWERS`, 4),

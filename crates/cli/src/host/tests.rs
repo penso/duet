@@ -705,3 +705,41 @@ async fn the_link_ends_a_turn_when_the_agent_is_done() -> anyhow::Result<()> {
     run.await??;
     Ok(())
 }
+
+/// A reviewer's note reaches surfaces as a guest's note, which the bar
+/// queues: a burst of them never hides one another or the person's.
+#[tokio::test]
+async fn review_notes_reach_surfaces_as_guests_notes() -> anyhow::Result<()> {
+    let (link, mut relay) = fake_relay().await?;
+    let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();
+    let (events_tx, events) = mpsc::channel(8);
+    let (typed, _keys) = std::sync::mpsc::channel();
+    let run = tokio::spawn(link.run(
+        events,
+        events_tx.clone(),
+        Sink::Pty(typed),
+        Supervisor::new(vec![surface]),
+    ));
+    let review = RelayMessage::Review {
+        review: tma_protocol::review::Review {
+            summary: "the test is flaky".into(),
+            severity: tma_protocol::review::Severity::Warn,
+            refs: Vec::new(),
+        },
+        guest: Some(Guest {
+            role: Role::Reviewer,
+            ..alex()
+        }),
+    };
+    relay
+        .send(Message::Text(serde_json::to_string(&review)?.into()))
+        .await?;
+    let note = tokio::time::timeout(Duration::from_secs(5), notes.recv())
+        .await?
+        .context("no note")?;
+    assert!(note.text.contains("the test is flaky"), "{}", note.text);
+    assert!(note.from_guest, "{}", note.text);
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    Ok(())
+}

@@ -586,7 +586,9 @@ impl Link {
                 if self.review_link.is_none() {
                     tracing::debug!("review note on a share without reviewers, dropped");
                 } else if let Some(line) = self.reviews.push(guest.as_ref(), review) {
-                    supervisor.note(line);
+                    // A reviewer's note queues like any guest's, so notes
+                    // never hide each other or hold back the person's.
+                    supervisor.guest_note(line);
                 }
             },
             RelayMessage::GuestChanged { guest, change } => {
