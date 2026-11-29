@@ -95,8 +95,9 @@ pub(crate) async fn offer(
     let Some(asked) = question(supervisor, &who, &package, then) else {
         return Err(
             "Not handed off: nothing here can show the user its summary whole (no tma question \
-             in this harness, no approve pane, no open host page, or a note too long for the \
-             dialog), and a handoff never leaves unseen."
+             in this harness, no approve pane, or a note too long for the dialog; the host \
+             page, which the relay serves, never approves one), and a handoff never leaves \
+             unseen."
                 .into(),
         );
     };
@@ -109,8 +110,7 @@ pub(crate) async fn offer(
         Answer::Unavailable => {
             return Err(
                 "Not handed off: nothing here could ask the user to review it (no tma question \
-                 in this harness, no approve pane, no open host page), and a handoff never \
-                 leaves unseen."
+                 in this harness, no approve pane), and a handoff never leaves unseen."
                     .into(),
             );
         },

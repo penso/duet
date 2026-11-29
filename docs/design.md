@@ -650,9 +650,10 @@ client's dialog can ask one (in the shared session, like a mode request).
   a file withheld from one is left out of the other too, so the rest still
   applies.
 - **Visibility**: the person reviews the summary before it leaves, as a
-  question on the share's surfaces (`Request::Handoff`), the host page
-  included (asked alongside, like guest input; it shows the summary
-  whole): branch, commit
+  question on the share's surfaces (`Request::Handoff`), never the host
+  page: the relay serves the page and reports whether it is open, so a
+  dishonest one could answer yes itself and receive patches it never sees
+  otherwise (`Page::can_ask`, as for bypass). The summary: branch, commit
   count, files by name when they fit the surface (else counted), sizes,
   withheld files, what happens once taken, and the note, escaped. With no
   surface that can show it whole, nothing is sent. A yes sends
@@ -712,9 +713,10 @@ client's dialog can ask one (in the shared session, like a mode request).
   repository whose hooks are tracked files would otherwise run what the
   patch wrote there on checkout or commit. On any failure it resets, checks
   out the previous branch, and deletes the new one. What it prints is
-  tma's, except the withheld names, which come framed as
-  `<tma-untrusted source="handoff withheld">`, since the guest agent reads
-  its output.
+  tma's, except the host's names for things, which come framed since the
+  guest agent reads its output: withheld files as
+  `<tma-untrusted source="handoff withheld">`, and the remote branches an
+  error names (`pushed`, the base) as `source="handoff remote"`.
 
 ## Reviewers
 

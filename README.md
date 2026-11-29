@@ -351,8 +351,9 @@ not on the base and the uncommitted changes as patches, and the note. It
 never reads ignored files, leaves out files that look like secrets (`.env`,
 keys, files whose changes touch a token, binary files), and refuses work over
 256 KiB of patches (or 1 MiB as sent) rather than cut it (push the branch first: pushed commits are not carried).
-You see its summary in your harness's dialog, the `tma approve` pane, or the
-host page, and say yes before anything leaves. The guest calls `take_handoff`, saves the
+You see its summary in your harness's dialog, the `tma approve` pane, or your
+ACP client, and say yes before anything leaves (never on the host page: the
+relay serves it, and could answer for you). The guest calls `take_handoff`, saves the
 git block it returns (a file with two blocks is refused, so text planted in
 the conversation never passes for yours), and runs:
 
