@@ -46,6 +46,10 @@ const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Entries of a chat's transcript read for usage, newest first.
 const METERED_ENTRIES: usize = 256;
+const _: () = assert!(
+    METERED_ENTRIES <= crate::usage::REMEMBERED,
+    "the meter must remember every entry read again"
+);
 
 /// What tma calls itself in Sheprd's guest labels: "Alex via tma".
 const TOOL: &str = "tma";

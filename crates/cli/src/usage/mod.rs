@@ -26,7 +26,7 @@ use tma_protocol::{
 };
 use tokio::sync::watch;
 
-pub(crate) use meter::{Meter, micros};
+pub(crate) use meter::{Meter, REMEMBERED, micros};
 
 use crate::{guests::who, sink::GUEST_FRAME};
 
@@ -257,19 +257,13 @@ impl Ledger {
         Ok(())
     }
 
-    /// Whether `guest` may still send input, and its usage. Unknown guests
-    /// (older relays send none) fall under the default cap with nothing
-    /// spent.
+    /// Whether `guest` may still send input, and its usage. Input with no
+    /// guest (older relays name none) falls under the share's cap, on
+    /// usage tma cannot charge to anyone: unknown, so a cap refuses it.
     pub(crate) fn budget(&self, guest: Option<&Guest>) -> (Budget, GuestUsage) {
         let mut inner = self.lock();
         inner.expire();
-        let usage = match guest {
-            Some(guest) => inner.usage(&guest.id),
-            None => GuestUsage {
-                cap: inner.default_cap,
-                ..inner.blank()
-            },
-        };
+        let usage = inner.usage_of(guest);
         (usage.budget(), usage)
     }
 
@@ -285,14 +279,8 @@ impl Ledger {
     ) -> Result<(), (GuestUsage, String)> {
         let mut inner = self.lock();
         inner.expire();
-        let usage = match guest {
-            Some(guest) => inner.usage(&guest.id),
-            None => GuestUsage {
-                cap: inner.default_cap,
-                ..inner.blank()
-            },
-        };
-        if let Some(note) = refusal_note(&who(guest), usage.budget_for(input), &usage) {
+        let usage = inner.usage_of(guest);
+        if let Some(note) = refusal_note(guest, usage.budget_for(input), &usage) {
             return Err((usage, note));
         }
         if let (Some(guest), Input::Prompt { text }) = (guest, input) {
@@ -333,6 +321,14 @@ impl Ledger {
         };
         self.lock().record(guest, text, form);
         self.bump();
+    }
+
+    /// Make every pending delivery `by` older, for tests of expiry.
+    #[cfg(test)]
+    pub(crate) fn age(&self, by: Duration) {
+        for pending in &mut self.lock().pending {
+            pending.at = pending.at.checked_sub(by).unwrap_or(pending.at);
+        }
     }
 
     /// The guest whose delivered prompt `turn` is, if any: a prompt
@@ -514,6 +510,18 @@ impl Inner {
         }
     }
 
+    /// A guest's usage; with no guest, nothing can be counted for it.
+    fn usage_of(&self, guest: Option<&Guest>) -> GuestUsage {
+        match guest {
+            Some(guest) => self.usage(&guest.id),
+            None => GuestUsage {
+                tokens: None,
+                cost_micros: None,
+                ..self.blank()
+            },
+        }
+    }
+
     fn usage(&self, id: &str) -> GuestUsage {
         let Some(account) = self.accounts.get(id) else {
             return self.blank();
@@ -552,14 +560,19 @@ pub(crate) fn refusal(
     ledger: &Ledger,
 ) -> Option<(GuestUsage, String)> {
     let (_, usage) = ledger.budget(guest);
-    refusal_note(&who(guest), usage.budget_for(input), &usage).map(|note| (usage, note))
+    refusal_note(guest, usage.budget_for(input), &usage).map(|note| (usage, note))
 }
 
 /// What the supervisor reads when a guest is refused for its cap.
-fn refusal_note(who: &str, budget: Budget, usage: &GuestUsage) -> Option<String> {
+fn refusal_note(guest: Option<&Guest>, budget: Budget, usage: &GuestUsage) -> Option<String> {
+    let (who, named) = (who(guest), guest.is_some());
     let cap = describe_cap(&usage.cap).unwrap_or_default();
     Some(match budget {
         Budget::Within => return None,
+        Budget::Unmeasured if !named => format!(
+            "refused {who}'s input: the share has a cap of {cap}, and the relay names no \
+             guest, so tma cannot count it (update the relay, or lift the cap)"
+        ),
         Budget::Unmeasured => {
             format!("refused {who}'s input: its cap of {cap} is on usage tma cannot count for it")
         },

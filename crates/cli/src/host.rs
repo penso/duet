@@ -101,8 +101,9 @@ pub(crate) enum Event {
     Lock(bool),
     /// Tell the supervisor something, on every surface. Safe to print.
     Note(String),
-    /// Refuse a guest's input for its cap, found right before delivery:
-    /// the relay hears the guest's usage first, so it can say why.
+    /// Refuse a guest's input for its cap, found before anyone is asked or
+    /// right before delivery: the relay hears the guest's usage first, so
+    /// it can say why.
     CapRefused {
         request_id: u64,
         guest: Option<String>,
@@ -357,23 +358,6 @@ impl Link {
 
     /// Refuse input from a guest past its cap. The relay hears its usage
     /// first, so it tells the guest why; the supervisor is told too.
-    async fn over_cap(
-        &mut self,
-        request_id: u64,
-        input: &Input,
-        guest: Option<&Guest>,
-        supervisor: &Supervisor,
-        ledger: &Ledger,
-    ) -> anyhow::Result<bool> {
-        let Some((usage, note)) = usage::refusal(input, guest, ledger) else {
-            return Ok(false);
-        };
-        let guest = guest.map(|guest| guest.id.clone());
-        self.refuse_for_cap(request_id, guest, usage, note, supervisor)
-            .await?;
-        Ok(true)
-    }
-
     async fn refuse_for_cap(
         &mut self,
         request_id: u64,
@@ -494,13 +478,6 @@ impl Link {
                 let decision = self.mode.decide(&action);
                 if decision == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed).await;
-                }
-                // Past its cap, nobody is asked: the guest is refused.
-                if self
-                    .over_cap(request_id, &input, guest.as_ref(), supervisor, ledger)
-                    .await?
-                {
-                    return Ok(());
                 }
                 let route = Route {
                     sink: sink.clone(),
@@ -623,6 +600,10 @@ impl Route {
     /// approves it, and deliver it. `decision` is the host's, already not
     /// `Deny`.
     async fn run(self, request_id: u64, decision: Decision, guest: Option<Guest>, input: Input) {
+        // Past its cap, nobody is asked: the guest is refused.
+        if let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger) {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        }
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for tma's supervisor.
         // An older chat answers `unsupported`, and tma's own approval runs.
@@ -698,7 +679,7 @@ impl Route {
         self.answer(request_id, outcome, Delivery::Session).await;
     }
 
-    /// Refused for its cap at delivery: the link tells the relay the
+    /// Refused for its cap: the link tells the relay the
     /// guest's usage, then refuses, and notes it.
     async fn refuse_for_cap(
         &self,

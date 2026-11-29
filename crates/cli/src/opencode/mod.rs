@@ -25,6 +25,11 @@ use crate::{
     usage::{Meter, Spent, micros},
 };
 
+const _: () = assert!(
+    MAX_ITEMS <= crate::usage::REMEMBERED,
+    "the meter must remember every message read again"
+);
+
 pub(crate) use form::FormSurface;
 
 const USER: &str = "opencode";

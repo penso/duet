@@ -372,3 +372,77 @@ fn a_failed_delivery_takes_back_only_itself() {
     assert_eq!((usage.prompts, usage.waiting), (1, false));
     assert_eq!(usage.tokens.map(|t| t.total()), Some(11));
 }
+
+/// A delivery never seen in the source makes its guest's usage unknown
+/// once it expires: a cap then refuses, and the host hears it once.
+#[test]
+fn an_expired_delivery_makes_its_guest_unknown() {
+    let ledger = Ledger::new(Cap::default());
+    ledger.set_measures(Measures::TOKENS);
+    let alex = guest("g1", "Alex");
+    ledger.delivered(Some(&alex), "never shows", Form::Typed);
+    ledger.age(PENDING_FOR - Duration::from_secs(1));
+    assert!(ledger.budget(Some(&alex)).1.tokens.is_some());
+    ledger.age(Duration::from_secs(2));
+    let (budget, usage) = ledger.budget(Some(&alex));
+    assert_eq!(
+        (budget, usage.tokens, usage.waiting),
+        (Budget::Within, None, false)
+    );
+    assert!(ledger.take_changes().iter().any(|changed| changed.lost));
+    ledger
+        .set_cap(
+            Some(&alex),
+            Cap {
+                tokens: Some(1_000),
+                cost_micros: None,
+            },
+        )
+        .ok();
+    assert_eq!(ledger.budget(Some(&alex)).0, Budget::Unmeasured);
+}
+
+/// A poller reads the same user message again and again: every poll's new
+/// spending goes to the guest whose prompt it is, not only the first's.
+#[test]
+fn a_turn_read_again_keeps_its_guest() {
+    let ledger = Ledger::new(Cap::default());
+    ledger.set_measures(Measures::TOKENS);
+    let alex = guest("g1", "Alex");
+    ledger.delivered(Some(&alex), "build it", Form::Typed);
+    let mut meter = Meter::new(&ledger);
+    for (poll, message) in ["m1", "m2", "m3"].into_iter().enumerate() {
+        meter.reset();
+        meter.prompt_once("u1", "build it");
+        meter.spend(Some(message), spent(100, 0, None));
+        let total = ledger.budget(Some(&alex)).1.tokens.map(|t| t.total());
+        assert_eq!(total, Some(100 * (poll as u64 + 1)), "poll {poll}");
+    }
+}
+
+/// With no guest named (an older relay), a capped share delivers nothing:
+/// tma could not charge it to anyone.
+#[test]
+fn a_capped_share_refuses_unattributed_prompts() {
+    let ledger = Ledger::new(Cap {
+        tokens: Some(1_000),
+        cost_micros: None,
+    });
+    ledger.set_measures(Measures::TOKENS);
+    let prompt = Input::Prompt {
+        text: "spend".into(),
+    };
+    let refused = refusal(&prompt, None, &ledger);
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|(_, note)| note.contains("names no guest")),
+        "{refused:?}"
+    );
+    assert!(ledger.admit(None, &prompt, Form::Typed).is_err());
+    // Interrupts still go; without a cap, so does everything.
+    assert!(ledger.admit(None, &Input::Interrupt, Form::Typed).is_ok());
+    let free = Ledger::new(Cap::default());
+    free.set_measures(Measures::TOKENS);
+    assert!(free.admit(None, &prompt, Form::Typed).is_ok());
+}

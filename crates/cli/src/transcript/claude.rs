@@ -125,6 +125,19 @@ impl Format for Claude {
                     meter.prompt(&text);
                 }
             },
+            // A prompt typed while a turn runs is not a user record: Claude
+            // Code queues it and takes it up in the same turn. From there
+            // on, the turn is its sender's: the newcomer pays for the rest.
+            Some("attachment")
+                if record["isSidechain"].as_bool() != Some(true)
+                    && record["attachment"]["type"] == "queued_command"
+                    && record["attachment"]["commandMode"] == "prompt" =>
+            {
+                let text = content_text(&record["attachment"]["prompt"]);
+                if !text.trim().is_empty() {
+                    meter.prompt(&text);
+                }
+            },
             // Every message of the turn spends, a sub-agent's too. Claude
             // Code writes a record per content block, each with the
             // message's usage so far: charged once per message id.
@@ -268,6 +281,44 @@ mod tests {
             })
         );
         assert_eq!(usage.cost_micros, None, "Claude Code gives no cost");
+    }
+
+    /// Claude Code takes a prompt typed during a turn into that turn, as a
+    /// `queued_command` attachment: its sender pays from there on, not the
+    /// guest whose turn it was.
+    #[test]
+    fn a_prompt_queued_mid_turn_is_its_senders() {
+        use tma_protocol::{guest::Guest, usage::Cap};
+
+        use crate::usage::{Form, Ledger, Measures, Meter};
+
+        let ledger = Ledger::new(Cap {
+            tokens: Some(20_000),
+            cost_micros: None,
+        });
+        ledger.set_measures(Measures::TOKENS);
+        let guest = |id: &str, name: &str| Guest {
+            id: id.into(),
+            name: name.into(),
+            client: "codex".into(),
+        };
+        let (alex, bo) = (guest("g1", "Alex"), guest("g2", "Bo"));
+        ledger.delivered(Some(&alex), "run the tests", Form::Typed);
+        ledger.delivered(Some(&bo), "rewrite the whole repo", Form::Typed);
+        let mut meter = Meter::new(&ledger);
+        crate::transcript::replay_meter(
+            &mut reader(),
+            &mut meter,
+            include_str!("fixtures/claude_queued.jsonl"),
+        );
+        let total = |guest: &Guest| {
+            let usage = ledger.budget(Some(guest)).1;
+            (usage.tokens.map(|tokens| tokens.total()), usage.waiting)
+        };
+        // A task notification or a sub-agent's message is no new prompt;
+        // the person's own queued words end Bo's part.
+        assert_eq!(total(&alex), (Some(1_010), false), "Alex paid for Bo");
+        assert_eq!(total(&bo), (Some(55_000), false));
     }
 
     #[test]

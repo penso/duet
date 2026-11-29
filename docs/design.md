@@ -539,11 +539,14 @@ words; framed, tma's frame at the very start (inside a channel tag at
 most) and then the words. Guest text is untrusted and the frame is
 public, so a guest that types the frame is matched on its own words and
 can neither hide its turn nor bill another guest's. Each delivery is
-claimed once. One never found within ten minutes (or pushed out by 32
-newer ones) makes its guest's usage unknown from then on, and the
+claimed once. One never found within ten minutes (or pushed out by
+eight newer ones of the same guest) makes its guest's usage unknown from then on, and the
 supervisor is told: its turn went uncounted. On a terminal, the person
 typing a guest's still-pending words exactly would charge their turn to
-that guest. Messages reported again (Claude
+that guest. Claude Code takes a prompt typed while a turn runs into that
+same turn, recording it as a `queued_command` attachment rather than a
+user record: tma reads it as a turn start, so from there on the turn is
+its sender's, and the guest whose turn it was pays only up to it. Messages reported again (Claude
 Code writes one record per content block; pollers read the same messages
 every second) are charged once, by id, for what they add; a turn keeps
 its owner across polls once its prompt scrolls out of the window read. Sub-agent work
@@ -575,8 +578,11 @@ the guest is refused. Under a cap, also: keys are refused, since they can
 type and submit anything the meter cannot see; and a prompt waits until
 the guest's last one is counted (its turn found), so prompts sent at once
 cannot all pass before any is charged. Interrupts always pass, since they
-stop spending. The host checks it for every guest input after the mode
-and before anyone is asked, then again right before delivery (approval
+stop spending. Input from no guest (a relay too old to name guests)
+cannot be charged to anyone, so under the share's cap it is unmeasured
+and refused, and the note says to update the relay. The host checks it
+for every guest input after the mode and before anyone is asked
+(`Route::run`), then again right before delivery (approval
 may take a while), recording the prompt in the same step. It sends the guest's usage, then
 `Done` with `NotAllowed`, so the relay tells the guest it reached its cap
 (an older relay says the mode refused it), and notes the refusal on every

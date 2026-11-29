@@ -11,7 +11,9 @@ use super::{Ledger, Measures, Shared, Spent};
 
 /// Message ids remembered, so a message reported again (as Claude Code
 /// does per content block, and pollers do every poll) is charged once.
-const REMEMBERED: usize = 512;
+/// A poller's window must fit in it (each asserts so), or ids it reads
+/// again would be forgotten and charged twice.
+pub(crate) const REMEMBERED: usize = 512;
 
 /// A source reader's handle on its share's ledger. It holds the ledger
 /// weakly: once the share ends, [`Meter::alive`] is false and charges go

@@ -264,7 +264,9 @@ tma share --mode auto --guest-max-tokens 2000000 -- claude
 The `share` tool takes `max_guest_tokens` and `max_guest_cost_usd` too.
 Tokens include cached input, which Claude Code rereads every turn, so set
 token caps generously, or cap cost where the session reports it. A cap on
-usage the session does not report is refused when you set it. See
+usage the session does not report is refused when you set it, and a
+capped share refuses prompts from a relay too old to say which guest sent
+them. See
 [docs/design.md](docs/design.md#guest-usage-and-caps).
 
 ## How it works
