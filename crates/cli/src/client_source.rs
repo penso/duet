@@ -22,7 +22,6 @@ use tokio::sync::watch;
 use crate::{
     conversation::{self, Conversation, Item, Status, ToolStatus},
     mcp_peer::Peer,
-    sink::frame_guest_prompt,
 };
 
 /// The client capability that says it feeds tma its conversation.
@@ -178,8 +177,9 @@ pub(crate) struct Connected {
 pub(crate) struct ClientPrompts(Peer);
 
 impl ClientPrompts {
+    /// Send `text`, already framed as a guest's (`framing::block`).
     pub(crate) async fn prompt(&self, text: &str) -> anyhow::Result<()> {
-        let params = json!({ "text": frame_guest_prompt(text) });
+        let params = json!({ "text": text });
         let reply = self.0.request(PROMPT, params, PROMPT_TIMEOUT).await?;
         if reply["delivered"] != true {
             anyhow::bail!("the harness did not take the prompt");
@@ -248,11 +248,7 @@ mod tests {
             let request = client.next().await?;
             assert_eq!(request["method"], PROMPT);
             let text = request["params"]["text"].as_str().unwrap_or_default();
-            assert!(
-                text.starts_with("[A guest of this shared session"),
-                "{text}"
-            );
-            assert!(text.ends_with("run the tests"), "{text}");
+            assert_eq!(text, "run the tests", "framed by the sink, sent as given");
             client
                 .send(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
                 .await?;
