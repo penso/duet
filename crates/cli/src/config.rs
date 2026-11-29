@@ -2,6 +2,7 @@
 //!
 //! ```toml
 //! relay = "https://tma.example.com"
+//! host_page = false   # no private host page (default: true)
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ pub(crate) const DEFAULT_RELAY: &str = "http://127.0.0.1:7878";
 #[serde(deny_unknown_fields)]
 struct Config {
     relay: Option<String>,
+    host_page: Option<bool>,
 }
 
 /// `$XDG_CONFIG_HOME/tma`, else `~/.config/tma`.
@@ -54,6 +56,16 @@ pub(crate) fn relay(chosen: Option<String>) -> anyhow::Result<String> {
     Ok(from_file.unwrap_or_else(|| DEFAULT_RELAY.to_owned()))
 }
 
+/// Whether relay shares get a private host page: yes unless the config
+/// file says `host_page = false`.
+pub(crate) fn host_page() -> anyhow::Result<bool> {
+    let from_file = match path() {
+        Some(path) => load(&path)?.host_page,
+        None => None,
+    };
+    Ok(from_file.unwrap_or(true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +81,8 @@ mod tests {
             load(&file)?.relay.as_deref(),
             Some("https://tma.example.com")
         );
+        std::fs::write(&file, "host_page = false\n")?;
+        assert_eq!(load(&file)?.host_page, Some(false));
         std::fs::write(&file, "relya = \"https://tma.example.com\"\n")?;
         assert!(load(&file).is_err());
         std::fs::remove_dir_all(&dir)?;

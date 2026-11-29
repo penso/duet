@@ -132,6 +132,7 @@ async fn open_admitting(
         label: "claude".into(),
         view: Default::default(),
         admit,
+        host_page: false,
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))
         .await?;
@@ -253,6 +254,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
         label: "claude".into(),
         view: Default::default(),
         admit: None,
+        host_page: false,
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))
         .await?;

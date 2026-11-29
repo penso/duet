@@ -60,6 +60,7 @@ async fn open(addr: &str) -> Result<(Host, String), Error> {
         label: "claude".into(),
         view: Default::default(),
         admit: None,
+        host_page: false,
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))
         .await?;
