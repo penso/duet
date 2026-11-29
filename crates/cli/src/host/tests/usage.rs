@@ -331,10 +331,12 @@ async fn a_forwarded_review_note_is_the_persons_turn() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A recorded share (#24) keeps cap refusals in its audit trail, with
-/// the note the person saw, and sends the relay the guest's usage first.
+/// Through the real link: a guest refused for its cap has its usage sent
+/// right before the refusal (so the relay can say why), the person is
+/// told it reached its cap and, when it leaves, that it can rejoin with a
+/// new budget; a recorded share (#24) keeps the refusal and the note.
 #[tokio::test]
-async fn a_recorded_share_keeps_cap_refusals() -> anyhow::Result<()> {
+async fn the_link_tells_the_guest_and_the_person_about_caps() -> anyhow::Result<()> {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -355,7 +357,7 @@ async fn a_recorded_share_keeps_cap_refusals() -> anyhow::Result<()> {
             cost_micros: None,
         },
     );
-    let (surface, _asked, _notes, _live) = crate::surface::tests::live_channel();
+    let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();
     let (events_tx, events) = mpsc::channel(8);
     let run = tokio::spawn(link.run(
         events,
@@ -364,6 +366,12 @@ async fn a_recorded_share_keeps_cap_refusals() -> anyhow::Result<()> {
         Supervisor::new(vec![surface]),
         ledger,
     ));
+    // The report at start comes first: the refusal must send its own.
+    loop {
+        if matches!(from_host(&mut relay).await?, HostMessage::Usage { .. }) {
+            break;
+        }
+    }
     let input = RelayMessage::Input {
         request_id: 7,
         input: prompt("more"),
@@ -377,10 +385,13 @@ async fn a_recorded_share_keeps_cap_refusals() -> anyhow::Result<()> {
     while !matches!(sent.last(), Some(HostMessage::Done { .. })) {
         sent.push(from_host(&mut relay).await?);
     }
+    // Right before the refusal, not only in an earlier report.
     assert!(
-        sent.iter()
-            .any(|m| matches!(m, HostMessage::Usage { guest, .. } if guest == "g1")),
-        "{sent:?}"
+        matches!(
+            sent.iter().rev().nth(1),
+            Some(HostMessage::Usage { guest, usage }) if guest == "g1" && usage.budget() == tma_protocol::usage::Budget::Reached
+        ),
+        "the relay got no usage right before the refusal: {sent:?}"
     );
     assert_eq!(
         sent.last(),
@@ -390,6 +401,26 @@ async fn a_recorded_share_keeps_cap_refusals() -> anyhow::Result<()> {
             delivery: Delivery::Session,
         })
     );
+    // Leaving at its cap: the person is warned it can rejoin afresh.
+    let left = RelayMessage::GuestChanged {
+        guest: alex(),
+        change: GuestChange::Left,
+    };
+    relay
+        .send(Message::Text(serde_json::to_string(&left)?.into()))
+        .await?;
+    let mut seen = Vec::new();
+    let warned = loop {
+        let note = tokio::time::timeout(Duration::from_secs(5), notes.recv()).await?;
+        let Some(note) = note else { break false };
+        if note.text.contains("left at its cap") {
+            break note
+                .text
+                .contains("rejoin as a new guest with a new budget");
+        }
+        seen.push(note.text);
+    };
+    assert!(warned, "no at-cap leave warning: {seen:?}");
     events_tx.send(Event::Stop).await?;
     run.await??;
     let recorded = std::fs::read_to_string(&path)?;
