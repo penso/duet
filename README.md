@@ -242,18 +242,24 @@ Each guest can have rights of its own, and you can bound what guests send:
   guest's `request_mode` gives the mode to that guest only.
 - `/tma limits prompts 20 chars 4000 per-minute 6` sets the budgets every
   guest gets, each counted apart: prompts, prompt characters in all, and
-  requests a minute. A guest that reconnects starts a fresh budget, so
-  lock the share once your guests are in.
+  requests a minute (a prompt with line breaks counts once per line). A
+  guest that reconnects starts a fresh budget, so lock the share once your
+  guests are in.
 - `/tma rules deny "git push|rm -rf" questions-only` refuses guest input
-  that matches a deny pattern (case-insensitive regular expressions), that
-  is not a question, or, with `allow` patterns, that matches none of them.
+  that matches a deny pattern (case-insensitive regular expressions, on
+  the whole input and on each line), that is not a question, or, with
+  `allow` patterns, that has a line matching none of them.
+  Questions only is a heuristic: a question can still ask for an edit
+  ("why don't you delete src?"), so in auto mode it does not stop edits by
+  itself; pair it with ask mode or deny rules.
 
 Limits and rules are checked on your machine before anything is shown to
 you: the guest is told which budget or rule refused it, and you get a note.
 `/tma guests` shows each guest's mode and what is left of its budget. Your
 agent sets these through tma's tools, and a guest may have asked it to, so
-anything that gives guests more (a higher mode, a raised limit, a dropped
-rule) is asked of you in tma's own question first; taking rights away
+anything that gives guests more (a higher mode, or a time-boxed one that
+ends on a higher share mode, a raised limit, a dropped rule) is asked of
+you in tma's own question first; taking rights away
 never asks.
 
 ## How it works

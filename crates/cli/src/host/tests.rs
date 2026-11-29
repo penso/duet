@@ -1,4 +1,5 @@
 use tma_protocol::{Key, visibility::Reach};
+use tokio::net::TcpListener;
 
 use super::*;
 
@@ -382,4 +383,174 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         delivery(reported.recv().await),
         Some((Outcome::Denied, Delivery::Session))
     );
+}
+
+/// A link whose relay is this test: every message the link sends it
+/// arrives on the receiver.
+async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<HostMessage>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (sent_tx, sent) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            if let Ok(message) = serde_json::from_str::<HostMessage>(&text) {
+                let _ = sent_tx.send(message);
+            }
+        }
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/host")).await?;
+    let link = Link {
+        conn: Conn::Relay(Box::new(socket)),
+        join_link: String::new(),
+        audit: AuditLog::default(),
+        rights: Rights::new(mode),
+        lists: VecDeque::new(),
+        kicked: Kicked::default(),
+    };
+    Ok((link, sent))
+}
+
+fn bo() -> Guest {
+    Guest {
+        id: "g2".into(),
+        name: "Bo".into(),
+        client: "codex".into(),
+    }
+}
+
+/// Send `Lock(true)` and wait for it: whatever the relay got before it is
+/// all the link sent.
+async fn sent_so_far(
+    link: &mut Link,
+    sent: &mut mpsc::UnboundedReceiver<HostMessage>,
+    events_tx: &mpsc::Sender<Event>,
+    supervisor: &Supervisor,
+) -> anyhow::Result<Vec<HostMessage>> {
+    link.on_event(Event::Lock(true), events_tx, supervisor)
+        .await?;
+    let mut messages = Vec::new();
+    loop {
+        match sent.recv().await.context("the relay connection closed")? {
+            HostMessage::Lock { locked: true } => return Ok(messages),
+            other => messages.push(other),
+        }
+    }
+}
+
+/// A yes to one guest's mode request gives that mode to that guest only,
+/// and bypass only for `BYPASS_LEASE`.
+#[tokio::test]
+async fn a_yes_raises_only_the_guest_who_asked_and_bypass_ends() -> anyhow::Result<()> {
+    let (mut link, mut sent) = fake_link(Mode::Ask).await?;
+    let yes = std::sync::Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
+    let supervisor = Supervisor::new(vec![yes]);
+    let (events_tx, mut events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let request = RelayMessage::ModeRequest {
+        request_id: 7,
+        mode: Mode::Bypass,
+        guest: Some(alex()),
+    };
+    link.on_relay(request, &events_tx, &sink, &supervisor)
+        .await?;
+    // The yes comes back as events for the link, as in `Link::run`.
+    for _ in 0..2 {
+        let event = events.recv().await.context("no answer")?;
+        if let Event::GuestMode {
+            guest,
+            mode,
+            lasting,
+            ..
+        } = &event
+        {
+            assert_eq!(guest, "g1");
+            assert_eq!(*mode, Some(Mode::Bypass));
+            assert_eq!(*lasting, Some(BYPASS_LEASE), "bypass must end");
+        } else if !matches!(event, Event::Done { request_id: 7, .. }) {
+            anyhow::bail!("the yes did not give the mode to the guest alone");
+        }
+        link.on_event(event, &events_tx, &supervisor).await?;
+    }
+    let now = Instant::now();
+    assert_eq!(link.rights.mode_of(Some(&alex()), now), Mode::Bypass);
+    assert_eq!(link.rights.mode_of(Some(&bo()), now), Mode::Ask);
+    assert_eq!(link.rights.share_mode(), Mode::Ask);
+    let later = now + BYPASS_LEASE + Duration::from_secs(1);
+    assert_eq!(link.rights.mode_of(Some(&alex()), later), Mode::Ask);
+    let messages = sent_so_far(&mut link, &mut sent, &events_tx, &supervisor).await?;
+    assert!(
+        messages.contains(&HostMessage::GuestMode {
+            guest: "g1".into(),
+            mode: Some(Mode::Bypass),
+        }),
+        "{messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, HostMessage::SetMode { .. })),
+        "{messages:?}"
+    );
+    Ok(())
+}
+
+/// Lowering the share's mode takes back guests' own modes above it, and
+/// the relay hears so; modes at or below it stay.
+#[tokio::test]
+async fn lowering_the_share_caps_guests_and_tells_the_relay() -> anyhow::Result<()> {
+    let (mut link, mut sent) = fake_link(Mode::Auto).await?;
+    let supervisor = Supervisor::default();
+    let (events_tx, _events) = mpsc::channel(8);
+    let now = Instant::now();
+    link.rights
+        .grant("g1", Mode::Bypass, Some(BYPASS_LEASE), now);
+    link.rights.grant("g2", Mode::ReadOnly, None, now);
+    link.on_event(Event::SetMode(Mode::Ask), &events_tx, &supervisor)
+        .await?;
+    assert_eq!(link.rights.mode_of(Some(&alex()), now), Mode::Ask);
+    assert_eq!(link.rights.mode_of(Some(&bo()), now), Mode::ReadOnly);
+    let messages = sent_so_far(&mut link, &mut sent, &events_tx, &supervisor).await?;
+    assert_eq!(
+        messages,
+        vec![
+            HostMessage::SetMode { mode: Mode::Ask },
+            HostMessage::GuestMode {
+                guest: "g1".into(),
+                mode: None,
+            },
+        ]
+    );
+    Ok(())
+}
+
+/// A guest that leaves takes its own mode and its counts with it.
+#[tokio::test]
+async fn a_guest_that_leaves_is_forgotten() -> anyhow::Result<()> {
+    let (mut link, _sent) = fake_link(Mode::ReadOnly).await?;
+    let supervisor = Supervisor::default();
+    let (events_tx, _events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let now = Instant::now();
+    link.rights.grant("g1", Mode::Auto, None, now);
+    link.rights.set_budget(crate::rights::Budget {
+        max_prompts: Some(1),
+        ..crate::rights::Budget::default()
+    });
+    let hi = prompt("hi");
+    assert_eq!(link.rights.check(Some(&alex()), &hi), Ok(()));
+    assert!(link.rights.check(Some(&alex()), &hi).is_err());
+    let left = RelayMessage::GuestChanged {
+        guest: alex(),
+        change: GuestChange::Left,
+    };
+    link.on_relay(left, &events_tx, &sink, &supervisor).await?;
+    assert_eq!(link.rights.mode_of(Some(&alex()), now), Mode::ReadOnly);
+    assert_eq!(link.rights.check(Some(&alex()), &hi), Ok(()));
+    Ok(())
 }

@@ -210,8 +210,9 @@ pub(crate) fn tools() -> Value {
             "name": "share_rules",
             "description": "Rules on what guests send, checked before the user sees it: deny \
                 patterns (regular expressions, case-insensitive, such as `git push|rm -rf`), an \
-                allow list (only matching input passes), and questions_only (refuses anything \
-                that is not a question, such as edit requests). Replaces the share's rules; the \
+                allow list (every line must match), and questions_only (refuses anything that is \
+                not one question ending in `?`; a heuristic, so in auto mode pair it with ask or \
+                deny rules). Replaces the share's rules; the \
                 guest hears which rule refused it. Dropping or widening a rule asks the user first.",
             "inputSchema": {
                 "type": "object",

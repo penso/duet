@@ -67,12 +67,21 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
     let share_mode = share.rights.share_mode();
     let who = guests::who(Some(&guest));
     // A mode above the share's is asked even when the guest has it now:
-    // renewing it is giving it again.
-    let gives_more = mode.unwrap_or(share_mode) > current || mode.is_some_and(|m| m > share_mode);
+    // renewing it is giving it again. A time-boxed mode ends on the
+    // share's, so that end counts too: a short read-only lease on a guest
+    // held below the share would otherwise lift its restriction unasked.
+    let after = if lasting.is_some() {
+        share_mode
+    } else {
+        mode.unwrap_or(share_mode)
+    };
+    let gives_more = mode.unwrap_or(share_mode) > current
+        || after > current
+        || mode.is_some_and(|m| m > share_mode);
     if gives_more {
         let change = match (mode, lasting) {
             (Some(mode), Some(lasting)) => format!(
-                "give {who} mode {mode} for {} min",
+                "give {who} mode {mode} for {} min, then the share's mode, {share_mode}",
                 lasting.as_secs().div_ceil(60)
             ),
             (Some(mode), None) => format!("give {who} mode {mode}"),
@@ -336,7 +345,10 @@ mod tests {
         );
         assert_eq!(
             answering.await?.as_deref(),
-            Some("your agent wants to give guest Alex (codex, g1) mode auto for 5 min")
+            Some(
+                "your agent wants to give guest Alex (codex, g1) mode auto for 5 min, then the \
+                 share's mode, read-only"
+            )
         );
         let Some(Event::GuestMode {
             guest,
@@ -411,6 +423,64 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    /// A guest held below the share's mode: a time-boxed lease, even of a
+    /// lower mode, ends on the share's, so it gives more and asks. With
+    /// nobody to ask, nothing changes.
+    #[tokio::test]
+    async fn a_time_box_cannot_lift_a_restriction_unasked() -> anyhow::Result<()> {
+        let supervisor = Supervisor::default();
+        let rights = Rights::new(Mode::Auto);
+        let (events, mut seen) = fake_share(vec![alex()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        rights.grant("g1", Mode::ReadOnly, None, Instant::now());
+        for (mode, minutes) in [("read-only", 1), ("ask", 5)] {
+            let done = guest_mode(&share, args(Some("g1"), mode, Some(minutes))).await;
+            assert!(
+                done.is_err_and(|e| e.contains("needs the user's yes")),
+                "{mode} for {minutes} min"
+            );
+        }
+        assert!(seen.try_recv().is_err(), "a change reached the link");
+        let later = Instant::now() + Duration::from_secs(3_600);
+        assert_eq!(rights.mode_of(Some(&alex().guest), later), Mode::ReadOnly);
+        // Held for good below the share, a permanent lower mode asks nobody.
+        let lowered = guest_mode(&share, args(Some("g1"), "read-only", None)).await;
+        assert!(lowered.is_ok(), "{lowered:?}");
+        Ok(())
+    }
+
+    /// Renewing a mode above the share's gives it again, so it asks even
+    /// when the guest has that mode now.
+    #[tokio::test]
+    async fn renewing_a_mode_above_the_share_asks() {
+        let supervisor = Supervisor::default();
+        let rights = Rights::new(Mode::Ask);
+        let (events, mut seen) = fake_share(vec![alex()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        rights.grant(
+            "g1",
+            Mode::Auto,
+            Some(Duration::from_secs(60)),
+            Instant::now(),
+        );
+        for minutes in [Some(5), None] {
+            let renewed = guest_mode(&share, args(Some("g1"), "auto", minutes)).await;
+            assert!(
+                renewed.is_err_and(|e| e.contains("needs the user's yes")),
+                "{minutes:?}"
+            );
+        }
+        assert!(seen.try_recv().is_err());
     }
 
     #[test]

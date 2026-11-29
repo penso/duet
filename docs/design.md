@@ -565,9 +565,10 @@ still holds.
 a limit left out is none. A prompt counts when the host takes it up,
 before anyone approves it, so a budget also bounds how often the person
 is asked; refused input counts nothing. Characters are counted over all a
-guest's prompts. Keys are charged for what they type: their characters,
-and a prompt when they press Enter, so `send_keys` cannot type a prompt
-past the budget. Requests from relays without guest ids share one count,
+guest's prompts. A prompt with line breaks counts one prompt per line,
+since a terminal submits each. Keys are charged for what they type: their
+characters, and a prompt for each Enter, so `send_keys` cannot type a
+prompt past the budget. Requests from relays without guest ids share one count,
 and so do new ids once 64 guests are counted (ids come from the untrusted
 relay); a guest that leaves or is kicked is forgotten.
 Budgets are per connection: a guest that reconnects joins as a new guest,
@@ -584,19 +585,30 @@ rules of 256 bytes. Each is a string (named `deny-1`, `allow-1`, ...) or
 `{ name, pattern }`.
 
 - Deny rules come first: the first match refuses, naming its rule.
-- `questions_only` then refuses anything that is not one sentence on one
-  line that starts with a question word (`what`, `how`, `why`, ...), or
-  with an auxiliary (`is`, `does`, `should`, ...) and ends with `?`; `do`,
-  `have`, `can`, `could`, `would`, `will`, and `please` are left out, since
-  "do the refactor" and "could you delete it?" are edit requests, and a
-  second sentence (`.`, `;`, `!`, `&`, `|`, a line or paragraph separator)
-  is refused, as is any control character. Keys and interrupts are refused. A heuristic, advisory only:
-  the person still sees what passes.
-- An allow list, when set, refuses input that matches none of it.
+- `questions_only` then refuses anything that is not one clause on one
+  line that starts with a question word (`what`, `how`, `why`, `is`,
+  `does`, `should`, ...) and ends with `?`. `do`, `have`, `can`, `could`,
+  `would`, `will`, and `please` are left out, since "do the refactor" and
+  "could you delete it?" are edit requests, and a second clause (`.`, `;`,
+  `!`, `,`, `:`, `&`, `|`, a line or paragraph separator) is refused, as is
+  any control character. Keys and interrupts are refused. A heuristic,
+  advisory only: a question can still ask for an edit ("why don't you
+  delete src?"), so in auto mode it does not stop edits by itself. Pair it
+  with ask mode to approve each question, or with deny rules.
+- An allow list, when set, refuses input with a line that matches none of
+  it: every line must be on the list.
+
+A terminal runs each line on its own, so deny patterns are matched against
+the whole input and against each line (`^rm ` catches `ls` then `rm` on
+the next line), and `.` matches a line break too (`curl .*\|.*sh` catches a
+pipe continued on the next line).
 
 Rules see what an input types: a prompt's text, or the characters keys
-type (Enter as a line break), without the invisible characters a terminal
-does not draw, so a zero-width space cannot split a word a rule looks for.
+type (Enter as a line break), without the characters a terminal does not
+draw (Unicode's default-ignorable code points: zero-width and format
+characters, variation selectors, Hangul fillers, tags), so none of them
+can split a word a rule looks for. Combining marks are drawn, so they
+stay, and the person sees them.
 Keys that edit, recall, or complete text (Backspace, arrows, Tab, Escape)
 and control characters (other than a line break, in prompts and key
 characters alike) leave on the line something other than what was typed,
@@ -610,8 +622,10 @@ visibility rule still holds for everything they let through.
 The host's agent calls these tools, and a guest's prompt may have asked
 it to. So anything that gives guests more is asked of the person first,
 on the share's surfaces (`Request::Grant`, "your agent wants tma to give
-guest Alex (codex, g2) mode auto for 10 min"): a mode above the guest's
-current one or above the share's, a raised or removed limit, a dropped
+guest Alex (codex, g2) mode auto for 10 min, then the share's mode,
+ask"): a mode above the guest's current one or above the share's, a
+time-boxed mode that ends on a share's mode above the guest's current
+one (a short lease would otherwise lift a restriction when it ends), a raised or removed limit, a dropped
 deny rule, questions only turned off, a widened or dropped allow list.
 The question names exactly what loosens. With nobody to ask, nothing
 changes. Lowering a mode, tightening a limit, or adding a rule never asks.
