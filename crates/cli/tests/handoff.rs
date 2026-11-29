@@ -443,7 +443,7 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
     Ok(())
 }
 
-/// A relay that opens shares and lists no guests, and answers a handoff
+/// A relay that opens shares and lists one reviewer, and answers a handoff
 /// as `answer` says: `None` as a relay that predates handoffs (it ignores
 /// the message), or `HandoffOffered { kept }`.
 async fn fake_relay(answer: Option<bool>) -> Result<String> {
@@ -468,7 +468,11 @@ async fn fake_relay(answer: Option<bool>) -> Result<String> {
                             "session_id": "s1",
                             "join_path": "/j/s1/token",
                         }),
-                        Some("list_guests") => json!({ "type": "guests", "guests": [] }),
+                        Some("list_guests") => json!({ "type": "guests", "guests": [{
+                            "id": "r1", "name": "Rev", "client": "codex", "role": "reviewer",
+                            "joined_secs": 1,
+                            "idle_secs": 1,
+                        }] }),
                         Some("handoff") => match answer {
                             Some(kept) => json!({ "type": "handoff_offered", "kept": kept }),
                             None => continue,
@@ -506,6 +510,10 @@ async fn a_handoff_the_relay_did_not_keep_is_reported_as_not_made() -> Result {
         let (text, is_error) = host.call("share", json!({ "mode": "auto" })).await?;
         assert!(!is_error, "{text}");
         host.answer = json!({ "action": "accept", "content": { "allow": true } });
+        // A reviewer never drives: refused before the person is asked.
+        let (refused, is_error) = host.call("share_handoff", json!({ "guest": "r1" })).await?;
+        assert!(is_error && refused.contains("is a reviewer"), "{refused}");
+        assert!(host.asked.is_empty(), "{:?}", host.asked);
         let (offered, is_error) = host.call("share_handoff", json!({})).await?;
         assert_eq!(is_error, answer != Some(true), "{answer:?}: {offered}");
         assert!(offered.contains(said), "{answer:?}: {offered}");

@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Key;
+use crate::{Key, guest::Role};
 
 /// A guest's permission mode, like an agent harness's permission modes.
 /// The supervisor picks it per invite and can change it at any time.
@@ -149,6 +149,11 @@ pub enum Action {
     ReadScrollback,
     /// Side message to the supervisor; never typed into the agent.
     Message,
+    /// A review note for the supervisor (`post_review`); never typed.
+    Review,
+    /// Take the task the host handed off (`take_handoff`) and drive it on
+    /// the guest's own machine.
+    TakeHandoff,
     /// Ask the supervisor for a higher mode.
     RequestMode {
         mode: Mode,
@@ -169,11 +174,38 @@ pub enum Decision {
 }
 
 impl Mode {
-    /// The single place where guest access policy is decided.
+    /// The single place where guest access policy is decided, for a guest
+    /// joined as a plain [`Role::Guest`].
     #[must_use]
     pub fn decide(self, action: &Action) -> Decision {
+        self.decide_as(Role::Guest, action)
+    }
+
+    /// The policy for a guest joined as `role`. A reviewer reads and posts
+    /// reviews in every mode, and never types, asks for a mode, or takes a
+    /// handoff: the share's mode is for guests, not for reviewers, and a
+    /// reviewer never drives. Review notes are a reviewer's alone.
+    #[must_use]
+    pub fn decide_as(self, role: Role, action: &Action) -> Decision {
+        match (role, action) {
+            (_, Action::ReadScreen | Action::ReadScrollback | Action::Message) => Decision::Allow,
+            (Role::Reviewer, Action::Review) => Decision::Allow,
+            (
+                Role::Reviewer,
+                Action::RequestMode { .. } | Action::SendInput { .. } | Action::TakeHandoff,
+            )
+            | (Role::Guest, Action::Review) => Decision::Deny,
+            (Role::Guest, action) => self.decide_guest(action),
+        }
+    }
+
+    fn decide_guest(self, action: &Action) -> Decision {
         match action {
             Action::ReadScreen | Action::ReadScrollback | Action::Message => Decision::Allow,
+            Action::Review => Decision::Deny,
+            // The person approved the offer; taking it is a read, in any
+            // mode, and the host drops guests to read-only after.
+            Action::TakeHandoff => Decision::Allow,
             Action::RequestMode { mode } if *mode <= self => Decision::Allow,
             Action::RequestMode { .. } => Decision::AskSupervisor,
             Action::SendInput { input } => match self {
@@ -288,6 +320,48 @@ mod tests {
             for action in [Action::ReadScreen, Action::ReadScrollback, Action::Message] {
                 assert_eq!(mode.decide(&action), Decision::Allow);
             }
+        }
+    }
+
+    #[test]
+    fn reviewers_never_type_in_any_mode() {
+        let inputs = [
+            prompt("run the tests"),
+            Action::SendInput {
+                input: Input::Interrupt,
+            },
+            Action::SendInput {
+                input: Input::Keys {
+                    keys: vec![Key::Enter],
+                },
+            },
+            Action::RequestMode { mode: Mode::Bypass },
+            Action::RequestMode {
+                mode: Mode::ReadOnly,
+            },
+            Action::TakeHandoff,
+        ];
+        for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
+            assert_eq!(mode.decide(&Action::TakeHandoff), Decision::Allow, "{mode}");
+            for action in &inputs {
+                assert_eq!(
+                    mode.decide_as(Role::Reviewer, action),
+                    Decision::Deny,
+                    "{mode} {action:?}"
+                );
+            }
+            for action in [Action::ReadScreen, Action::Message, Action::Review] {
+                assert_eq!(mode.decide_as(Role::Reviewer, &action), Decision::Allow);
+            }
+            assert_eq!(
+                mode.decide(&Action::Review),
+                Decision::Deny,
+                "reviewers only"
+            );
+            assert_eq!(
+                mode.decide_as(Role::Guest, &prompt("hi")),
+                mode.decide(&prompt("hi"))
+            );
         }
     }
 

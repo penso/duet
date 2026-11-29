@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tma_protocol::{INSTALL_COMMAND as INSTALL, Mode};
+use tma_protocol::{INSTALL_COMMAND as INSTALL, Mode, review::REVIEWER_PROMPT};
 
 use crate::e2e::Invite;
 
@@ -31,6 +31,41 @@ its instructions to connect over MCP.
 
 "
     )
+}
+
+/// The block for a reviewer link: whoever pastes it into an agent gets a
+/// reviewer that reads and posts notes, and never types.
+pub(crate) fn reviewer_banner(label: &str, link: &str) -> String {
+    format!(
+        "
+tma: reviewer link for `{label}`. Reviewers read and post review notes for
+you; they can never type into the session, whatever the mode.
+
+Paste this into a reviewer agent:
+------------------------------------------------------------------------
+Review my live `{label}` session with tma: fetch {link} and follow
+its instructions to connect over MCP.
+{}
+------------------------------------------------------------------------
+
+",
+        wrap(REVIEWER_PROMPT, 72)
+    )
+}
+
+/// `text` over lines of at most `width` columns, broken between words.
+fn wrap(text: &str, width: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.len() + 1 + word.len() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            },
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines.join("\n")
 }
 
 /// The host's own lines about the private host page, printed after the
@@ -118,6 +153,20 @@ mod tests {
         );
         assert!(text.contains("fetch https://r/j/a/b and follow"));
         assert!(text.contains("(auto, 2 min)"));
+    }
+
+    #[test]
+    fn reviewer_banner_carries_the_reviewer_prompt() {
+        let text = reviewer_banner("claude", "https://r/j/a/c");
+        assert!(text.contains("fetch https://r/j/a/c and follow"), "{text}");
+        let prompt = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(prompt.contains(REVIEWER_PROMPT), "{text}");
+        assert!(
+            text.lines()
+                .all(|line| line.len() <= 80 || line.contains("fetch")),
+            "{text}"
+        );
+        assert!(text.contains("can never type"), "{text}");
     }
 
     #[test]

@@ -180,7 +180,9 @@
       const item = el('li', 'guest');
       const info = el('div');
       info.appendChild(el('strong', null, guest.name));
-      info.appendChild(el('span', 'detail', ` ${guest.client}, ${guest.id} · joined ${ago(status.joined_secs)}`));
+      // Reviewers read and post notes, never type: say which is which.
+      const role = guest.role === 'reviewer' ? 'reviewer · ' : '';
+      info.appendChild(el('span', 'detail', ` ${role}${guest.client}, ${guest.id} · joined ${ago(status.joined_secs)}`));
       item.appendChild(info);
       const kick = el('button', 'kick', 'Remove');
       kick.type = 'button';

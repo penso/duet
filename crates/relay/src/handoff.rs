@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 use tma_protocol::{
-    INSTALL_COMMAND,
+    Action, Decision, INSTALL_COMMAND, Mode,
     guest::Guest,
     handoff::{Package, quoted},
     injection::untrusted_block,
@@ -42,19 +42,25 @@ impl Offer {
         })
     }
 
-    /// Whether `guest` may take it.
-    pub(crate) fn is_for(&self, guest: &Guest) -> bool {
-        self.guest.as_ref().is_none_or(|id| *id == guest.id)
+    /// Whether `guest` may take it in `mode`: the guest it names, or
+    /// anyone, but never a role that may not take a handoff (a reviewer).
+    pub(crate) fn is_for(&self, mode: Mode, guest: &Guest) -> bool {
+        mode.decide_as(guest.role, &Action::TakeHandoff) != Decision::Deny
+            && self.guest.as_ref().is_none_or(|id| *id == guest.id)
     }
 }
 
 /// `take_handoff`: the package and what to do with it.
 pub(crate) fn take(session: &SharedSession, guest: &Guest) -> Value {
     let mut guard = lock(session);
+    if guard.mode.decide_as(guest.role, &Action::TakeHandoff) == Decision::Deny {
+        return error("Reviewers cannot take a handoff: a reviewer never drives.".into());
+    }
+    let mode = guard.mode;
     let Some(offer) = guard.handoff.as_mut() else {
         return error("No handoff waits for you: the host has not offered one.".into());
     };
-    if !offer.is_for(guest) {
+    if !offer.is_for(mode, guest) {
         return error("The host's handoff is for another guest.".into());
     }
     offer.guest = Some(guest.id.clone());
@@ -211,6 +217,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         }
     }
 
@@ -297,6 +304,35 @@ mod tests {
         assert_eq!(take(&session, &guest("g1"))["isError"], false);
         assert_eq!(take(&session, &guest("g2"))["isError"], true);
         assert!(to_host.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_reviewer_never_takes_a_handoff() {
+        let (session, mut to_host) = session();
+        assert_eq!(offer(&session, None, Package::default()), Some(true));
+        let reviewer = Guest {
+            role: tma_protocol::guest::Role::Reviewer,
+            ..guest("r1")
+        };
+        // Neither taken nor bound: the guest it was meant for still can.
+        assert_eq!(take(&session, &reviewer)["isError"], true);
+        assert!(to_host.try_recv().is_err(), "the host heard of no take");
+        assert_eq!(take(&session, &guest("g1"))["isError"], false);
+        let offered = lock(&session).handoff.as_ref().map(|offer| {
+            (
+                offer.is_for(Mode::Bypass, &reviewer),
+                offer.is_for(Mode::Bypass, &guest("g1")),
+            )
+        });
+        assert_eq!(offered, Some((false, true)));
+        // Reviewers are not even shown the tool.
+        let tools = crate::tools::list(tma_protocol::guest::Role::Reviewer).to_string();
+        assert!(!tools.contains("take_handoff"), "{tools}");
+        assert!(
+            crate::tools::list(tma_protocol::guest::Role::Guest)
+                .to_string()
+                .contains("take_handoff")
+        );
     }
 
     #[test]

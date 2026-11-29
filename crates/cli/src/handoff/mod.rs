@@ -15,7 +15,10 @@ mod secrets;
 use std::fmt::Write as _;
 
 use serde::Deserialize;
-use tma_protocol::handoff::{MAX_CONVERSATION_BYTES, MAX_NOTE_CHARS, Package};
+use tma_protocol::{
+    Action, Decision, Mode,
+    handoff::{MAX_CONVERSATION_BYTES, MAX_NOTE_CHARS, Package},
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -63,6 +66,14 @@ pub(crate) async fn offer(
         Some(query) => {
             let list = guests::list(events).await?;
             let guest = guests::find(&list, query)?;
+            // The relay refuses them too; say so before the person is asked.
+            if Mode::ReadOnly.decide_as(guest.role, &Action::TakeHandoff) == Decision::Deny {
+                return Err(format!(
+                    "Not handed off: {} is a reviewer, and reviewers never drive. Hand off to a \
+                     guest.",
+                    guests::who(Some(guest))
+                ));
+            }
             (Some(guest.id.clone()), guests::who(Some(guest)))
         },
         None => (None, "the first guest to take it".to_owned()),
