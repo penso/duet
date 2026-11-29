@@ -27,12 +27,12 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use tma_protocol::{Mode, visibility::Reach, wire::HostMessage};
+use tma_protocol::{visibility::Reach, wire::HostMessage};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     host::Answer,
-    surface::{Asked, Request, Surface},
+    surface::{Asked, Surface},
 };
 
 /// Answers this soon after a question was sent are not the person's.
@@ -185,7 +185,7 @@ impl Surface for Page {
     /// machine may grant it, never a link that could leak (or the relay
     /// that serves the page).
     fn can_ask(&self, asked: &Asked) -> bool {
-        self.reach().asks && !matches!(asked.request, Request::Mode(Mode::Bypass))
+        self.reach().asks && !asked.gives_bypass()
     }
 
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
@@ -226,10 +226,10 @@ impl Surface for Page {
 
 #[cfg(test)]
 mod tests {
-    use tma_protocol::Input;
+    use tma_protocol::{Input, Mode};
 
     use super::*;
-    use crate::surface::{Supervisor, tests::live_channel};
+    use crate::surface::{Request, Supervisor, tests::live_channel};
 
     fn asked() -> Asked {
         Asked {
@@ -347,6 +347,27 @@ mod tests {
         tokio::time::sleep(ARM_AFTER).await;
         page.answered(id, true);
         assert_eq!(answer.await, Answer::Once);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_grant_of_bypass_is_never_asked_on_the_page() -> anyhow::Result<()> {
+        let (page, mut out) = Page::new();
+        page.set_open(true);
+        let grant = |bypass: bool| Asked {
+            who: "your agent".into(),
+            request: Request::Grant {
+                change: "give guest Bob (codex, g2) mode bypass for 10 min".into(),
+                bypass,
+            },
+        };
+        assert!(!page.can_ask(&grant(true)), "bypass only on this machine");
+        assert_eq!(page.ask(&grant(true)).await, Answer::Unavailable);
+        assert!(
+            out.try_recv().is_err(),
+            "a bypass grant never reached the page"
+        );
+        assert!(page.can_ask(&grant(false)), "other grants are asked there");
         Ok(())
     }
 
