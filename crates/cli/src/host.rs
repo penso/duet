@@ -398,7 +398,7 @@ impl Link {
                     return self.done(request_id, Outcome::NotAllowed).await;
                 }
                 let route = Route {
-                    sink: sink.clone(),
+                    sink: sink.for_request(),
                     events: events_tx.clone(),
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),

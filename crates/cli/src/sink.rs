@@ -5,7 +5,7 @@ use std::time::Duration;
 use tma_protocol::{Input, Key, wire::Delivery};
 
 use crate::{
-    acp::Proxy, channel::Channel, client_source::ClientPrompts, inbox::Inbox, opencode::Opencode,
+    acp::Target, channel::Channel, client_source::ClientPrompts, inbox::Inbox, opencode::Opencode,
     pane::Pane, sheprd::SheprdChat,
 };
 
@@ -28,9 +28,9 @@ pub(crate) enum Sink {
     /// A harness that feeds tma its conversation (the pi extension), over
     /// the MCP connection: prompts only.
     Client(ClientPrompts),
-    /// An ACP agent behind `tma acp`, as turns of the shared session:
-    /// prompts only.
-    Acp(Proxy),
+    /// An ACP agent behind `tma acp`, as turns of the session shared when
+    /// the guest asked: prompts only.
+    Acp(Target),
     /// Approved messages the agent reads itself, for harnesses that cannot
     /// take prompts: prompts only. Never a way around approval.
     Inbox(Inbox),
@@ -47,6 +47,15 @@ pub(crate) fn frame_guest_prompt(text: &str) -> String {
 }
 
 impl Sink {
+    /// The sink for one guest request, taken when it arrives: an ACP
+    /// target is bound to the session shared then.
+    pub(crate) fn for_request(&self) -> Self {
+        match self {
+            Self::Acp(target) => Self::Acp(target.for_request()),
+            other => other.clone(),
+        }
+    }
+
     /// Conversation targets take prompts, never keys or interrupts.
     pub(crate) fn accepts(&self, input: &Input) -> bool {
         match self {
@@ -99,7 +108,7 @@ impl Sink {
             (Self::Channel(channel), Input::Prompt { text }) => return channel.prompt(text).await,
             (Self::Opencode(session), Input::Prompt { text }) => return session.prompt(text).await,
             (Self::Client(client), Input::Prompt { text }) => return client.prompt(text).await,
-            (Self::Acp(proxy), Input::Prompt { text }) => return proxy.guest_prompt(text).await,
+            (Self::Acp(target), Input::Prompt { text }) => return target.deliver(text).await,
             (Self::Inbox(inbox), Input::Prompt { text }) => {
                 inbox.push(text.clone());
                 return Ok(());

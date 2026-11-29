@@ -562,7 +562,7 @@ injection could make the agent leak its own terminal.
 between them on stdio, newline-delimited JSON-RPC both ways:
 
 - **Pass-through.** Every line goes on as it came, byte for byte, JSON or
-  not; tma only reads it. The one change is in the agent's
+  not, UTF-8 or not; tma only reads it. The one change is in the agent's
   `available_commands_update`, where `tma` is added to the list so clients
   offer `/tma`. Clients such as Zed refuse a `/` command they were not
   told of, so when a session opens (`session/new` or `session/load`
@@ -579,11 +579,21 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   a loaded session replays), agent message chunks joined, tool calls with
   their status and title. Thoughts and plans stay out. A tagged text block
   beside the person's words (Sheprd's `<sheprd ...>` note) is the client's
-  context, not the person's, and is left out. The status is working while
-  a turn runs in the shared session.
-- **Guest prompts** (`Sink::Acp`, prompts only) wait up to 30 s for the
-  shared session's running turn to end, reserving their turn under the
-  same lock as that check, so guests approved together go one at a time.
+  context, not the person's, and is left out. A replay sends the prompt
+  block by block, so there a user chunk that opens with a tag is hidden up
+  to its closing tag, over as many chunks as it takes (hiding a person's
+  own text that opens with a tag too, the safe side), and a framed guest
+  prompt shows as the guest's. The status is working while a turn runs in
+  the shared session.
+- **Guest prompts** (`Sink::Acp`, prompts only) are bound to the session
+  shared when the guest's request arrives (`Sink::for_request`, a pin of
+  the session and a count of switches). The person is asked there; if
+  they switch to another session (opening, loading, or prompting another
+  thread) before the prompt is delivered, even back again, it is refused,
+  never sent into a thread it was not approved in, which may be another
+  project. They wait up to 30 s for the pinned session's running turn to
+  end, reserving their turn under the same lock as that check, so guests
+  approved together go one at a time.
   They then go to the agent as a
   `session/prompt` framed as a guest's (`sink::frame_guest_prompt`). The
   client first gets the same text as a `user_message_chunk`, so the
@@ -597,8 +607,8 @@ between them on stdio, newline-delimited JSON-RPC both ways:
 - **tma's own requests** use string ids `tma-<random>-N`, with a random
   prefix per side: the agent sees the ids of guest turns, never those of
   questions to the person. A response is taken only from the side tma
-  asked. A request carrying either prefix is refused with a JSON-RPC
-  error and not passed on, since its answer would be taken for tma's (the
+  asked. A request from either peer carrying either prefix is refused
+  with a JSON-RPC error and not passed on, since its answer would be taken for tma's (the
   agent could otherwise borrow a pending question's id and have the
   person's click on its own dialog approve a guest). Responses with a
   prefix that nobody waits for (late ones) are dropped, never passed on.
@@ -612,9 +622,11 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   request with two options, "No, refuse" (`reject_once`) first and "Let it
   through to the agent" (`allow_once`). Only selecting the allow option is
   a yes; any other option, `cancelled`, an error, or a malformed answer is
-  a no; no answer in 110 s is nobody there, and the card is marked
-  failed. Answers under 0.6 s follow the elicitation rule: asked once more,
-  then the client counts as answering by itself and is no longer asked.
+  a no; no answer in 110 s is nobody there. Answers under 0.6 s follow the
+  elicitation rule: asked once more, then the client counts as answering
+  by itself and is no longer asked. Whether an answer counts is decided
+  before the card is marked, so the card says what tma did: allowed
+  (completed), or refused, not answered, or answered too fast (failed).
   ACP has no way to show a note outside the conversation, so this surface
   never shows: auto mode asks for every guest prompt, and notes are kept
   (the last 8) for `/tma`. In tmux or Herdr a `tma approve` pane opens
@@ -624,7 +636,8 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   a client's context blocks as above, starts with `/tma` as a word) is
   answered by the proxy, never
   sent to the agent: the paste block and how input is approved, recent
-  notes (in a fenced block, since they carry guest text), and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
+  notes and why the share could not start (in fenced blocks, one line
+  each: they carry guest or relay text), and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
   `stop`. Only the client sends `session/prompt`, so only the person can
   use it.
 - **Lifetime.** The share opens at start, in the background: if it cannot
@@ -632,7 +645,8 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   the client's log (Zed keeps it), so tma writes there only that the
   session is shared and that `/tma` gives the link, never the link. When the client closes
   stdin, the agent's stdin closes and it has 5 s to exit before it is
-  killed; tma exits with the agent's code.
+  killed; the same when nothing more can be read from the agent. tma
+  exits with the agent's code.
 
 Verified live on 2026-11-28 with `sheprd-acp -- tma acp --mode ask --
 opencode acp` (opencode 2.2.5): the guest read the person's turn without

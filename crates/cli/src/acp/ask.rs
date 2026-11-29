@@ -99,10 +99,33 @@ impl Surface for ClientDialog {
             let (Some(message), Some(session)) = (message, proxy.shared_session()) else {
                 return Answer::Unavailable;
             };
-            for _ in 0..ATTEMPTS {
+            for attempt in 1..=ATTEMPTS {
                 let started = Instant::now();
-                let answer = ask_once(&proxy, &session, &message, allow, timeout).await;
-                if started.elapsed() >= human_delay {
+                let Some((answer, card)) =
+                    ask_once(&proxy, &session, &message, allow, timeout).await
+                else {
+                    return Answer::Unavailable;
+                };
+                // Whether it counts is decided first: the card then says
+                // what tma did with the answer, not what the client sent.
+                let counts = started.elapsed() >= human_delay;
+                let (status, outcome) = match (counts, answer) {
+                    (true, Answer::Once) => (ToolCallStatus::Completed, "allowed"),
+                    (true, Answer::Unavailable) => {
+                        (ToolCallStatus::Failed, "not answered, refused")
+                    },
+                    (true, Answer::Deny | Answer::Revoke) => (ToolCallStatus::Failed, "refused"),
+                    (false, _) if attempt < ATTEMPTS => (
+                        ToolCallStatus::Failed,
+                        "answered too fast to be yours, asked again",
+                    ),
+                    (false, _) => (
+                        ToolCallStatus::Failed,
+                        "answered too fast to be yours, refused",
+                    ),
+                };
+                mark(&proxy, &session, &card, &message, status, outcome).await;
+                if counts {
                     return answer;
                 }
             }
@@ -115,13 +138,15 @@ impl Surface for ClientDialog {
     }
 }
 
+/// Show the question as a card and ask it; the answer and the card's id,
+/// or nothing when it could not be asked.
 async fn ask_once(
     proxy: &Proxy,
     session: &str,
     message: &str,
     allow: &str,
     timeout: Duration,
-) -> Answer {
+) -> Option<(Answer, String)> {
     let client = proxy.client();
     let id = client.next_id();
     let call_id = id.as_str().unwrap_or("tma").to_owned();
@@ -148,15 +173,12 @@ async fn ask_once(
         options,
     );
     let (Some(shown), Ok(request)) = (shown, serde_json::to_value(request)) else {
-        return Answer::Unavailable;
+        return None;
     };
-    if client
+    client
         .notify(CLIENT_METHOD_NAMES.session_update, shown)
         .await
-        .is_err()
-    {
-        return Answer::Unavailable;
-    }
+        .ok()?;
     let method = CLIENT_METHOD_NAMES.session_request_permission;
     let reply = client.request(id, method, request, timeout).await;
     let answer = match reply {
@@ -166,21 +188,28 @@ async fn ask_once(
             Answer::Unavailable
         },
     };
-    let (status, title) = match answer {
-        Answer::Once => (ToolCallStatus::Completed, "allowed"),
-        Answer::Unavailable => (ToolCallStatus::Failed, "not answered, refused"),
-        Answer::Deny | Answer::Revoke => (ToolCallStatus::Failed, "refused"),
-    };
+    Some((answer, call_id))
+}
+
+/// Mark the question's card with what came of it.
+async fn mark(
+    proxy: &Proxy,
+    session: &str,
+    card: &str,
+    message: &str,
+    status: ToolCallStatus,
+    outcome: &str,
+) {
     let fields = ToolCallUpdateFields::new()
         .status(status)
-        .title(format!("{message} ({title})"));
-    let done = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id, fields));
+        .title(format!("{message} ({outcome})"));
+    let done = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(card.to_owned(), fields));
     if let Some(done) = update(session, done) {
-        let _ = client
+        let _ = proxy
+            .client()
             .notify(CLIENT_METHOD_NAMES.session_update, done)
             .await;
     }
-    answer
 }
 
 fn update(session: &str, update: SessionUpdate) -> Option<Value> {

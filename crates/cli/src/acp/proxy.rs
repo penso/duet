@@ -17,14 +17,14 @@ use agent_client_protocol::v1::schema::{
 use anyhow::bail;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    io::{AsyncRead, BufReader},
     sync::{Notify, watch},
 };
 
 use super::{
     command,
-    side::Side,
-    state::{Message, State, classify, prompt_text},
+    side::{Side, next_line},
+    state::{Message, Pin, State, classify, prompt_text},
 };
 use crate::sink::frame_guest_prompt;
 
@@ -132,8 +132,18 @@ impl Proxy {
 
     /// Pass what the client sends on to the agent, until it closes.
     pub(crate) async fn pump_client(&self, input: impl AsyncRead + Unpin) {
-        let mut lines = BufReader::new(input).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut input = BufReader::new(input);
+        while let Some(line) = next_line(&mut input).await {
+            let line = match line {
+                Ok(line) => line,
+                // Not UTF-8, so not JSON-RPC: passed along as it came.
+                Err(bytes) => {
+                    if self.inner.agent.send_bytes(bytes).await.is_err() {
+                        break;
+                    }
+                    continue;
+                },
+            };
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 if self.inner.agent.send_line(line).await.is_err() {
                     break;
@@ -145,8 +155,9 @@ impl Proxy {
                     self.inner.client.take_answer(id, &value);
                     continue;
                 },
-                // Its answer would be taken for one to tma's own request.
-                Message::Request { id, .. } if self.inner.agent.is_ours(id) => {
+                // Its answer would be taken for one to tma's own request, or
+                // dropped as one: refused, never left hanging.
+                Message::Request { id, .. } if self.reserved(id) => {
                     let _ = self.inner.client.refuse(id, FORGED).await;
                     continue;
                 },
@@ -162,7 +173,15 @@ impl Proxy {
                 },
                 _ => {},
             }
-            lock(&self.inner.state).client_sent(&value);
+            let switched = {
+                let mut state = lock(&self.inner.state);
+                let before = state.pin();
+                state.client_sent(&value);
+                state.pin() != before
+            };
+            if switched {
+                self.inner.idle.notify_waiters();
+            }
             self.publish();
             if self.inner.agent.send_line(line).await.is_err() {
                 break;
@@ -174,8 +193,17 @@ impl Proxy {
 
     /// Pass what the agent sends on to the client, until it closes.
     pub(crate) async fn pump_agent(&self, input: impl AsyncRead + Unpin) {
-        let mut lines = BufReader::new(input).lines();
-        while let Ok(Some(mut line)) = lines.next_line().await {
+        let mut input = BufReader::new(input);
+        while let Some(line) = next_line(&mut input).await {
+            let mut line = match line {
+                Ok(line) => line,
+                Err(bytes) => {
+                    if self.inner.client.send_bytes(bytes).await.is_err() {
+                        break;
+                    }
+                    continue;
+                },
+            };
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 if self.inner.client.send_line(line).await.is_err() {
                     break;
@@ -189,8 +217,8 @@ impl Proxy {
                     continue;
                 },
                 // The client's answer would be taken as the person's answer
-                // to tma's question.
-                Message::Request { id, .. } if self.inner.client.is_ours(id) => {
+                // to tma's question, or dropped as tma's.
+                Message::Request { id, .. } if self.reserved(id) => {
                     let _ = self.inner.agent.refuse(id, FORGED).await;
                     continue;
                 },
@@ -198,13 +226,16 @@ impl Proxy {
                 Message::Response { id } if self.inner.client.is_ours(id) => continue,
                 _ => {},
             }
-            let (was_busy, unlisted) = {
+            let (wake, unlisted) = {
                 let mut state = lock(&self.inner.state);
-                let was_busy = state.busy();
+                let (was_busy, before) = (state.busy(), state.pin());
                 let unlisted = state.agent_sent(&value);
-                (was_busy && !state.busy(), unlisted)
+                (
+                    (was_busy && !state.busy()) || state.pin() != before,
+                    unlisted,
+                )
             };
-            if was_busy {
+            if wake {
                 self.inner.idle.notify_waiters();
             }
             self.publish();
@@ -251,12 +282,27 @@ impl Proxy {
         }
     }
 
-    /// Send an approved guest prompt to the agent as a turn of the shared
-    /// session, framed to say a guest wrote it. Returns once it is sent;
-    /// the turn goes on without the guest waiting.
-    pub(crate) async fn guest_prompt(&self, text: &str) -> anyhow::Result<()> {
+    /// An id carrying either side's prefix: tma's alone, from either peer.
+    fn reserved(&self, id: &Value) -> bool {
+        self.inner.client.is_ours(id) || self.inner.agent.is_ours(id)
+    }
+
+    /// The shared session now, to bind a guest request to.
+    pub(crate) fn pin(&self) -> Option<Pin> {
+        lock(&self.inner.state).pin()
+    }
+
+    /// Send an approved guest prompt to the agent as a turn of the pinned
+    /// session, framed to say a guest wrote it. Refused when that session
+    /// is no longer the shared one: the person approved it there, so it
+    /// never goes to a thread they switched to since. Returns once it is
+    /// sent; the turn goes on without the guest waiting.
+    pub(crate) async fn guest_prompt(&self, pin: Option<&Pin>, text: &str) -> anyhow::Result<()> {
+        let Some(pin) = pin else {
+            bail!("no ACP session to send it to yet");
+        };
         let id = self.inner.agent.next_id();
-        let session = self.reserve_turn(&id, text).await?;
+        let session = self.reserve_turn(&id, pin, text).await?;
         self.publish();
         let prompt = match self.show_guest_turn(&session, text).await {
             Ok(prompt) => prompt,
@@ -304,22 +350,20 @@ impl Proxy {
         self.publish();
     }
 
-    /// Wait until no turn runs in the shared session, then start the guest
+    /// Wait until no turn runs in the pinned session, then start the guest
     /// turn `id` there, under the same lock: two guests woken together
     /// cannot both find it idle.
-    async fn reserve_turn(&self, id: &Value, text: &str) -> anyhow::Result<String> {
+    async fn reserve_turn(&self, id: &Value, pin: &Pin, text: &str) -> anyhow::Result<String> {
         let waited = tokio::time::timeout(IDLE_WAIT, async {
             loop {
+                // Wakes on a turn's end, and on a switch of session.
                 let idle = self.inner.idle.notified();
                 {
                     let mut state = lock(&self.inner.state);
-                    match state.shared().map(str::to_owned) {
-                        Some(session) if !state.busy() => {
-                            state.guest_turn(id, GUEST_NAME, text);
-                            return Some(session);
-                        },
-                        Some(_) => {},
-                        None => return None,
+                    let session = state.pinned(pin).map(str::to_owned)?;
+                    if !state.busy() {
+                        state.guest_turn(id, GUEST_NAME, text);
+                        return Some(session);
                     }
                 }
                 idle.await;
@@ -328,9 +372,37 @@ impl Proxy {
         .await;
         match waited {
             Ok(Some(session)) => Ok(session),
-            Ok(None) => bail!("no ACP session to send it to yet"),
+            Ok(None) => {
+                bail!("the person switched to another ACP session since the guest asked; not sent")
+            },
             Err(_) => bail!("the agent is still busy with another turn"),
         }
+    }
+}
+
+/// Where approved guest prompts go, for `Sink::Acp`: the proxy, and for
+/// one guest request, the session shared when it arrived.
+#[derive(Clone)]
+pub(crate) struct Target {
+    proxy: Proxy,
+    pin: Option<Pin>,
+}
+
+impl Target {
+    pub(crate) fn new(proxy: Proxy) -> Self {
+        Self { proxy, pin: None }
+    }
+
+    /// This target bound to the session shared now.
+    pub(crate) fn for_request(&self) -> Self {
+        Self {
+            proxy: self.proxy.clone(),
+            pin: self.proxy.pin(),
+        }
+    }
+
+    pub(crate) async fn deliver(&self, text: &str) -> anyhow::Result<()> {
+        self.proxy.guest_prompt(self.pin.as_ref(), text).await
     }
 }
 

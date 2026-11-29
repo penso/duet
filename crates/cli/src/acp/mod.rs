@@ -23,19 +23,19 @@ mod tests;
 use std::{
     ffi::OsString,
     path::Path,
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
 use anyhow::{Context, bail};
-pub(crate) use proxy::Proxy;
+pub(crate) use proxy::{Proxy, Target};
 use tma_protocol::{
     Mode,
     wire::{TermSize, View},
 };
 use tokio::{
-    process::Command,
+    process::{Child, Command},
     sync::{mpsc, watch},
 };
 
@@ -89,7 +89,7 @@ pub(crate) async fn run(args: AcpArgs) -> anyhow::Result<i32> {
         let proxy = proxy.clone();
         async move { proxy.pump_client(tokio::io::stdin()).await }
     });
-    tokio::spawn({
+    let mut from_agent = tokio::spawn({
         let proxy = proxy.clone();
         async move { proxy.pump_agent(agent_out).await }
     });
@@ -98,19 +98,28 @@ pub(crate) async fn run(args: AcpArgs) -> anyhow::Result<i32> {
 
     let status = tokio::select! {
         status = child.wait() => status?,
+        // The client is gone and the agent's input closed, or nothing more
+        // can be read from the agent: either way the session is over.
         _ = &mut from_client => {
-            // The client is gone and the agent's input closed: let it end.
-            match tokio::time::timeout(EXIT_GRACE, child.wait()).await {
-                Ok(status) => status?,
-                Err(_) => {
-                    child.kill().await?;
-                    child.wait().await?
-                },
-            }
+            end(&mut child).await?
+        },
+        _ = &mut from_agent => {
+            end(&mut child).await?
         },
     };
     let _ = events_tx.send(Event::Stop).await;
     Ok(status.code().unwrap_or(1))
+}
+
+/// The agent's exit, given `EXIT_GRACE` to come before it is killed.
+async fn end(child: &mut Child) -> std::io::Result<ExitStatus> {
+    match tokio::time::timeout(EXIT_GRACE, child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            child.kill().await?;
+            child.wait().await
+        },
+    }
 }
 
 /// Open the share and serve it until it ends. The proxy goes on either
@@ -126,8 +135,11 @@ async fn share(
     let share = match result {
         Ok(()) => command::Share::Ended,
         Err(error) => {
-            eprintln!("tma: the share could not start: {error:#}");
-            command::Share::Failed(format!("{error:#}"))
+            // Partly the relay's words: never raw on the client's log.
+            let error = format!("{error:#}");
+            let shown = host::printable(&error, command::ERROR_CHARS);
+            eprintln!("tma: the share could not start: {shown}");
+            command::Share::Failed(error)
         },
     };
     proxy.set_share(share);
@@ -198,7 +210,7 @@ async fn serve(
     link.run(
         events_rx,
         events_tx,
-        Sink::Acp(proxy.clone()),
+        Sink::Acp(Target::new(proxy.clone())),
         Supervisor::new(surfaces),
     )
     .await

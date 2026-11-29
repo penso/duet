@@ -13,7 +13,11 @@ use agent_client_protocol::v1::schema::{
 };
 use serde_json::Value;
 
-use crate::conversation::{self, Conversation, Item, ToolStatus};
+use super::proxy::GUEST_NAME;
+use crate::{
+    conversation::{self, Conversation, Item, ToolStatus},
+    sink::frame_guest_prompt,
+};
 
 /// Sessions whose conversations are kept; the oldest is dropped first.
 const MAX_SESSIONS: usize = 16;
@@ -85,11 +89,22 @@ fn block_text(block: &ContentBlock) -> String {
     }
 }
 
+/// The shared session as it was at one moment. A guest request is bound
+/// to the moment it arrived: it may reach that session only while it is
+/// still the shared one, never one the person switched to since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pin {
+    session: String,
+    generation: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     agent: String,
     /// The session guests see: the one the client used last.
     shared: Option<String>,
+    /// Counts changes of the shared session.
+    generation: u64,
     conversations: HashMap<String, Conversation>,
     /// Sessions in the order they were last used, oldest first.
     order: VecDeque<String>,
@@ -99,6 +114,8 @@ pub(crate) struct State {
     loads: HashMap<String, String>,
     /// Sessions the agent sent its command list for.
     listed: HashSet<String>,
+    /// Sessions replaying a client's context block, by its closing tag.
+    hiding: HashMap<String, String>,
     /// Prompt turns running, by request id key: the session of each.
     turns: HashMap<String, String>,
 }
@@ -113,6 +130,20 @@ impl State {
 
     pub(crate) fn shared(&self) -> Option<&str> {
         self.shared.as_deref()
+    }
+
+    pub(crate) fn pin(&self) -> Option<Pin> {
+        let session = self.shared.clone()?;
+        Some(Pin {
+            session,
+            generation: self.generation,
+        })
+    }
+
+    /// The pinned session, if it has stayed the shared one since.
+    pub(crate) fn pinned<'a>(&self, pin: &'a Pin) -> Option<&'a str> {
+        (pin.generation == self.generation && self.shared.as_ref() == Some(&pin.session))
+            .then_some(pin.session.as_str())
     }
 
     /// Whether a prompt turn runs in the shared session.
@@ -215,6 +246,9 @@ impl State {
     }
 
     fn share(&mut self, session: &str) {
+        if self.shared.as_deref() != Some(session) {
+            self.generation += 1;
+        }
         self.shared = Some(session.to_owned());
         self.order.retain(|s| s != session);
         self.order.push_back(session.to_owned());
@@ -222,6 +256,7 @@ impl State {
             if let Some(old) = self.order.pop_front() {
                 self.conversations.remove(&old);
                 self.listed.remove(&old);
+                self.hiding.remove(&old);
             }
         }
     }
@@ -248,11 +283,15 @@ impl State {
         if matches!(note.update, SessionUpdate::AvailableCommandsUpdate(_)) {
             self.listed.insert(session.clone());
         }
+        if let SessionUpdate::UserMessageChunk(chunk) = &note.update {
+            if !in_turn {
+                self.replayed(&session, &block_text(&chunk.content));
+            }
+            return;
+        }
+        self.hiding.remove(&session);
         let conversation = self.conversation(&session);
         match &note.update {
-            SessionUpdate::UserMessageChunk(chunk) if !in_turn => {
-                append(conversation, Kind::Person, &block_text(&chunk.content));
-            },
             SessionUpdate::AgentMessageChunk(chunk) => {
                 append(conversation, Kind::Agent, &block_text(&chunk.content));
             },
@@ -288,6 +327,48 @@ impl State {
             _ => {},
         }
     }
+
+    /// A prompt the agent replays as it loads a session, block by block.
+    /// The live path leaves a client's context out of the person's words
+    /// (see [`prompt_text`]); here the blocks come one chunk at a time, so
+    /// a chunk opening with a tag is hidden up to its closing tag, however
+    /// many chunks that takes (a person's own text that opens with a tag is
+    /// hidden too: hiding is the safe side). A guest's framed prompt shows
+    /// as the guest's, never as the person's words.
+    fn replayed(&mut self, session: &str, text: &str) {
+        if let Some(close) = self.hiding.get(session) {
+            if text.trim_end().ends_with(close.as_str()) {
+                self.hiding.remove(session);
+            }
+            return;
+        }
+        if let Some(close) = closing_tag(text) {
+            if !text.trim_end().ends_with(&close) {
+                self.hiding.insert(session.to_owned(), close);
+            }
+            return;
+        }
+        let frame = frame_guest_prompt("");
+        let conversation = self.conversation(session);
+        match text.strip_prefix(&frame) {
+            Some(guest) => conversation.push(Item::Guest {
+                name: GUEST_NAME.to_owned(),
+                text: guest.to_owned(),
+            }),
+            None => append(conversation, Kind::Person, text),
+        }
+    }
+}
+
+/// `</tag>` for text that opens with `<tag`.
+fn closing_tag(text: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix('<')?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let first = name.chars().next()?;
+    first.is_ascii_alphabetic().then(|| format!("</{name}>"))
 }
 
 #[derive(Clone, Copy)]
@@ -299,7 +380,8 @@ enum Kind {
 /// Streamed chunks join the entry they continue.
 fn append(conversation: &mut Conversation, kind: Kind, text: &str) {
     match (conversation.items.back_mut(), kind) {
-        (Some(Item::Agent(last)), Kind::Agent) | (Some(Item::Person(last)), Kind::Person) => {
+        (Some(Item::Agent(last)), Kind::Agent)
+        | (Some(Item::Person(last) | Item::Guest { text: last, .. }), Kind::Person) => {
             last.push_str(text);
         },
         (_, Kind::Agent) => conversation.push(Item::Agent(text.to_owned())),
@@ -351,6 +433,47 @@ mod tests {
             serde_json::from_value(json!([{ "type": "text", "text": "<b>" }]))?;
         assert_eq!(prompt_text(&alone), "<b>");
         Ok(())
+    }
+
+    #[test]
+    fn a_replayed_session_hides_the_clients_context_too() {
+        let mut state = started();
+        state.client_sent(
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": { "sessionId": "s1", "prompt": [
+                { "type": "text", "text": "<sheprd>private memory</sheprd>" },
+                { "type": "text", "text": "fix it" }] } }),
+        );
+        state.agent_sent(
+            &json!({ "jsonrpc": "2.0", "id": 2, "result": { "stopReason": "end_turn" } }),
+        );
+        assert!(!state.render().contains("private memory"));
+        state.client_sent(
+            &json!({ "jsonrpc": "2.0", "id": 5, "method": "session/load",
+            "params": { "sessionId": "s1", "cwd": "/w", "mcpServers": [] } }),
+        );
+        // One block per chunk, and a block over several chunks.
+        for text in ["<sheprd>private memory</sheprd>", "fix it", ""] {
+            state.agent_sent(&update("s1", chunk("user_message_chunk", text)));
+        }
+        state.agent_sent(&update("s1", chunk("agent_message_chunk", "Done.")));
+        for text in [
+            "<sheprd paths=\"x\">\nmore ",
+            "private</sheprd>",
+            "and test it",
+        ] {
+            state.agent_sent(&update("s1", chunk("user_message_chunk", text)));
+        }
+        // A guest's framed prompt is the guest's, not the person's.
+        state.agent_sent(&update("s1", chunk("agent_message_chunk", "Ok.")));
+        let framed = frame_guest_prompt("add a test");
+        state.agent_sent(&update("s1", chunk("user_message_chunk", &framed)));
+        let text = state.render();
+        assert!(!text.contains("private"), "{text}");
+        assert!(text.contains("### Person\nfix it"), "{text}");
+        assert!(text.contains("### Person\nand test it"), "{text}");
+        assert!(text.contains("### Guest via tma\nadd a test"), "{text}");
+        assert!(!text.contains("A guest of this shared session"), "{text}");
     }
 
     #[test]

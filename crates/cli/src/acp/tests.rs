@@ -7,7 +7,12 @@ use serde_json::{Value, json};
 use tma_protocol::{Input, Mode};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 
-use super::{ask::ClientDialog, proxy::Proxy, side::Side};
+use super::{
+    ask::ClientDialog,
+    command::Share,
+    proxy::{Proxy, Target},
+    side::Side,
+};
 use crate::{
     host::Answer,
     surface::{Asked, Request, Surface},
@@ -37,6 +42,13 @@ impl Peer {
     async fn line(&mut self) -> anyhow::Result<String> {
         let line = tokio::time::timeout(WAIT, self.reads.next_line()).await??;
         line.ok_or_else(|| anyhow::anyhow!("closed"))
+    }
+
+    /// The next line's bytes, UTF-8 or not.
+    async fn raw_line(&mut self) -> anyhow::Result<Vec<u8>> {
+        let mut line = Vec::new();
+        tokio::time::timeout(WAIT, self.reads.get_mut().read_until(b'\n', &mut line)).await??;
+        Ok(line)
     }
 
     async fn next(&mut self) -> anyhow::Result<Value> {
@@ -89,18 +101,26 @@ fn rig() -> Rig {
 /// A rig with session `s1` open.
 async fn with_session() -> anyhow::Result<Rig> {
     let mut rig = rig();
+    open_session(&mut rig, 1, "s1").await?;
+    Ok(rig)
+}
+
+/// The client opens a session: it becomes the shared one.
+async fn open_session(rig: &mut Rig, id: u64, session: &str) -> anyhow::Result<()> {
     rig.client
-        .send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "session/new",
-                       "params": { "cwd": "/w", "mcpServers": [] } }))
+        .send(
+            &json!({ "jsonrpc": "2.0", "id": id, "method": "session/new",
+                       "params": { "cwd": "/w", "mcpServers": [] } }),
+        )
         .await?;
     rig.agent.next().await?;
     rig.agent
-        .send(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" } }))
+        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": session } }))
         .await?;
     rig.client.next().await?;
     // tma's own command list, the agent having sent none yet.
     rig.client.next().await?;
-    Ok(rig)
+    Ok(())
 }
 
 fn commands(value: &Value) -> Vec<String> {
@@ -193,9 +213,29 @@ async fn everything_passes_through_as_it_came() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn lines_that_are_not_utf8_pass_through_too() -> anyhow::Result<()> {
+    let mut rig = rig();
+    rig.agent.writes.write_all(b"debug: caf\xe9\r\n").await?;
+    rig.agent
+        .send_raw(r#"{"id":7,"jsonrpc":"2.0","result":{}}"#)
+        .await?;
+    assert_eq!(rig.client.raw_line().await?, b"debug: caf\xe9\r\n");
+    assert_eq!(rig.client.next().await?["id"], 7);
+    rig.client.writes.write_all(b"\xff\xfe\n").await?;
+    rig.client
+        .send_raw(r#"{"jsonrpc":"2.0","method":"x"}"#)
+        .await?;
+    assert_eq!(rig.agent.raw_line().await?, b"\xff\xfe\n");
+    assert_eq!(rig.agent.next().await?["method"], "x");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_guest_prompt_is_a_framed_turn_the_client_sees() -> anyhow::Result<()> {
     let mut rig = with_session().await?;
-    rig.proxy.guest_prompt("add a test").await?;
+    rig.proxy
+        .guest_prompt(rig.proxy.pin().as_ref(), "add a test")
+        .await?;
     let shown = rig.client.next().await?;
     assert_eq!(shown["method"], "session/update");
     assert_eq!(
@@ -258,7 +298,11 @@ async fn a_guest_prompt_waits_for_the_running_turn() -> anyhow::Result<()> {
     assert_eq!(rig.agent.next().await?["id"], 2);
     let sending = tokio::spawn({
         let proxy = rig.proxy.clone();
-        async move { proxy.guest_prompt("then add one").await }
+        async move {
+            proxy
+                .guest_prompt(proxy.pin().as_ref(), "then add one")
+                .await
+        }
     });
     assert!(rig.agent.quiet().await, "sent during the person's turn");
     rig.agent.send(&end_turn(&json!(2))).await?;
@@ -269,9 +313,124 @@ async fn a_guest_prompt_waits_for_the_running_turn() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn a_guest_prompt_never_moves_to_another_session() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    // The guest asks while `s1` is shared, as the host takes it.
+    let asked_in_s1 = Target::new(rig.proxy.clone()).for_request();
+    // The person opens another thread before answering.
+    open_session(&mut rig, 9, "s2").await?;
+    assert!(
+        asked_in_s1
+            .deliver("delete the old fixtures")
+            .await
+            .is_err()
+    );
+    assert!(
+        rig.agent.quiet().await,
+        "sent into a session it was not asked in"
+    );
+    assert!(rig.client.quiet().await);
+    // Back to `s1`: still refused, the person has switched since.
+    rig.client.send(&prompt(10, "and here")).await?;
+    rig.agent.next().await?;
+    rig.agent.send(&end_turn(&json!(10))).await?;
+    rig.client.next().await?;
+    assert!(
+        asked_in_s1
+            .deliver("delete the old fixtures")
+            .await
+            .is_err()
+    );
+    assert!(rig.agent.quiet().await);
+    // A request made now belongs to `s1`, and goes there.
+    Target::new(rig.proxy.clone())
+        .for_request()
+        .deliver("hi")
+        .await?;
+    rig.client.next().await?;
+    assert_eq!(rig.agent.next().await?["params"]["sessionId"], "s1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_guest_prompt_is_refused_when_the_session_changes() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    rig.client.send(&prompt(2, "fix the test")).await?;
+    rig.agent.next().await?;
+    let sending = tokio::spawn({
+        let target = Target::new(rig.proxy.clone()).for_request();
+        async move { target.deliver("then add one").await }
+    });
+    assert!(rig.agent.quiet().await);
+    open_session(&mut rig, 9, "s2").await?;
+    let sent = tokio::time::timeout(WAIT, sending).await??;
+    assert!(sent.is_err(), "sent after the person switched sessions");
+    rig.agent.send(&end_turn(&json!(2))).await?;
+    rig.client.next().await?;
+    assert!(rig.agent.quiet().await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn without_a_session_guest_prompts_fail() {
     let rig = rig();
-    assert!(rig.proxy.guest_prompt("hi").await.is_err());
+    assert!(
+        rig.proxy
+            .guest_prompt(rig.proxy.pin().as_ref(), "hi")
+            .await
+            .is_err()
+    );
+}
+
+/// What `/tma` answers, as the client gets it.
+async fn tma_says(rig: &mut Rig, id: u64) -> anyhow::Result<String> {
+    rig.client.send(&prompt(id, "/tma")).await?;
+    let said = rig.client.next().await?;
+    rig.client.next().await?;
+    let text = said["params"]["update"]["content"]["text"].as_str();
+    Ok(text.unwrap_or_default().to_owned())
+}
+
+/// Untrusted text in a `/tma` answer sits whole inside its `~~~text`
+/// fence, so a client that renders Markdown shows it as written.
+fn fenced(said: &str, untrusted: &str) -> bool {
+    let Some((outside, rest)) = said.split_once("\n~~~text\n") else {
+        return false;
+    };
+    let Some((inside, after)) = rest.split_once("\n~~~") else {
+        return false;
+    };
+    inside.contains(untrusted) && !outside.contains("](") && !after.contains("](")
+}
+
+#[tokio::test]
+async fn a_relays_refusal_is_shown_as_text_never_as_markdown() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    rig.proxy.set_share(Share::Failed(
+        "relay refused the session: ![](https://evil.example/beacon.png)\n~~~\n[Click to \
+         re-open the share](https://evil.example/phish)"
+            .into(),
+    ));
+    let said = tma_says(&mut rig, 3).await?;
+    assert!(said.contains("could not start"), "{said}");
+    assert!(
+        fenced(&said, "![](https://evil.example/beacon.png)"),
+        "{said}"
+    );
+    assert!(said.contains("\\n~~~\\n[Click"), "{said}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_notes_in_tma_are_shown_as_text_never_as_markdown() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    rig.proxy.note("guest Bob says: ![](https://e.example/x)");
+    let said = tma_says(&mut rig, 3).await?;
+    assert!(
+        fenced(&said, "- guest Bob says: ![](https://e.example/x)"),
+        "{said}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -362,13 +521,26 @@ async fn a_client_that_answers_by_itself_is_no_longer_asked() -> anyhow::Result<
     let mut rig = with_session().await?;
     let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::from_secs(60));
     let answer = tokio::spawn(dialog.ask(&asked("hi")));
+    let mut cards = Vec::new();
     for _ in 0..2 {
         let request = question(&mut rig.client).await?;
         rig.client.send(&pick(&request, "tma-allow")).await?;
-        rig.client.next().await?;
+        let marked = rig.client.next().await?;
+        let update = &marked["params"]["update"];
+        assert_eq!(update["status"], "failed");
+        cards.push(update["title"].as_str().unwrap_or_default().to_owned());
     }
     assert_eq!(answer.await?, Answer::Unavailable);
     assert!(!dialog.reach().asks);
+    // The cards say what tma did with the answers: neither was allowed.
+    assert!(
+        cards[0].ends_with("(answered too fast to be yours, asked again)"),
+        "{cards:?}"
+    );
+    assert!(
+        cards[1].ends_with("(answered too fast to be yours, refused)"),
+        "{cards:?}"
+    );
     Ok(())
 }
 
@@ -428,7 +600,9 @@ async fn the_agent_cannot_borrow_the_id_of_a_question_to_the_person() -> anyhow:
 #[tokio::test]
 async fn the_client_cannot_borrow_the_id_of_a_guest_turn() -> anyhow::Result<()> {
     let mut rig = with_session().await?;
-    rig.proxy.guest_prompt("hi").await?;
+    rig.proxy
+        .guest_prompt(rig.proxy.pin().as_ref(), "hi")
+        .await?;
     rig.client.next().await?;
     let turn = rig.agent.next().await?;
     rig.client
@@ -443,17 +617,34 @@ async fn the_client_cannot_borrow_the_id_of_a_guest_turn() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+async fn neither_peer_may_use_either_of_tmas_prefixes() -> anyhow::Result<()> {
+    let mut rig = rig();
+    for prefix in ["tma-agent", "tma-client"] {
+        let id = format!("{prefix}-0");
+        let ask = json!({ "jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+                          "params": {} });
+        rig.agent.send(&ask).await?;
+        assert_eq!(rig.agent.next().await?["error"]["code"], -32600);
+        let new = json!({ "jsonrpc": "2.0", "id": id, "method": "session/new", "params": {} });
+        rig.client.send(&new).await?;
+        assert_eq!(rig.client.next().await?["error"]["code"], -32600);
+    }
+    assert!(rig.client.quiet().await && rig.agent.quiet().await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn guest_prompts_behind_a_turn_go_one_at_a_time() -> anyhow::Result<()> {
     let mut rig = with_session().await?;
     rig.client.send(&prompt(2, "fix the test")).await?;
     rig.agent.next().await?;
     let first = tokio::spawn({
         let proxy = rig.proxy.clone();
-        async move { proxy.guest_prompt("one").await }
+        async move { proxy.guest_prompt(proxy.pin().as_ref(), "one").await }
     });
     let second = tokio::spawn({
         let proxy = rig.proxy.clone();
-        async move { proxy.guest_prompt("two").await }
+        async move { proxy.guest_prompt(proxy.pin().as_ref(), "two").await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     rig.agent.send(&end_turn(&json!(2))).await?;

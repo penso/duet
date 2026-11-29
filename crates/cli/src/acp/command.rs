@@ -7,7 +7,13 @@ use tma_protocol::Mode;
 use tokio::sync::mpsc;
 
 use super::proxy::Proxy;
-use crate::{guests, host::Event};
+use crate::{
+    guests,
+    host::{self, Event},
+};
+
+/// How much of an error the share could not start with is shown.
+pub(crate) const ERROR_CHARS: usize = 400;
 
 pub(crate) const DESCRIPTION: &str =
     "tma: the share's link and status; mode <mode>, guests, kick <name>, lock, unlock, stop";
@@ -72,7 +78,11 @@ fn status(proxy: &Proxy) -> String {
         Share::Open { banner, about, .. } => {
             format!("**tma**\n\n```text\n{}\n```\n\n{about}", banner.trim())
         },
-        Share::Failed(error) => format!("**tma** The share could not start: {error}"),
+        // The relay's words are untrusted: fenced, on one line.
+        Share::Failed(error) => format!(
+            "**tma** The share could not start:\n\n~~~text\n{}\n~~~",
+            host::printable(error, ERROR_CHARS)
+        ),
         Share::Ended => "**tma** The share has ended; the agent goes on unshared.".to_owned(),
     });
     let notes = proxy.notes();

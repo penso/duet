@@ -160,7 +160,9 @@ never sees it), and `/tma mode <mode>`, `/tma guests`, `/tma kick <name>`,
 Guests read the session the client used last: prompts, answers, and tool
 calls, never the agent's reasoning or the context a client adds to a
 prompt. A guest prompt you allow runs as a turn of that session, framed as
-a guest's, once the agent is idle, and your client shows it. You are asked
+a guest's, once the agent is idle, and your client shows it. It is bound
+to the session shared when the guest sent it: if you switch threads
+before it is delivered, it is refused, never sent to another thread. You are asked
 in your client's own permission dialog, the one your agent uses before a
 tool runs, with "No, refuse" first: approving takes picking "Let it
 through". In tmux or Herdr a `tma approve` pane opens below too. The

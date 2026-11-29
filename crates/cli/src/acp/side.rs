@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
 };
 
@@ -33,7 +33,7 @@ type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 #[derive(Clone)]
 pub(crate) struct Side {
     /// `None` once tma is done writing to this peer.
-    lines: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    lines: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     waiting: Waiting,
     prefix: Arc<str>,
     next: Arc<AtomicU64>,
@@ -45,15 +45,33 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The next line of `input` without its `\n`: text, or the bytes of
+/// a line that is not UTF-8. `None` at the end of the input or on an error.
+pub(crate) async fn next_line(
+    input: &mut (impl AsyncBufRead + Unpin),
+) -> Option<Result<String, Vec<u8>>> {
+    let mut line = Vec::new();
+    match input.read_until(b'\n', &mut line).await {
+        Ok(0) | Err(_) => return None,
+        Ok(_) => {},
+    }
+    // Only the `\n` tma writes back: a `\r` before it stays, so the line
+    // passes on byte for byte (JSON allows it as trailing whitespace).
+    if line.ends_with(b"\n") {
+        line.pop();
+    }
+    Some(String::from_utf8(line).map_err(|error| error.into_bytes()))
+}
+
 impl Side {
     /// A side writing newline-delimited messages to `out` until it closes.
     pub(crate) fn new(out: impl AsyncWrite + Unpin + Send + 'static, prefix: &str) -> Self {
-        let (lines, mut rx) = mpsc::channel::<String>(QUEUE);
+        let (lines, mut rx) = mpsc::channel::<Vec<u8>>(QUEUE);
         tokio::spawn(async move {
             let mut out = out;
             while let Some(mut line) = rx.recv().await {
-                line.push('\n');
-                if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() {
+                line.push(b'\n');
+                if out.write_all(&line).await.is_err() || out.flush().await.is_err() {
                     break;
                 }
             }
@@ -69,6 +87,11 @@ impl Side {
 
     /// Pass a line along as it came.
     pub(crate) async fn send_line(&self, line: String) -> anyhow::Result<()> {
+        self.send_bytes(line.into_bytes()).await
+    }
+
+    /// Pass a line along as it came, UTF-8 or not.
+    pub(crate) async fn send_bytes(&self, line: Vec<u8>) -> anyhow::Result<()> {
         let lines = lock(&self.lines).clone().context("tma is done writing")?;
         lines.send(line).await.context("the peer closed")
     }
