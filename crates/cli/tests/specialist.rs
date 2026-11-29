@@ -834,3 +834,51 @@ async fn a_lying_relay_cannot_forge_markup_in_a_failure() -> Result {
     );
     Ok(())
 }
+
+/// A shared session whose host takes only questions (#23) refuses the
+/// invitation, which holds a link: the ask fails at once with the rule's
+/// name, and its access ends.
+#[tokio::test]
+async fn an_expert_session_s_rules_can_refuse_the_question() -> Result {
+    let relay = relay().await?;
+    let expert_home = Home::new("strict")?;
+    let mut expert = Host::start(&relay, &expert_home, true).await?;
+    let (shared, is_error) = expert.call("share", json!({ "mode": "auto" })).await?;
+    assert!(!is_error, "{shared}");
+    let (_, rest) = shared.split_once("fetch ").ok_or("no link")?;
+    let (expert_link, _) = rest.split_once(" and follow").ok_or("no link")?;
+    let (ruled, is_error) = expert
+        .call("share_rules", json!({ "questions_only": true }))
+        .await?;
+    assert!(!is_error, "{ruled}");
+
+    let home = Home::new("strict-asker")?;
+    home.write("remote", &format!("link = {}", toml_string(expert_link)))?;
+    let mut asker = Host::start(&relay, &home, true).await?;
+    let started = std::time::Instant::now();
+    let (text, is_error) = asker
+        .call(
+            "ask_specialist",
+            json!({ "name": "remote", "question": "why does setup race?" }),
+        )
+        .await?;
+    assert!(
+        is_error && text.contains("did not take the question") && text.contains("questions-only"),
+        "{text}"
+    );
+    assert!(text.contains("Its access has ended."), "{text}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "refused, not timed out"
+    );
+    assert!(
+        expert.prompts.is_empty(),
+        "nothing reached the expert's agent"
+    );
+    assert!(
+        home.audit().contains("\"outcome\":\"failed\""),
+        "{}",
+        home.audit()
+    );
+    Ok(())
+}

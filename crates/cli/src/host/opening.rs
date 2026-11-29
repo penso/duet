@@ -24,6 +24,7 @@ use crate::{
     page::Page,
     recording::{Recorder, Store},
     reviews::ReviewLog,
+    rights::Rights,
     room::Room,
 };
 
@@ -86,7 +87,7 @@ pub(crate) async fn open(
         page: session.host_link.as_ref().map(|_| Page::new()),
         host_link: session.host_link,
         audit: AuditLog::default(),
-        mode,
+        rights: Rights::new(mode),
         lists: VecDeque::new(),
         kicked: Kicked::default(),
         idle: None,

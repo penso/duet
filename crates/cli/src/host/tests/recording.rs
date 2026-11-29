@@ -12,7 +12,7 @@ use crate::recording::Recorder;
 /// A relay answering `Open` with `opened`, as an older or a current relay
 /// would.
 async fn relay_opening(opened: &'static str) -> anyhow::Result<String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         let Ok((stream, _)) = listener.accept().await else {
@@ -199,7 +199,7 @@ async fn recording_link(conn: Conn, name: &str) -> anyhow::Result<(Link, PathBuf
         host_link: None,
         page: None,
         audit: AuditLog::default(),
-        mode: Mode::ReadOnly,
+        rights: Rights::new(Mode::ReadOnly),
         lists: VecDeque::new(),
         kicked: Kicked::default(),
         recorder: Some(recorder),
@@ -341,7 +341,7 @@ async fn reviews_and_their_forwards_are_recorded() -> anyhow::Result<()> {
 /// closing the room, are in the audit trail of a recorded share.
 #[tokio::test]
 async fn room_posts_and_the_hosts_room_actions_are_recorded() -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(tma_relay::serve(listener, tma_relay::Config::default()));
     let via = Via::Relay {

@@ -160,6 +160,7 @@ async fn the_host_page_link_is_shown_in_tma_as_text() -> anyhow::Result<()> {
         about: "Guests read this session.".into(),
         review_link: None,
         host_link: Some("http://r.example/h/s/secret\n~~~\n![](http://evil.example/x)".into()),
+        rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
         room: crate::room::Room::default(),
     });
@@ -239,6 +240,7 @@ async fn the_person_reads_and_runs_the_room_from_the_client() -> anyhow::Result<
         about: "Guests read this session.".into(),
         review_link: None,
         host_link: None,
+        rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
         room: room.clone(),
     });

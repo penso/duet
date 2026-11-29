@@ -206,10 +206,11 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    Claude Code, Codex, opencode, Gemini CLI, and pi through an extension
    (see [pi](#pi)). Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
-   `share_wait`, `share_post`, `share_audit`, the room's `share_room_*`
-   tools (see [Room](#room)), `specialists`, and `ask_specialist` (see
-   [Specialists](#specialists)), plus a `/tma` slash command
-   per harness.
+   `share_wait`, `share_post`, `share_audit`, the guest tools
+   (`share_guests`, `share_kick`, `share_lock`, `share_guest_mode`,
+   `share_limits`, `share_rules`), the room's `share_room_*` tools (see
+   [Room](#room)), `specialists`, and `ask_specialist` (see
+   [Specialists](#specialists)), plus a `/tma` slash command per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
    `tma install` must not auto-allow it.
@@ -326,8 +327,9 @@ In ACP mode (`tma acp`) guests can only send prompts: answering the
 agent's `session/request_permission` or changing the session mode stays
 the client's, so the person's, and guests have no tool for either.
 
-Later: per-session rules like harness allow and deny lists (for example
-"allow `/compact`", "deny prompts mentioning `git push`").
+The share's mode is the default; a guest can also have a mode of its own,
+and the host can bound what guests send with budgets and rules (see
+[Guest rights](#guest-rights)).
 
 ## Approval prompt
 
@@ -344,9 +346,10 @@ agent. With nobody able to see it, guest input is refused, never let
 through.
 
 Requests queue; the guest's MCP call blocks until answered or two minutes
-pass. Ctrl-] m (or `m` in the approve pane) cycles the guests' mode;
+pass. Ctrl-] m (or `m` in the approve pane) cycles the share's mode;
 bypass lasts ten minutes, then the previous mode returns. No single
-answer key grants bypass.
+answer key grants bypass. A yes to a guest's `request_mode` gives that
+mode to that guest alone (bypass for ten minutes), not to every guest.
 
 The supervisor always sees exactly what they approve: questions wrap over
 several rows, input too long to review (over ~250 characters) is refused
@@ -716,13 +719,173 @@ Each MCP connection is a guest with its own identity:
 - The host controls guests with `share_guests` (list), `share_kick` (by name
   or id; ambiguous names must use the id), and `share_lock` (close the link
   to new guests, or reopen it), and `/tma guests`, `/tma kick <name>`,
-  `/tma lock`. Kicking kills that guest's token at the relay without ending
+  `/tma lock`; and their rights with `share_guest_mode`, `share_limits`,
+  and `share_rules` (see [Guest rights](#guest-rights)). Kicking kills that guest's token at the relay without ending
   the share; the host also refuses the guest's requests still waiting for
   approval, mode requests included (a yes becomes a no). A prompt already
   waiting in Sheprd cannot be withdrawn: Sheprd's guest connection may send
   only guest prompts, and its contract has no withdraw, so the person can
   still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
+
+## Guest rights
+
+Every guest acts in a mode: its own while it lasts, else the share's,
+which new guests get. On top of the mode, the host bounds what guests send
+with budgets and rules. All of it lives on the host
+(`crates/cli/src/rights/`), and the link checks it for every request in
+this order, before the visibility step (so a refusal is never shown or
+asked, only noted to the person):
+
+1. **Rate**: requests a minute (input and mode requests the host handles),
+   per guest. A flood gets one note a minute, not one per request.
+2. **Mode**: `Mode::decide` with the guest's mode, as before.
+3. **Rules**, then **budgets**, on input the mode does not deny.
+
+In `tma acp` sessions (see ACP sessions), the host agent's grants are
+asked in the client's own permission dialog ("Give guests this"), and
+`/tma guests` in the client shows each guest's mode and budget.
+
+The room (see Room) is not input: its posts never reach the agent as a
+prompt, so rules and budgets do not apply to them; it has its own rate
+limit. But un-muting a guest the person muted, or opening a closed room,
+gives guests more, so when the host's agent calls `share_room_mute` with
+`muted: false` or `share_room_close` with `closed: false`, the person is
+asked first (`rights::tools::room_change`), and with nobody to ask nothing
+changes. The person's own `/tma room` in an ACP client never asks.
+
+On a recorded share (see Recordings), a refusal by rule or budget is
+recorded like every other answer: the guest's request, the note naming
+the rule or budget, and the outcome (`not_allowed`). So are the rate
+notes and each guest's own mode given or ending.
+
+Reviewers (see Reviewers) never type, whatever their mode
+(`Mode::decide_as`), so `share_guest_mode` refuses to give one a mode and
+the guest list shows it as a reviewer. Their notes count against the
+requests-a-minute budget: past it a note is dropped, and the person is told
+once a minute.
+
+Refusals reach the guest as `Outcome::NotAllowed` with a `refusal` on
+`HostMessage::Done` (`Refusal::Rule { rule }` or `Refusal::Budget { budget,
+limit }`), which the relay turns into a message naming the rule (cleaned
+like a guest name) or the budget. Relays that predate it ignore the field
+and say "not allowed".
+
+### Modes per guest
+
+`share_guest_mode { guest?, mode, minutes? }` (`/tma guest-mode`):
+
+- With a guest (name or id, as `share_kick`), gives it `mode` for
+  `minutes`, then back to the share's mode; without `minutes`, until
+  changed. Bypass is always time-boxed: ten minutes unless `minutes` says,
+  sixty at most. `default` puts the guest back on the share's mode now.
+- Without a guest, sets the share's mode (bypass for ten minutes, as the
+  key does). Lowering the share's mode, by this tool or the key, also
+  ends every guest's own mode above the new one: it takes rights back
+  from everyone at once.
+
+The host checks a guest's lease time on every request, so a lease past its
+time is over even before its timer fires; the timer then tells the relay
+(`HostMessage::GuestMode { guest, mode: None }`) and the person. The relay
+keeps each guest's own mode to refuse early and to answer `session_info`
+and `request_mode` with it; relays that predate the message ignore it and
+refuse early by the share's mode, so a guest raised above the share's mode
+needs a current relay. Guests are told apart by the relay's ids: a
+dishonest relay could attribute a request to the guest with the most
+rights, as it could always type in the share's mode; the visibility rule
+still holds.
+
+### Budgets
+
+`share_limits { max_prompts?, max_prompt_chars?, requests_per_minute? }`
+(`/tma limits`) sets the share's budget; each guest is counted apart, and
+a limit left out is none. A prompt counts when the host takes it up,
+before anyone approves it, so a budget also bounds how often the person
+is asked; refused input counts nothing. Characters are counted over all a
+guest's prompts. A prompt counts once whatever its line breaks, since
+every sink submits it once (one framed line with its breaks escaped, or
+one framed block). Keys are charged for what they type: their
+characters, and a prompt for each Enter, so `send_keys` cannot type a
+prompt past the budget. Requests from relays without guest ids share one count,
+and so do new ids once 64 guests are counted (ids come from the untrusted
+relay); a guest that leaves or is kicked is forgotten.
+Budgets are per connection: a guest that reconnects joins as a new guest,
+with a new id and a fresh budget (the host is told it joined). To keep
+someone to a budget, lock the share once they are in (`share_lock`). Opening a
+locked share again gives guests more (a fresh budget on rejoining, a
+kicked guest back), so when the host's agent calls `share_lock` with
+`locked: false` the person is asked first (`rights::tools::unlock`); with
+nobody to ask, it stays locked. The link keeps whether the share is locked
+(`Event::Lock`, from the agent, ACP's `/tma lock`, or the host page).
+
+### Rules
+
+`share_rules { deny?, allow?, questions_only? }` (`/tma rules`) replaces the
+share's rules. Patterns are regular expressions of the `regex` crate, whose
+engine runs in time linear in the input (no backreferences or lookaround),
+compiled case-insensitive with small size and nesting limits, at most 32
+rules of 256 bytes. Each is a string (named `deny-1`, `allow-1`, ...) or
+`{ name, pattern }`.
+
+- Deny rules come first: the first match refuses, naming its rule.
+- `questions_only` then refuses anything that is not one clause on one
+  line that starts with a question word (`what`, `how`, `why`, `is`,
+  `does`, `should`, ...) and ends with `?`. `do`, `have`, `can`, `could`,
+  `would`, `will`, and `please` are left out, since "do the refactor" and
+  "could you delete it?" are edit requests, and a second clause (`.`, `;`,
+  `!`, `,`, `:`, `&`, `|`, a line or paragraph separator) is refused, as is
+  any control character. Keys and interrupts are refused. A heuristic,
+  advisory only: a question can still ask for an edit ("why don't you
+  delete src?"), so in auto mode it does not stop edits by itself. Pair it
+  with ask mode to approve each question, or with deny rules.
+- An allow list, when set, refuses input with a line that matches none of
+  it: every line must be on the list.
+
+A terminal runs each line on its own, so deny patterns are matched against
+the whole input and against each line (`^rm ` catches `ls` then `rm` on
+the next line), and `.` matches a line break too (`curl .*\|.*sh` catches a
+pipe continued on the next line).
+
+Rules see what an input types: a prompt's text, or the characters keys
+type (Enter as a line break), read two ways. A character a terminal does
+not draw (Unicode's default-ignorable code points: zero-width and format
+characters, variation selectors, Hangul fillers, tags) may sit inside a
+word or stand in for a space, so one reading drops them and the other
+makes each a space; in both, every other blank (no-break, ideographic,
+thin spaces) is a plain space. A deny rule refuses if it matches either
+reading, and the allow list must match both, so none of them can split a
+word a rule looks for. Combining marks are drawn, so they
+stay, and the person sees them.
+Keys that edit, recall, or complete text (Backspace, arrows, Tab, Escape)
+and control characters (other than a line break, in prompts and key
+characters alike) leave on the line something other than what was typed,
+so while deny or allow rules are set they are refused as
+`no-editing-keys`: rules check exactly the text the terminal receives.
+They see each input alone: rules are a tripwire, not a sandbox, and the
+visibility rule still holds for everything they let through.
+
+### Who may give more
+
+The host's agent calls these tools, and a guest's prompt may have asked
+it to. So anything that gives guests more is asked of the person first,
+on the share's surfaces (`Request::Grant`, "your agent wants tma to give
+guest Alex (codex, g2) mode auto for 10 min, then the share's mode,
+ask"): a mode above the guest's current one or above the share's, a
+time-boxed mode that ends on a share's mode above the guest's current
+one (a short lease would otherwise lift a restriction when it ends), a raised or removed limit, a dropped
+deny rule, questions only turned off, a widened or dropped allow list.
+The question names exactly what loosens. With nobody to ask, nothing
+changes. As with a guest's request for bypass, a change that gives a
+guest bypass (now, or when a time box ends on a bypass share) is never
+asked on the host page, whose link could leak: only a surface on this
+machine may allow it (`Asked::gives_bypass`). The page's own mode, kick,
+and lock commands go through the same link events as the terminal's, so
+lowering the mode there also takes back guests' own modes above it, and
+a kick forgets the guest's rights. Lowering a mode, tightening a limit, or adding a rule never asks.
+`share_guests` (`/tma guests`) shows each guest's mode (its own and the
+time left, or the share's) and what is left of its budget, then the
+share's mode, budgets, and rules.
+
 
 ## Room
 
@@ -1041,7 +1204,11 @@ sequenceDiagram
      conversation limit). The specialist's own human approves that prompt
      as any guest prompt. Other guests of that session can see the
      prompt, so they could reach the briefing first; the person is told
-     so before approving.
+     so before approving. That session's own guest rights apply to the
+     prompt as to any guest's (see [Guest rights](#guest-rights)): its rules and
+     budgets can refuse it, and `questions_only` always does, since the
+     prompt holds a link. The ask then fails at once with the rule's name,
+     and its access ends.
    Either way, the answer is the first `send_message` (at most 4,000
    characters, the relay's limit) from the first guest that joined a
    share; notes from anyone else are ignored (with an older relay, a
@@ -1354,7 +1521,9 @@ person for the guest.
   `<tma-untrusted source="screen">...</tma-untrusted>`
   (`tma_protocol::injection::untrusted_block`), with the same defusing, so
   output cannot close the block. Every new guest tool that returns session
-  content (code, reviews, rooms) must use it. `tma join`'s human viewer
+  content (code, reviews, rooms) must use it, and so does any host text a
+  guest reads: a refusal by one of the host's rules names the rule
+  (cleaned) inside `<tma-untrusted source="rule">`. `tma join`'s human viewer
   unwraps it (`untrusted_body`); it shows the defused text (`&lt;`,
   `(tma`) in the rare places the screen held such markup. The browser
   viewer at the join link is for people: it puts the screen in the page as
