@@ -22,6 +22,7 @@ mod mcp_peer;
 mod mcp_server;
 mod opencode;
 mod overlay;
+mod page;
 mod pane;
 mod pi;
 mod relay;
@@ -70,12 +71,20 @@ pub(crate) struct Route {
         value_delimiter = ','
     )]
     sheprd_relays: Vec<String>,
+    /// No private host page for this share: approvals stay on this
+    /// machine, and the relay can never answer them. Also `host_page =
+    /// false` in the config file.
+    #[arg(long, env = "TMA_NO_HOST_PAGE")]
+    no_host_page: bool,
 }
 
 impl Route {
     pub(crate) fn via(&self, transport: Transport) -> anyhow::Result<host::Via> {
         Ok(match transport {
-            Transport::Relay => host::Via::Relay(config::relay(self.relay.clone())?),
+            Transport::Relay => host::Via::Relay {
+                url: config::relay(self.relay.clone())?,
+                host_page: !self.no_host_page && config::host_page()?,
+            },
             Transport::Sheprd => host::Via::Sheprd(self.sheprd_relays.clone()),
         })
     }
@@ -200,5 +209,36 @@ async fn main() -> anyhow::Result<()> {
             handoff::apply::run(&file, branch).await
         },
         Command::Relay(args) => relay::run(args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_host_page_turns_the_page_off() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from([
+            "tma",
+            "share",
+            "--no-host-page",
+            "--relay",
+            "http://127.0.0.1:1",
+            "--",
+            "sh",
+        ])?;
+        let Command::Share { route, .. } = cli.command else {
+            anyhow::bail!("not share");
+        };
+        assert!(matches!(
+            route.via(Transport::Relay)?,
+            host::Via::Relay {
+                host_page: false,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["tma", "mcp", "--no-host-page"])?;
+        assert!(matches!(cli.command, Command::Mcp { route } if route.no_host_page));
+        Ok(())
     }
 }
