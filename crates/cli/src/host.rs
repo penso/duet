@@ -185,6 +185,41 @@ struct Route {
     kicked: Kicked,
 }
 
+impl Route {
+    /// Handle a guest's input in its own task. The sink is bound to where
+    /// the input can go as it arrives (`Sink::for_request`), and the task
+    /// runs inside that binding's scope (`Sink::scoped`), so a surface
+    /// asked about it knows it too (`tma acp`'s client dialog).
+    fn spawn(self, request_id: u64, decision: Decision, guest: Option<Guest>, input: Input) {
+        let sink = self.sink.for_request();
+        let route = Self {
+            sink: sink.clone(),
+            ..self
+        };
+        tokio::spawn(sink.scoped(route.run(request_id, decision, guest, input)));
+    }
+}
+
+/// A guest's input taken as the host takes it from the relay, through
+/// [`Route::spawn`]: what it reports comes on `events`.
+#[cfg(test)]
+pub(crate) fn take_input(
+    sink: Sink,
+    supervisor: Supervisor,
+    events: mpsc::Sender<Event>,
+    decision: Decision,
+    guest: Option<Guest>,
+    input: Input,
+) {
+    let route = Route {
+        sink,
+        events,
+        supervisor,
+        kicked: Kicked::default(),
+    };
+    route.spawn(1, decision, guest, input);
+}
+
 /// What a share offers, besides its mode.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Offer {
@@ -541,7 +576,7 @@ impl Link {
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
                 };
-                tokio::spawn(route.run(request_id, decision, guest, input));
+                route.spawn(request_id, decision, guest, input);
             },
             RelayMessage::ModeRequest {
                 request_id,
@@ -755,6 +790,11 @@ impl Route {
         let Some(delivering) = asked.delivering() else {
             return self.done(request_id, Outcome::TooLong).await;
         };
+        // Bound to where it can still go (an ACP session the person has
+        // since left cannot take it): never asked or shown about at all.
+        if !self.sink.current() {
+            return self.done(request_id, Outcome::Failed).await;
+        }
         let mut ask = match visibility::gate(decision, self.supervisor.reach()) {
             Gate::NotAllowed => return self.done(request_id, Outcome::NotAllowed).await,
             Gate::NoSurface => return self.done(request_id, Outcome::NoSupervisor).await,
@@ -784,7 +824,11 @@ impl Route {
         if self.kicked.contains(guest.as_ref()) {
             return self.done(request_id, Outcome::Denied).await;
         }
-        if self.sink.deliver(&input, &asked.who).await.is_err() {
+        if let Err(error) = self.sink.deliver(&input, &asked.who).await {
+            // Every surface's record says so, not just the guest's answer.
+            let why = printable(&format!("{error:#}"), 200);
+            self.supervisor
+                .note(format!("not delivered for {}: {why}", asked.who));
             return self.done(request_id, Outcome::Failed).await;
         }
         self.answer(request_id, Outcome::Done, self.sink.delivery())
@@ -869,4 +913,4 @@ fn websocket_url(relay: &str) -> anyhow::Result<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
