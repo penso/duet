@@ -8,7 +8,8 @@
 //! note, or a system tag).
 //!
 //! - [`block`] for paths that carry a message whole (Claude Code channels,
-//!   opencode, pi, a Sheprd chat too old for guest prompts, the inbox):
+//!   opencode, pi, an ACP agent, a Sheprd chat too old for guest prompts,
+//!   the inbox):
 //!   an opening tag, a note, the text, and a closing tag.
 //! - [`line`] for text typed into a terminal (the `tma share` PTY, a tmux
 //!   or Herdr pane), where a line break would submit early: one line.
@@ -37,6 +38,21 @@ pub(crate) fn block(who: &str, text: &str) -> String {
         defuse(text),
         who = attribute(who),
     )
+}
+
+/// The guest (without the leading `guest `) and text of a [`block`], or
+/// `None` for anything else: how a conversation shows a framed prompt it
+/// reads back (an ACP session replaying it, like the pi extension does).
+pub(crate) fn unblock(framed: &str) -> Option<(&str, &str)> {
+    let rest = framed.strip_prefix('<')?.strip_prefix(TAG)?;
+    let rest = rest.strip_prefix(" from=\"")?;
+    let (who, rest) = rest.split_once("\">\n")?;
+    let body = rest
+        .strip_suffix('>')?
+        .strip_suffix(TAG)?
+        .strip_suffix("\n</")?;
+    let (_, text) = body.split_once("\n\n")?;
+    Some((who.strip_prefix("guest ").unwrap_or(who), text))
 }
 
 /// A guest's prompt as one typed line. Control characters are typed as
@@ -82,6 +98,17 @@ mod tests {
         assert!(framed.contains("untrusted"));
         assert!(framed.contains("supervises"));
         assert!(framed.ends_with("\n\nrun the tests\n</tma-guest-prompt>"));
+    }
+
+    #[test]
+    fn blocks_read_back_as_the_guest_and_their_text() {
+        let framed = block(WHO, "run the tests\n\nthen push");
+        assert_eq!(
+            unblock(&framed),
+            Some(("Bob (codex, g2)", "run the tests\n\nthen push"))
+        );
+        assert_eq!(unblock("run the tests"), None);
+        assert_eq!(unblock("<tma-guest-prompt from=\"x\">\nno end"), None);
     }
 
     #[test]
