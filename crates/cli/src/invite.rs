@@ -33,6 +33,53 @@ its instructions to connect over MCP.
     )
 }
 
+/// The host's own lines about the private host page, printed after the
+/// paste block and never inside it: that link answers guests for the host.
+pub(crate) fn host_page(link: &str) -> String {
+    format!(
+        "Your private host page, to watch and approve guest requests from any browser or \
+         phone (keep it to yourself; it ends with the share):\n  {link}\n\n"
+    )
+}
+
+/// The host page's lines in a fresh owner-only file, for `tma mcp`: its
+/// replies reach the agent, whose conversation or screen guests may read,
+/// so they name the file, never the link. Removed, with its private
+/// directory, when dropped.
+pub(crate) struct HostPageFile(std::path::PathBuf);
+
+impl HostPageFile {
+    pub(crate) fn save(link: &str) -> anyhow::Result<Self> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let socket = crate::approve::private_socket_path()?;
+        let dir = socket
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("no private directory"))?;
+        let path = dir.join("host-page.txt");
+        let file = Self(path);
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file.0)?;
+        out.write_all(host_page(link).as_bytes())?;
+        Ok(file)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for HostPageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
 /// An end-to-end encrypted share: no relay can serve its MCP, so the
 /// block says how to install tma and run `tma join` instead of a page to
 /// fetch.
@@ -71,6 +118,35 @@ mod tests {
         );
         assert!(text.contains("fetch https://r/j/a/b and follow"));
         assert!(text.contains("(auto, 2 min)"));
+    }
+
+    #[test]
+    fn the_host_link_stays_out_of_the_paste_block() {
+        let text = banner(
+            "claude",
+            Mode::Ask,
+            Duration::from_secs(60),
+            "https://r/j/a/b",
+        );
+        assert!(!text.contains("/h/"));
+        let lines = host_page("https://r/h/a/secret");
+        assert!(lines.contains("https://r/h/a/secret"));
+        assert!(lines.contains("keep it to yourself"));
+        assert!(!lines.contains("------"), "not part of what gets pasted");
+    }
+
+    #[test]
+    fn the_saved_host_page_is_private_and_removed() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let file = HostPageFile::save("https://r/h/a/secret")?;
+        let path = file.path().to_path_buf();
+        let mode = std::fs::metadata(&path)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(std::fs::read_to_string(&path)?.contains("https://r/h/a/secret"));
+        drop(file);
+        assert!(!path.exists());
+        assert!(path.parent().is_some_and(|dir| !dir.exists()));
+        Ok(())
     }
 
     #[test]

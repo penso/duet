@@ -32,7 +32,6 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     conversation::{self, Item},
-    sink::frame_guest_prompt,
     usage::{Meter, Spent},
 };
 
@@ -157,12 +156,13 @@ impl SheprdChat {
         }
     }
 
-    /// For chats older than guest prompts: send `text` as a plain prompt,
-    /// framed to say a guest wrote it, queued behind a running turn. The
+    /// For chats older than guest prompts: send `text`, already framed as
+    /// a guest's (`framing::block`), as a plain prompt queued behind a
+    /// running turn. The
     /// caller has had tma's supervisor approve it first when needed.
     pub(crate) async fn prompt(&self, text: &str) -> anyhow::Result<()> {
         let command = Command::Prompt {
-            text: frame_guest_prompt(text),
+            text: text.to_owned(),
             attachments: Vec::new(),
             origin: None,
         };
@@ -486,14 +486,15 @@ mod tests {
         };
         assert!(
             ledger
-                .admit(Some(&alex), &add, crate::usage::Form::Named)
+                .admit(Some(&alex), &add, crate::usage::Form::Named, "add a test")
                 .is_ok()
         );
         assert!(
             ledger.budget(Some(&alex)).1.waiting,
             "until the chat shows it"
         );
-        ledger.delivered(Some(&alex), "and docs", crate::usage::Form::Framed);
+        let docs = Ledger::framed(&alex, "and docs");
+        ledger.delivered(Some(&alex), &docs, crate::usage::Form::Framed);
         let turn = |input, output| {
             serde_json::from_value::<EntryKind>(serde_json::json!({
                 "type": "turn",
@@ -526,7 +527,7 @@ mod tests {
             user("spoof", tma("Bo (g9)")),
             turn(9, 9)?,
             // From a chat too old for guest prompts: framed text.
-            user(&frame_guest_prompt("and docs"), None),
+            user(&docs, None),
             turn(300, 3)?,
         ];
         transcript.entries = entries

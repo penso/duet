@@ -4,6 +4,7 @@
 
 mod access;
 pub mod guest;
+pub mod injection;
 mod keys;
 pub mod usage;
 pub mod visibility;

@@ -10,8 +10,6 @@
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::sink::frame_guest_prompt;
-
 /// The name `tma install` registers the server under.
 pub(crate) const SERVER_NAME: &str = "tma";
 
@@ -30,12 +28,13 @@ impl Channel {
         Self(notifications)
     }
 
+    /// Push `text`, already framed as a guest's (`framing::block`).
     pub(crate) async fn prompt(&self, text: &str) -> anyhow::Result<()> {
         let notification = json!({
             "jsonrpc": "2.0",
             "method": METHOD,
             "params": {
-                "content": frame_guest_prompt(text),
+                "content": text,
                 "meta": { "sender": "tma_guest" },
             },
         });
@@ -115,7 +114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prompts_become_framed_channel_notifications() -> anyhow::Result<()> {
+    async fn prompts_become_channel_notifications() -> anyhow::Result<()> {
         let (tx, mut rx) = mpsc::channel(1);
         Channel::new(tx).prompt("run the tests").await?;
         let notification = rx
@@ -127,8 +126,10 @@ mod tests {
         let content = notification["params"]["content"]
             .as_str()
             .unwrap_or_default();
-        assert!(content.starts_with("[A guest of this shared session"));
-        assert!(content.ends_with("run the tests"));
+        assert_eq!(
+            content, "run the tests",
+            "framed by the sink, sent as given"
+        );
         Ok(())
     }
 }

@@ -262,12 +262,19 @@ mod tests {
             name: "Alex".into(),
             client: "codex".into(),
         };
-        ledger.delivered(Some(&alex), "run the tests", crate::usage::Form::Framed);
+        ledger.delivered(
+            Some(&alex),
+            &Ledger::framed(&alex, "run the tests"),
+            crate::usage::Form::Framed,
+        );
         let mut meter = Meter::new(&ledger);
         crate::transcript::replay_meter(
             &mut reader(),
             &mut meter,
-            include_str!("fixtures/claude_guest.jsonl"),
+            &include_str!("fixtures/claude_guest.jsonl").replace(
+                "@GUEST_PROMPT@",
+                &Ledger::framed_json(&alex, "run the tests"),
+            ),
         );
         // Its message reported per block counts once, at its last usage;
         // the sub-agent's work is the turn's; the person's turns before

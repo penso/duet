@@ -246,7 +246,11 @@ mod tests {
             "joined without initialize: {before}"
         );
         let init = call(&guest, INIT).await;
-        assert!(init["result"]["instructions"].is_string(), "{init}");
+        let instructions = init["result"]["instructions"].as_str().unwrap_or_default();
+        assert!(
+            instructions.contains("inside <tma-untrusted> blocks"),
+            "a standing reminder: {init}"
+        );
         assert!(matches!(
             next(&mut from_guests).await,
             Some(RelayMessage::GuestChanged {
@@ -368,6 +372,7 @@ mod tests {
             size: SIZE,
             label: String::new(),
             view: View::Screen,
+            host_page: false,
         }));
     }
 

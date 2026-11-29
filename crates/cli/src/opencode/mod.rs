@@ -20,7 +20,6 @@ use tokio::sync::watch;
 
 use crate::{
     conversation::{Conversation, Item, MAX_ITEMS, Status, ToolStatus},
-    sink::frame_guest_prompt,
     transcript::tool_title,
     usage::{Meter, Spent, micros},
 };
@@ -214,12 +213,13 @@ impl Opencode {
         }
     }
 
-    /// Queue `text` as a prompt, run after the current turn.
+    /// Queue `text`, already framed as a guest's (`framing::block`), as a
+    /// prompt run after the current turn.
     pub(crate) async fn prompt(&self, text: &str) -> anyhow::Result<()> {
         self.http
             .post(format!("{}/api/session/{}/prompt", self.url, self.session))
             .basic_auth(USER, Some(self.password.expose_secret()))
-            .json(&json!({ "text": frame_guest_prompt(text), "delivery": "queue" }))
+            .json(&json!({ "text": text, "delivery": "queue" }))
             .send()
             .await?
             .error_for_status()
@@ -408,11 +408,15 @@ mod tests {
         };
         ledger.delivered(
             Some(&alex),
-            "add a changelog entry",
+            &Ledger::framed(&alex, "add a changelog entry"),
             crate::usage::Form::Framed,
         );
-        let page: Value =
-            serde_json::from_str(include_str!("../transcript/fixtures/opencode_guest.json"))?;
+        let page: Value = serde_json::from_str(
+            &include_str!("../transcript/fixtures/opencode_guest.json").replace(
+                "@GUEST_PROMPT@",
+                &Ledger::framed_json(&alex, "add a changelog entry"),
+            ),
+        )?;
         let mut meter = Meter::new(&ledger);
         // Every poll reads the same messages again.
         meter_messages(&page["data"], &mut meter);
@@ -442,12 +446,16 @@ mod tests {
             name: "Alex".into(),
             client: "codex".into(),
         };
-        ledger.delivered(Some(&alex), "refactor", Form::Framed);
+        ledger.delivered(
+            Some(&alex),
+            &Ledger::framed(&alex, "refactor"),
+            Form::Framed,
+        );
         let assistant = |id: &str, input: u64| json!({ "id": id, "type": "assistant", "cost": 0.001, "tokens": { "input": input, "output": 1 } });
         let mut meter = Meter::new(&ledger);
         let first = json!([
             assistant("m1", 100),
-            { "id": "u1", "type": "user", "text": frame_guest_prompt("refactor") },
+            { "id": "u1", "type": "user", "text": Ledger::framed(&alex, "refactor") },
         ]);
         meter_messages(&first, &mut meter);
         // Later polls: the window holds only this turn's messages.

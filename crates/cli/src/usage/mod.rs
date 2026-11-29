@@ -28,7 +28,7 @@ use tokio::sync::watch;
 
 pub(crate) use meter::{Meter, REMEMBERED, micros};
 
-use crate::{guests::who, sink::GUEST_FRAME};
+use crate::guests::who;
 
 /// Delivered prompts waiting to be seen in the source, per guest: a
 /// guest past it loses track of its own oldest, never another's.
@@ -86,10 +86,11 @@ pub(crate) enum Form {
     Untracked,
     /// The source names the guest on the turn itself (a Sheprd chat).
     Named,
-    /// Typed into a terminal exactly as the guest wrote it.
+    /// Typed into a terminal, framed on one line (`framing::line`): the
+    /// turn is exactly those words.
     Typed,
-    /// Sent as a conversation message behind tma's frame
-    /// (`sink::frame_guest_prompt`).
+    /// Sent as a whole message, framed (`framing::block`): the turn is
+    /// exactly those words, inside a Claude Code channel tag at most.
     Framed,
 }
 
@@ -270,12 +271,15 @@ impl Ledger {
     /// Admit `input` from `guest` against its cap, right before it is
     /// delivered, and record a prompt as delivered in the same step: two
     /// prompts sent at once cannot both pass before either is counted.
+    /// `written` is the prompt as the sink writes it (`Sink::written`):
+    /// its turn is matched against those words, frame and all.
     /// On a refusal, the guest's usage and the supervisor's note.
     pub(crate) fn admit(
         &self,
         guest: Option<&Guest>,
         input: &Input,
         form: Form,
+        written: &str,
     ) -> Result<(), (GuestUsage, String)> {
         let mut inner = self.lock();
         inner.expire();
@@ -283,8 +287,8 @@ impl Ledger {
         if let Some(note) = refusal_note(guest, usage.budget_for(input), &usage) {
             return Err((usage, note));
         }
-        if let (Some(guest), Input::Prompt { text }) = (guest, input) {
-            inner.record(guest, text, form);
+        if let (Some(guest), Input::Prompt { .. }) = (guest, input) {
+            inner.record(guest, written, form);
         }
         drop(inner);
         self.bump();
@@ -292,15 +296,15 @@ impl Ledger {
     }
 
     /// Take back what [`Self::admit`] recorded: the delivery failed.
-    pub(crate) fn withdraw(&self, guest: Option<&Guest>, input: &Input) {
-        let (Some(guest), Input::Prompt { text }) = (guest, input) else {
+    pub(crate) fn withdraw(&self, guest: Option<&Guest>, input: &Input, written: &str) {
+        let (Some(guest), Input::Prompt { .. }) = (guest, input) else {
             return;
         };
         let mut inner = self.lock();
         if let Some(index) = inner
             .pending
             .iter()
-            .rposition(|p| p.guest == guest.id && p.text == *text)
+            .rposition(|p| p.guest == guest.id && p.text == written)
         {
             inner.pending.remove(index);
         }
@@ -321,6 +325,20 @@ impl Ledger {
         };
         self.lock().record(guest, text, form);
         self.bump();
+    }
+
+    /// The words a message sink writes for `guest`'s `text`, for tests.
+    #[cfg(test)]
+    pub(crate) fn framed(guest: &Guest, text: &str) -> String {
+        crate::framing::block(&who(Some(guest)), text)
+    }
+
+    /// The same, as a fixture's JSON string body (quotes and line breaks
+    /// escaped), for tests reading recorded sources.
+    #[cfg(test)]
+    pub(crate) fn framed_json(guest: &Guest, text: &str) -> String {
+        let quoted = serde_json::to_string(&Self::framed(guest, text)).unwrap_or_default();
+        quoted.trim_matches('"').to_owned()
     }
 
     /// Make every pending delivery `by` older, for tests of expiry.
@@ -595,11 +613,10 @@ pub(crate) fn dollars_to_micros(dollars: f64) -> Option<u64> {
 }
 
 /// Whether a user turn in the source is the prompt tma delivered as
-/// `sent`, in the exact form the sink wrote it: typed, the words alone;
-/// framed, tma's frame then the words (a Claude Code channel message
-/// wraps both in its tag). A frame inside a typed prompt is the guest's
-/// own words, matched as such, so it can neither hide a turn nor bill
-/// another guest.
+/// `sent`, the words the sink wrote, frame and all (a Claude Code channel
+/// message wraps them in its tag). The frame names the guest, and guest
+/// text inside is defused so it cannot hold a frame of its own: no guest
+/// can write words that read as another's delivery, or hide its own.
 fn is_turn_of(turn: &str, sent: &str, form: Form) -> bool {
     let (turn, sent) = (turn.trim(), sent.trim());
     if sent.is_empty() {
@@ -618,8 +635,7 @@ fn is_turn_of(turn: &str, sent: &str, form: Form) -> bool {
                     .trim(),
                 None => turn,
             };
-            turn.strip_prefix(GUEST_FRAME)
-                .is_some_and(|words| words.trim() == sent)
+            turn == sent
         },
     }
 }
