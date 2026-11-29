@@ -527,15 +527,19 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   `master`) and the merge base, the commits not on it (100 at most), and two
   patches: `committed` (base to head, left out when pushed) and
   `uncommitted` (head to the working tree, plus untracked files that are not
-  ignored, 200 at most). Both together are at most 256 KiB, else the
-  handoff is refused: never cut.
+  ignored, 200 at most). Both together are at most 256 KiB, and the whole
+  package at most 1 MiB less 16 KiB as JSON (`MAX_WIRE_BYTES`: control
+  characters take six bytes there, and an oversized frame would end the
+  share), else the handoff is refused before the person is asked: never
+  cut.
 - **Collecting** (`crates/cli/src/handoff/git.rs`): `git` as a subprocess,
   output bounded, every diff with `--binary --no-renames --no-ext-diff
   --no-textconv` and fixed prefixes whatever the user's config says.
   Ignored files are never read; files with secret names (`.env*` but
   examples, keys, certificates, `.netrc`, ...), files with a key marker on
-  any patch line, added, removed, or context (private keys, GitHub, Slack,
-  AWS, Anthropic tokens), files
+  any patch line, added, removed, or context (armored private keys of any
+  kind and `aws_secret_access_key` in any case; GitHub, GitLab, Slack,
+  Anthropic, OpenAI, Stripe, npm, Google, and AWS key prefixes), files
   that are not UTF-8, binary files (their content cannot be checked),
   symlinks, and large files are left out and named as withheld. No
   environment is ever read. Withholding is per file across both patches:
@@ -546,17 +550,22 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   count, files by name when they fit the surface (else counted), sizes,
   withheld files, what happens once taken, and the note, escaped. With no
   surface that can show it whole, nothing is sent. A yes sends
-  `HostMessage::Handoff { guest, package }`.
-- **Relay**: keeps one offer per session (a new one replaces it), bounded
-  again (`Package::check`, the frame size), bumps `wait_for_change` with
+  `HostMessage::Handoff { guest, package }`. The relay answers
+  `RelayMessage::HandoffOffered { kept }`; the agent hears success only
+  with `kept`, and a relay that predates handoffs (no answer by its next
+  guest list) or refuses the package is reported as not handed off.
+- **Relay**: keeps one offer per session (a new one replaces it; one it
+  refuses drops the earlier one), bounded again (`Package::check`), bumps `wait_for_change` with
   `handoff`, and `session_info` tells the guest it is for. `take_handoff`
   answers the guest it names, or the first guest to take it, which then
   becomes the only one; it returns instructions (untrusted data, review
   before running, what was withheld), the note and conversation, and the
   git block. The instructions are fixed text; everything the host wrote
   (branch, withheld names, note, conversation) is in the block marked
-  untrusted, and `parse` refuses header values with control or invisible
-  characters, since `apply` prints them. The first take sends `RelayMessage::HandoffTaken`; the take is
+  untrusted, with every line of the note and conversation that could start
+  a block quoted (`> tma handoff 1`, `handoff::quoted`), and `parse`
+  refuses header values with control or invisible characters, since
+  `apply` prints them. The first take sends `RelayMessage::HandoffTaken`; the take is
   in the audit log like any call, and the relay logs the offer. Relays and
   hosts that predate these messages ignore them.
 - **After**: once taken, the host notes it, and with `then: read-only` (the
@@ -566,7 +575,10 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
 - **Text block** (`GitState::render` and `parse`): a `tma handoff 1` line,
   header fields, each patch after a `patch <name> <sha256>` line, and `end`.
   Patch lines never look like those markers (checked on both sides), so no
-  lengths are needed, and text around the block is ignored. A patch that
+  lengths are needed, and text around the block is ignored. The block
+  starts at a line that is exactly `tma handoff 1`, and a file with more
+  than one such line is refused, so a block planted in the host's text
+  never passes for the host's (the relay quotes such lines). A patch that
   misses its checksum is refused, except for the one change agents make
   when they save text: a blank line inside a text hunk lost its space,
   which is put back and checked again.

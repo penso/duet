@@ -38,18 +38,37 @@ const SUFFIXES: [&str; 12] = [
 /// `.env` files that only describe what to set.
 const EXAMPLES: [&str; 3] = [".example", ".sample", ".template"];
 
-/// Text that only secrets contain.
-const MARKERS: [&str; 10] = [
-    "PRIVATE KEY-----",
-    "aws_secret_access_key",
+/// Key prefixes, as their issuers write them: GitHub, GitLab, Slack,
+/// Anthropic, OpenAI, Stripe, Google.
+const KEY_PREFIXES: [&str; 19] = [
     "ghp_",
     "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
     "github_pat_",
     "glpat-",
+    "xoxa-",
     "xoxb-",
     "xoxp-",
+    "xoxr-",
+    "xoxs-",
     "sk-ant-",
+    "sk-proj-",
+    "sk-svcacct-",
+    "sk_live_",
+    "rk_live_",
+    "sk_test_",
     "AIza",
+];
+
+/// Words only secrets sit next to, in any case: `AWS_SECRET_ACCESS_KEY=`,
+/// and every armored private key (`-----BEGIN RSA PRIVATE KEY-----`,
+/// `-----BEGIN PGP PRIVATE KEY BLOCK-----`, ...).
+const WORDS: [&str; 3] = [
+    "aws_secret_access_key",
+    "private key-----",
+    "private key block",
 ];
 
 /// Whether a path (as git writes it) names a file that holds secrets.
@@ -71,19 +90,25 @@ pub(crate) fn is_secret_path(path: &str) -> bool {
 /// Whether any line of a patch holds something that looks like a key:
 /// added, removed (an unpushed key the host deleted since), or context.
 pub(crate) fn holds_secret(patch: &str) -> bool {
-    patch
-        .lines()
-        .any(|line| MARKERS.iter().any(|marker| line.contains(marker)) || has_aws_key(line))
+    patch.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        KEY_PREFIXES.iter().any(|prefix| line.contains(prefix))
+            || WORDS.iter().any(|word| lower.contains(word))
+            || has_token(line, "AKIA", 16, |b| {
+                b.is_ascii_uppercase() || b.is_ascii_digit()
+            })
+            || has_token(line, "npm_", 36, u8::is_ascii_alphanumeric)
+    })
 }
 
-/// `AKIA` then 16 upper-case letters or digits: an AWS access key id.
-fn has_aws_key(line: &str) -> bool {
-    line.match_indices("AKIA").any(|(at, _)| {
-        let rest = &line.as_bytes()[at + 4..];
-        rest.len() >= 16
-            && rest[..16]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+/// `prefix` then `len` bytes that are all `allowed`: an AWS access key id
+/// (`AKIA` and 16 upper-case letters or digits), or an npm token, which
+/// `$npm_package_version` and the like are not.
+fn has_token(line: &str, prefix: &str, len: usize, allowed: fn(&u8) -> bool) -> bool {
+    line.match_indices(prefix).any(|(at, _)| {
+        line.as_bytes()
+            .get(at + prefix.len()..at + prefix.len() + len)
+            .is_some_and(|rest| rest.iter().all(allowed))
     })
 }
 
@@ -127,5 +152,20 @@ mod tests {
         assert!(holds_secret("-token = \"ghp_abcdef\"\n"));
         assert!(holds_secret(" context sk-ant-x\n"));
         assert!(!holds_secret("+let akia = AKIA_short;\n fn main() {}\n"));
+        for line in [
+            "+export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+            "+-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "+-----BEGIN RSA PRIVATE KEY-----\n",
+            "+OPENAI_API_KEY=sk-proj-abc123def456\n",
+            "+STRIPE_KEY=sk_live_51abcdef\n",
+            "+//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123456789\n",
+            "+SLACK=xoxs-1-2\n",
+        ] {
+            assert!(holds_secret(line), "{line}");
+        }
+        assert!(!holds_secret("+-----BEGIN PUBLIC KEY-----\n"));
+        assert!(!holds_secret(
+            "+echo $npm_package_version $npm_config_cache\n"
+        ));
     }
 }

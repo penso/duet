@@ -188,6 +188,13 @@ pub enum RelayMessage {
     Audit {
         entry: AuditEntry,
     },
+    /// The answer to [`HostMessage::Handoff`]: whether the relay kept the
+    /// offer for guests (a package over its limits is dropped, along with
+    /// any earlier offer). Hosts that predate it ignore it; a host that
+    /// hears nothing knows the relay predates handoffs.
+    HandoffOffered {
+        kept: bool,
+    },
     /// A guest took the host's handoff. Hosts that predate it ignore it.
     HandoffTaken {
         guest: Guest,

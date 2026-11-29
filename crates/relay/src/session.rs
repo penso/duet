@@ -190,10 +190,12 @@ impl Session {
             HostMessage::Handoff { guest, package } => {
                 let bytes = package.size();
                 self.audit.handoff_offered(guest.as_deref(), bytes);
-                if let Some(offer) = Offer::new(guest, *package) {
-                    self.handoff = Some(offer);
+                self.handoff = Offer::new(guest, *package);
+                let kept = self.handoff.is_some();
+                if kept {
                     self.changes.bump(Change::Handoff);
                 }
+                return Applied::Reply(RelayMessage::HandoffOffered { kept });
             },
             HostMessage::Open { .. } => return Applied::End,
         }

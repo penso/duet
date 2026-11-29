@@ -108,16 +108,30 @@ pub(crate) async fn offer(
         },
         Answer::Deny => return Err("The user said no; nothing was sent.".into()),
     }
+    let (kept, mut offered) = oneshot::channel();
     events
         .send(Event::Handoff {
             guest: target,
             package: Box::new(package.clone()),
             then,
+            kept,
         })
         .await
         .map_err(|_| "The share ended.".to_owned())?;
+    // The relay answers in order: by its guest list, it said whether it
+    // kept the offer, unless it predates handoffs.
     guests::applied(events).await?;
-    Ok(report(&package, &who, then, &summary))
+    match offered.try_recv() {
+        Ok(true) => Ok(report(&package, &who, then, &summary)),
+        Ok(false) => {
+            Err("Not handed off: the relay refused the package as over its limits.".into())
+        },
+        Err(_) => Err(
+            "Not handed off: the relay did not take the offer; it predates handoffs and needs \
+             an update."
+                .into(),
+        ),
+    }
 }
 
 /// The conversation the share shows now, from the link.

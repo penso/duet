@@ -439,6 +439,21 @@ mod tests {
     }
 
     #[test]
+    fn a_clean_chunk_of_a_withheld_file_is_left_out_too() {
+        // Only the committed chunk holds the key; the uncommitted one is
+        // clean, yet would not apply without the first.
+        let committed = "diff --git a/cfg.rs b/cfg.rs\n+KEY = \"sk-ant-1\";\n+fn a() {}\n";
+        let uncommitted = "diff --git a/cfg.rs b/cfg.rs\n@@ -2 +2 @@\n-fn a() {}\n+fn b() {}\n";
+        let mut withheld = Vec::new();
+        let [committed, uncommitted] = keep(
+            &[committed.as_bytes(), uncommitted.as_bytes()],
+            &mut withheld,
+        );
+        assert_eq!((committed.as_str(), uncommitted.as_str()), ("", ""));
+        assert_eq!(withheld, ["cfg.rs"]);
+    }
+
+    #[test]
     fn files_that_are_not_utf8_are_withheld_whole() {
         let mut patch = b"diff --git a/latin1.txt b/latin1.txt\n+caf".to_vec();
         patch.extend([0xe9, b'\n']);

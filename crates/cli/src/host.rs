@@ -101,10 +101,13 @@ pub(crate) enum Event {
     /// The conversation the share shows now, for a handoff.
     Snapshot(oneshot::Sender<String>),
     /// Offer the person-approved handoff, then do `then` once it is taken.
+    /// `kept` hears whether the relay kept it; a relay that predates
+    /// handoffs never says.
     Handoff {
         guest: Option<String>,
         package: Box<tma_protocol::handoff::Package>,
         then: Then,
+        kept: oneshot::Sender<bool>,
     },
     Stop,
 }
@@ -132,6 +135,8 @@ pub(crate) struct Link {
     conversation: String,
     /// What to do once the offered handoff is taken.
     after_handoff: Option<Then>,
+    /// Waits for the relay to say it kept the handoff.
+    offered: Option<oneshot::Sender<bool>>,
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -171,6 +176,7 @@ pub(crate) async fn open(
                 audit: AuditLog::default(),
                 conversation: String::new(),
                 after_handoff: None,
+                offered: None,
             });
         },
     };
@@ -200,6 +206,7 @@ pub(crate) async fn open(
         kicked: Kicked::default(),
         conversation: String::new(),
         after_handoff: None,
+        offered: None,
     })
 }
 
@@ -346,12 +353,13 @@ impl Link {
                 guest,
                 package,
                 then,
+                kept,
             } => {
                 self.after_handoff = Some(then);
+                self.offered = Some(kept);
                 self.conn
                     .send(&HostMessage::Handoff { guest, package })
                     .await?;
-                supervisor.note("handoff offered; it waits for the guest to take it");
             },
             Event::Resize(size) => self.conn.send(&HostMessage::Resize { size }).await?,
             Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
@@ -488,6 +496,17 @@ impl Link {
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
                     supervisor.note(note);
+                }
+            },
+            RelayMessage::HandoffOffered { kept } => {
+                if kept {
+                    supervisor.note("handoff offered; it waits for the guest to take it");
+                } else {
+                    self.after_handoff = None;
+                    supervisor.note("the relay refused the handoff as over its limits");
+                }
+                if let Some(offered) = self.offered.take() {
+                    let _ = offered.send(kept);
                 }
             },
             RelayMessage::HandoffTaken { guest } => {
