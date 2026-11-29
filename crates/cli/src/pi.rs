@@ -80,4 +80,63 @@ mod tests {
         assert!(text.contains(MARKER));
         Ok(())
     }
+
+    /// `script` run as TypeScript by node, from stdin (no file to plant
+    /// or swap); `None` when node is missing or cannot strip types.
+    fn node_ts(script: &str) -> anyhow::Result<Option<std::process::Output>> {
+        use std::io::Write as _;
+        let run = |script: &str| -> std::io::Result<std::process::Output> {
+            let mut child = std::process::Command::new("node")
+                .arg("--input-type=module-typescript")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| std::io::Error::other("no stdin"))?
+                .write_all(script.as_bytes())?;
+            child.wait_with_output()
+        };
+        // Old node (before 22.18 or 23.6) or type stripping turned off.
+        let probe = run("const ok: number = 1; console.log(ok);");
+        if !probe.is_ok_and(|probe| probe.status.success() && probe.stdout == b"1\n") {
+            eprintln!("node cannot run TypeScript here: skipped");
+            return Ok(None);
+        }
+        Ok(Some(run(script)?))
+    }
+
+    /// The extension's `guestPrompt`, run under node on what
+    /// `framing::block` makes: pi shows the guest's name and text, never the
+    /// frame. Skipped where node cannot run TypeScript.
+    #[test]
+    fn the_extension_reads_framed_guest_prompts() -> anyhow::Result<()> {
+        let start = SOURCE.find("const GUEST_OPEN").context("no GUEST_OPEN")?;
+        let end = SOURCE.find("const MODES").context("no MODES")?;
+        let parser = &SOURCE[start..end];
+        let framed = crate::framing::block("guest Bob (codex, g2)", "run the tests\n\nthen push");
+        let script = format!(
+            "{parser}\nconsole.log(JSON.stringify([guestPrompt({framed}), guestPrompt(\"hi\")]));\n",
+            framed = serde_json::to_string(&framed)?,
+        );
+        let Some(output) = node_ts(&script)? else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "name": "Bob (codex, g2)", "text": "run the tests\n\nthen push" },
+                null
+            ])
+        );
+        Ok(())
+    }
 }
