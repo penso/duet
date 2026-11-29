@@ -123,6 +123,8 @@ pub(crate) struct Link {
     /// Where what guests are sent, and what they do, is recorded.
     recorder: Option<Recorder>,
     pub(crate) recording: Option<PathBuf>,
+    /// Old recordings removed to make room for this one, to tell the host.
+    made_room: Vec<String>,
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -146,9 +148,9 @@ pub(crate) async fn open(
     view: View,
     record: Option<Store>,
 ) -> anyhow::Result<Link> {
-    let recorder = match record {
+    let recorder = match &record {
         Some(store) => Some(
-            Recorder::create(&store, label, view, size)
+            Recorder::create(store, label, view, size)
                 .await
                 .context("could not start recording")?,
         ),
@@ -165,6 +167,15 @@ pub(crate) async fn open(
             return Err(error);
         },
     };
+    // Only a share that opened makes room: one that did not records
+    // nothing, so it removes nothing either.
+    let made_room = match (&record, &recording) {
+        (Some(store), Some(path)) => store.make_room(path).unwrap_or_else(|error| {
+            tracing::warn!("could not remove old recordings: {error:#}");
+            Vec::new()
+        }),
+        _ => Vec::new(),
+    };
     Ok(Link {
         conn,
         join_link,
@@ -174,6 +185,7 @@ pub(crate) async fn open(
         kicked: Kicked::default(),
         recorder,
         recording,
+        made_room,
     })
 }
 
@@ -191,8 +203,7 @@ async fn open_session(
         Via::Relay(relay) => relay.trim_end_matches('/'),
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
-            let opened = tma_relay::local::open(mode, ttl, size, label, view);
-            opened.session.set_recorded(record);
+            let opened = open_local(mode, ttl, size, label, view, record);
             let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
             let conn = Conn::Local {
                 session: opened.session,
@@ -233,6 +244,21 @@ async fn open_session(
         other => bail!("relay closed before opening the session: {other:?}"),
     };
     Ok((Conn::Relay(Box::new(socket)), format!("{relay}{join_path}")))
+}
+
+/// A session served end to end, from this process: with `record`, it
+/// tells its guests so itself, as no relay confirms it on this path.
+fn open_local(
+    mode: Mode,
+    ttl: Duration,
+    size: TermSize,
+    label: &str,
+    view: View,
+    record: bool,
+) -> tma_relay::local::Opened {
+    let opened = tma_relay::local::open(mode, ttl, size, label, view);
+    opened.session.set_recorded(record);
+    opened
 }
 
 /// Why a recorded share did not open on an older relay.
@@ -333,32 +359,53 @@ impl Link {
         sink: Sink,
         supervisor: Supervisor,
     ) -> anyhow::Result<()> {
-        loop {
-            tokio::select! {
-                event = events.recv() => {
-                    let Some(event) = event else { break };
-                    if !self.on_event(event, &events_tx, &supervisor).await? {
-                        break;
-                    }
-                },
-                incoming = self.conn.recv() => match incoming {
-                    Some(message) => {
-                        self.on_relay(message, &events_tx, &sink, &supervisor).await?;
-                    },
-                    None => {
-                        let ended = self.conn.ended();
-                        self.note(ended, &supervisor).await;
-                        break;
-                    },
-                },
-            }
+        if !self.made_room.is_empty() {
+            supervisor.note(format!(
+                "removed {} old recording(s) to make room: {}",
+                self.made_room.len(),
+                std::mem::take(&mut self.made_room).join(", ")
+            ));
         }
+        let served = self
+            .serve(&mut events, &events_tx, &sink, &supervisor)
+            .await;
+        // However the share ended, the recording keeps its tail.
         self.record(Entry::Event("the share ended"), &supervisor)
             .await;
         if let Some(recorder) = self.recorder.as_mut() {
             recorder.finish().await;
         }
         self.conn.close().await;
+        served
+    }
+
+    async fn serve(
+        &mut self,
+        events: &mut mpsc::Receiver<Event>,
+        events_tx: &mpsc::Sender<Event>,
+        sink: &Sink,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    let Some(event) = event else { break };
+                    if !self.on_event(event, events_tx, supervisor).await? {
+                        break;
+                    }
+                },
+                incoming = self.conn.recv() => match incoming {
+                    Some(message) => {
+                        self.on_relay(message, events_tx, sink, supervisor).await?;
+                    },
+                    None => {
+                        let ended = self.conn.ended();
+                        self.note(ended, supervisor).await;
+                        break;
+                    },
+                },
+            }
+        }
         Ok(())
     }
 

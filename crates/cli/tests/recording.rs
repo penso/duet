@@ -271,3 +271,140 @@ async fn a_share_ends_with_its_agent_even_if_a_child_keeps_writing() -> Result {
     let _ = std::fs::remove_dir_all(&data);
     Ok(())
 }
+
+/// `tma mcp` as a harness sees it: requests on stdin, replies on stdout.
+struct Harness {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: mpsc::UnboundedReceiver<String>,
+    next_id: u64,
+}
+
+impl Harness {
+    async fn send(&mut self, message: &Value) -> Result {
+        use tokio::io::AsyncWriteExt;
+        let stdin = self.stdin.as_mut().ok_or("stdin closed")?;
+        stdin.write_all(format!("{message}\n").as_bytes()).await?;
+        Ok(stdin.flush().await?)
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+            .await?;
+        line_with(&mut self.stdout, |line| {
+            let message: Value = serde_json::from_str(line).ok()?;
+            (message["method"].is_null() && message["id"] == id).then_some(message)
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_recorded_mcp_share_keeps_its_tail_when_the_harness_exits() -> Result {
+    let mut nonce = [0_u8; 6];
+    getrandom::fill(&mut nonce)?;
+    let data = std::env::temp_dir().join(format!("tma-e2e-mcp-rec-{}", hex::encode(nonce)));
+    let mut relay = tma(&data)
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
+    let relay_url = line_with(&mut relay_err, |line| {
+        line.strip_prefix("tma relay listening on ")
+            .map(str::to_owned)
+    })
+    .await?;
+
+    let mut child = tma(&data)
+        .args(["mcp", "--relay", &relay_url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut host = Harness {
+        stdin: child.stdin.take(),
+        stdout: lines(child.stdout.take().ok_or("no stdout")?),
+        child,
+        next_id: 0,
+    };
+    host.rpc(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "clientInfo": { "name": "pi", "version": "1.0.0" },
+            "capabilities": { "experimental": { "tma/source": {} } },
+        }),
+    )
+    .await?;
+    let snapshot = |text: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tma/conversation",
+            "params": { "status": "idle", "items": [{ "type": "agent", "text": text }] },
+        })
+    };
+    host.send(&snapshot("first words")).await?;
+    let reply = host
+        .rpc(
+            "tools/call",
+            json!({ "name": "share", "arguments": { "record": true } }),
+        )
+        .await?;
+    let shared = text(&reply["result"]);
+    let link = shared
+        .split_once("fetch ")
+        .and_then(|(_, rest)| rest.split_once(" and follow"))
+        .map(|(link, _)| link.to_owned())
+        .ok_or_else(|| format!("no link in {shared}"))?;
+
+    // A guest reads the last words; then the harness exits at once.
+    host.send(&snapshot("LAST WORDS the guest saw")).await?;
+    let client = reqwest::Client::new();
+    let mcp = format!("{link}/mcp");
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "rec-guest" } },
+    });
+    let joined = client
+        .post(&mcp)
+        .json(&init)
+        .send()
+        .await?
+        .error_for_status()?;
+    let token = joined
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .ok_or("no Mcp-Session-Id")?
+        .to_owned();
+    let mut read = String::new();
+    for _ in 0..50 {
+        read = text(&call(&client, &mcp, &token, "read_conversation", json!({})).await?);
+        if read.contains("LAST WORDS") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(read.contains("LAST WORDS"), "{read}");
+    drop(host.stdin.take());
+    let status = tokio::time::timeout(WAIT, host.child.wait()).await??;
+    assert!(status.success(), "{status:?}");
+
+    let dir = data.join("tma/recordings");
+    let recording = std::fs::read_dir(&dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .ok_or("no recording")?;
+    let recorded = std::fs::read_to_string(&recording)?;
+    assert!(
+        recorded.contains("LAST WORDS the guest saw"),
+        "lost what guests saw:\n{recorded}"
+    );
+    assert!(recorded.contains("the share ended"), "{recorded}");
+    let _ = relay.kill().await;
+    let _ = std::fs::remove_dir_all(&data);
+    Ok(())
+}

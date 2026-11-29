@@ -46,7 +46,7 @@ const DRAIN: Duration = Duration::from_millis(100);
 const DRAIN_TOTAL: Duration = Duration::from_millis(500);
 
 /// How long the link gets to finish once the agent exited.
-const CLOSE: Duration = Duration::from_secs(2);
+pub(crate) const CLOSE: Duration = Duration::from_secs(2);
 
 pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let Some(program) = args.agent.first() else {

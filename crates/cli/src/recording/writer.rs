@@ -2,7 +2,9 @@
 //!
 //! Only what the host sends its guests is recorded (the `Link` calls this
 //! where it sends), plus the guest events the supervisor is shown. A full
-//! disk or the size limit stops the recording, never the share.
+//! disk or the size limit stops the recording, never the share. Output
+//! that reaches the limit stops output only: guest events have a reserve
+//! of their own, so output cannot end the audit trail.
 
 use std::{
     path::PathBuf,
@@ -13,7 +15,7 @@ use serde_json::json;
 use tma_protocol::wire::{TermSize, View};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
-use super::{Kind, MAX_RECORDING_BYTES, Store};
+use super::{EVENT_RESERVE_BYTES, Kind, MAX_RECORDING_BYTES, Store};
 
 /// Output is flushed at least this often; guest events at once.
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
@@ -40,7 +42,12 @@ pub(crate) struct Recorder {
     /// When written lines last reached the disk.
     flushed: Instant,
     written: u64,
+    /// Bytes output, resizes, and the conversation may fill.
     limit: u64,
+    /// Bytes past `limit` kept for guest events.
+    reserve: u64,
+    /// Output reached `limit`: only events are recorded now.
+    full: bool,
     /// The end of output cut inside a UTF-8 character, kept for the next
     /// chunk: cast output events are strings.
     partial: Vec<u8>,
@@ -69,6 +76,8 @@ impl Recorder {
             flushed: Instant::now(),
             written: 0,
             limit: MAX_RECORDING_BYTES,
+            reserve: EVENT_RESERVE_BYTES,
+            full: false,
             partial: Vec::new(),
             conversation: String::new(),
         };
@@ -101,8 +110,9 @@ impl Recorder {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_limit(&mut self, limit: u64) {
+    pub(crate) fn set_limit(&mut self, limit: u64, reserve: u64) {
         self.limit = limit;
+        self.reserve = reserve;
     }
 
     /// Record `entry`. Returns a note for the supervisor when the
@@ -112,6 +122,9 @@ impl Recorder {
         let t = self.elapsed();
         // Guest events reach the disk at once: they are the audit trail.
         let urgent = matches!(entry, Entry::Event(_));
+        if self.full && !urgent {
+            return None;
+        }
         let line = match (self.kind, entry) {
             (Kind::Screen, Entry::Output(bytes)) => {
                 let text = self.take_utf8(bytes);
@@ -145,7 +158,12 @@ impl Recorder {
             (Kind::Screen, Entry::Conversation(_))
             | (Kind::Conversation, Entry::Output(_) | Entry::Resize(_)) => return None,
         };
-        self.line(line.to_string(), urgent).await
+        let line = line.to_string();
+        if urgent {
+            self.event_line(line).await
+        } else {
+            self.output_line(line).await
+        }
     }
 
     /// Remove a recording that never started: its share did not open.
@@ -165,23 +183,55 @@ impl Recorder {
         }
     }
 
+    /// Output, a resize, or the conversation: up to `limit`, then a
+    /// marker, and only events from then on.
+    async fn output_line(&mut self, line: String) -> Option<String> {
+        // The line, and its newline.
+        let len = line.len() as u64 + 1;
+        if self.written + len <= self.limit.saturating_sub(STOP_ROOM) {
+            return self.line(line, false).await;
+        }
+        self.full = true;
+        let mib = self.limit / (1024 * 1024);
+        let note = format!(
+            "recording output stopped: it reached its size limit ({mib} MiB); guest events \
+             are still recorded"
+        );
+        let marker = self.marker(&note);
+        self.line(marker, true)
+            .await
+            .or_else(|| Some(format!("{note}; the share goes on")))
+    }
+
+    /// A guest event: within `limit` and `reserve`, then a last marker.
+    async fn event_line(&mut self, line: String) -> Option<String> {
+        let end = (self.limit + self.reserve).saturating_sub(STOP_ROOM);
+        let len = line.len() as u64 + 1;
+        if self.written + len <= end {
+            return self.line(line, true).await;
+        }
+        let note = "recording stopped: it reached its size limit, guest events included";
+        let marker = self.marker(note);
+        if let Some(stopped) = self.line(marker, true).await {
+            return Some(stopped);
+        }
+        self.finish().await;
+        Some(format!("{note}; the share goes on"))
+    }
+
+    fn marker(&self, note: &str) -> String {
+        let t = self.elapsed();
+        match self.kind {
+            Kind::Screen => json!([t, "m", note]),
+            Kind::Conversation => json!({ "t": t, "event": note }),
+        }
+        .to_string()
+    }
+
+    /// Write one line; flushed when `urgent` or a second has passed.
     async fn line(&mut self, mut line: String, urgent: bool) -> Option<String> {
         line.push('\n');
         let len = line.len() as u64;
-        if self.written + len > self.limit.saturating_sub(STOP_ROOM) {
-            let mib = self.limit / (1024 * 1024);
-            let note = format!("recording stopped: it reached its size limit ({mib} MiB)");
-            let t = self.elapsed();
-            let marker = match self.kind {
-                Kind::Screen => json!([t, "m", note]),
-                Kind::Conversation => json!({ "t": t, "event": note }),
-            };
-            if let Some(file) = self.file.as_mut() {
-                let _ = file.write_all(format!("{marker}\n").as_bytes()).await;
-            }
-            self.finish().await;
-            return Some(format!("{note}; the share goes on"));
-        }
         let flush = urgent || self.flushed.elapsed() >= FLUSH_EVERY;
         let file = self.file.as_mut()?;
         let result = match file.write_all(line.as_bytes()).await {

@@ -151,8 +151,9 @@ In the terminal player: space pauses, ←/→ move 5 s, +/- change the speed,
 `n`/`p` jump to the next or previous guest event, `0`-`9` jump to 0-90 %,
 `q` quits. `--speed`, `--from`, and `--idle-limit` set them up front.
 Recordings live in `$XDG_DATA_HOME/tma/recordings` (else
-`~/.local/share/tma/recordings`), private to you; each stops at 64 MiB,
-and starting one removes the oldest past 50 recordings or 1 GiB.
+`~/.local/share/tma/recordings`), private to you. Output stops being
+recorded at 64 MiB; guest events go on, with 1 MiB of their own. A share
+that opens removes the oldest recordings past 50 or 1 GiB, and says which.
 
 ### Join from a terminal
 

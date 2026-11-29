@@ -85,16 +85,36 @@ async fn session_info(channel: &mut Channel) -> anyhow::Result<Info> {
         .await?;
     let info: Value = serde_json::from_str(text(&result)?)
         .context("the session's description is not what tma sends")?;
-    let field = |name: &str| info[name].as_str().unwrap_or_default().to_owned();
-    Ok(Info {
-        label: sanitize(&field("shared")),
-        mode: sanitize(&field("mode")),
-        recorded: info["recorded"] == true,
-        tool: match field("read_with").as_str() {
-            "read_conversation" => "read_conversation".into(),
-            _ => "read_screen".into(),
-        },
-    })
+    Ok(Info::from_session_info(&info))
+}
+
+impl Info {
+    fn from_session_info(info: &Value) -> Self {
+        let field = |name: &str| info[name].as_str().unwrap_or_default().to_owned();
+        Self {
+            label: sanitize(&field("shared")),
+            mode: sanitize(&field("mode")),
+            recorded: info["recorded"] == true,
+            tool: match field("read_with").as_str() {
+                "read_conversation" => "read_conversation".into(),
+                _ => "read_screen".into(),
+            },
+        }
+    }
+
+    /// The line above what the viewer shows.
+    fn header(&self) -> String {
+        format!(
+            " tma: watching `{}` ({}), read-only{}. Ctrl-C to leave.",
+            self.label,
+            self.mode,
+            if self.recorded {
+                ", recorded by the host"
+            } else {
+                ""
+            },
+        )
+    }
 }
 
 /// The session's screen or conversation now.
@@ -144,16 +164,7 @@ impl Screen {
         } else {
             0
         };
-        let header = format!(
-            " tma: watching `{}` ({}), read-only{}. Ctrl-C to leave.",
-            info.label,
-            info.mode,
-            if info.recorded {
-                ", recorded by the host"
-            } else {
-                ""
-            },
-        );
+        let header = info.header();
         let mut out = std::io::stdout();
         queue!(
             out,
@@ -189,5 +200,19 @@ mod tests {
     fn lines_fit_the_terminal() {
         assert_eq!(fit("abcdef", 3), "abc");
         assert_eq!(fit("ab", 3), "ab");
+    }
+
+    #[test]
+    fn the_header_says_when_the_host_records() {
+        let info = |recorded| {
+            Info::from_session_info(&json!({
+                "shared": "claude", "mode": "ask", "recorded": recorded,
+            }))
+        };
+        assert!(info(true).header().contains(", recorded by the host"));
+        assert!(!info(false).header().contains("recorded"));
+        // A relay that predates recording sends no field at all.
+        let old = Info::from_session_info(&json!({ "shared": "claude", "mode": "ask" }));
+        assert!(!old.header().contains("recorded"));
     }
 }

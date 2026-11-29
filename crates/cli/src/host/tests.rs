@@ -446,3 +446,82 @@ async fn a_recorded_share_opens_only_where_guests_are_told() -> anyhow::Result<(
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn only_a_share_that_opens_removes_old_recordings() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("tma-host-room-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let keep = crate::recording::KEEP_COUNT;
+    for i in 0..keep {
+        std::fs::write(dir.join(format!("2000-01-01_00-00-{i:02}_x.cast")), "")?;
+    }
+    let size = TermSize { cols: 20, rows: 4 };
+    let open_at = |url: String| {
+        let store = Store::at(dir.clone());
+        async move {
+            open(
+                &Via::Relay(url),
+                Mode::ReadOnly,
+                Duration::from_secs(60),
+                size,
+                "claude",
+                View::Screen,
+                Some(store),
+            )
+            .await
+        }
+    };
+    let old = fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    assert!(open_at(old).await.is_err());
+    assert_eq!(
+        Store::at(dir.clone()).list()?.len(),
+        keep,
+        "a share that did not open removed a recording"
+    );
+
+    let current =
+        fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t","recorded":true}"#)
+            .await?;
+    let link = open_at(current).await?;
+    assert_eq!(link.made_room, ["2000-01-01_00-00-00_x.cast"]);
+    let listed = Store::at(dir.clone()).list()?;
+    assert_eq!(listed.len(), keep);
+    drop(link);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guests_of_a_recorded_end_to_end_share_are_told() -> anyhow::Result<()> {
+    let size = TermSize { cols: 20, rows: 4 };
+    let init =
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"g"}}}"#;
+    let info = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_info"}}"#;
+    for record in [true, false] {
+        let opened = open_local(
+            Mode::ReadOnly,
+            Duration::from_secs(60),
+            size,
+            "claude",
+            View::Screen,
+            record,
+        );
+        let guest = opened.session.guest();
+        let reply: serde_json::Value =
+            serde_json::from_str(&guest.mcp(init.as_bytes()).await.unwrap_or_default())?;
+        let instructions = reply["result"]["instructions"].as_str().unwrap_or_default();
+        assert_eq!(
+            instructions.contains("The host records this session"),
+            record,
+            "{instructions}"
+        );
+        let reply: serde_json::Value =
+            serde_json::from_str(&guest.mcp(info.as_bytes()).await.unwrap_or_default())?;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        let info: serde_json::Value = serde_json::from_str(text)?;
+        assert_eq!(info["recorded"], record, "{info}");
+    }
+    Ok(())
+}

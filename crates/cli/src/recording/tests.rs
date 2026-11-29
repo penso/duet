@@ -177,22 +177,45 @@ async fn a_conversation_share_records_growth_as_appends() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-async fn a_recording_stops_at_its_size_limit_and_says_so_once() -> anyhow::Result<()> {
+async fn output_stops_at_the_size_limit_but_guest_events_go_on() -> anyhow::Result<()> {
     let temp = TempDir::new("rec-limit");
     let mut recorder = Recorder::create(&temp.store(), "claude", View::Screen, SIZE).await?;
-    recorder.set_limit(2_048);
+    recorder.set_limit(4_096, 2_048);
     let chunk = [b'x'; 400];
     let mut notes = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..20 {
         if let Some(note) = recorder.write(Entry::Output(&chunk)).await {
             notes.push(note);
         }
     }
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("size limit"), "{notes:?}");
+    assert!(
+        notes[0].contains("guest events are still recorded"),
+        "{notes:?}"
+    );
+    // Output, however much, cannot end the audit trail.
+    for event in [
+        "guest mallory (g9) request 7: send prompt \"print a lot\"",
+        "request 7: done",
+    ] {
+        assert_eq!(recorder.write(Entry::Event(event)).await, None);
+    }
     let text = std::fs::read_to_string(recorder.path())?;
-    assert!(text.len() <= 2_048, "{}", text.len());
-    assert!(text.trim_end().ends_with("MiB)\"]"), "{text}");
+    assert!(text.len() <= 4_096, "{}", text.len());
+    assert!(
+        text.contains("request 7: done"),
+        "audit trail lost:\n{text}"
+    );
+    // The events' own reserve runs out too, once, and then all stops.
+    let mut stopped = Vec::new();
+    for _ in 0..200 {
+        stopped.extend(recorder.write(Entry::Event("request 8: done")).await);
+    }
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert!(stopped[0].contains("events included"), "{stopped:?}");
+    let text = std::fs::read_to_string(recorder.path())?;
+    assert!(text.len() <= 4_096 + 2_048, "{}", text.len());
+    assert!(text.trim_end().ends_with("events included\"]"), "{text}");
     Ok(())
 }
 
@@ -215,7 +238,9 @@ async fn rotation_keeps_a_bounded_number_and_never_a_live_recording() -> anyhow:
         )?;
     }
     std::fs::write(store.dir().join("notes.txt"), "mine")?;
-    let removed = store.rotate()?;
+    // A new recording, just opened: never removed to make room for itself.
+    let mut new = Recorder::create(&store, "new", View::Screen, SIZE).await?;
+    let removed = store.make_room(new.path())?;
     assert_eq!(removed.len(), 4, "{removed:?}");
     assert!(
         removed
@@ -223,8 +248,10 @@ async fn rotation_keeps_a_bounded_number_and_never_a_live_recording() -> anyhow:
             .all(|name| name.starts_with("2099-01-01_00-00-0"))
     );
     let listed = store.list()?;
-    assert_eq!(listed.len(), KEEP_COUNT - 1);
+    assert_eq!(listed.len(), KEEP_COUNT);
     assert!(listed.iter().any(|entry| entry.name == live_name));
+    assert!(new.path().exists());
+    new.finish().await;
     assert!(store.dir().join("notes.txt").exists());
     let refused = store.delete(&live_name).map_err(|error| error.to_string());
     assert!(refused.is_err_and(|error| error.contains("running share")));

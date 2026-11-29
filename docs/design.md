@@ -74,14 +74,19 @@ locks), plus each guest request as `<guest> request <id>: <what>`
   the share ends (a crash can lose at most the 8 KiB buffer).
 - **Store**: `$XDG_DATA_HOME/tma/recordings` (else `~/.local/share/...`),
   directory `0700`, files `0600`, named `<UTC start>_<label>.<ext>`.
-  Each recording stops at 64 MiB with a final marker and a note to the
-  supervisor; a write error stops it the same way. The share goes on
+  Output (with resizes and the conversation) stops being recorded at
+  64 MiB, with a marker and a note to the supervisor; guest events have
+  1 MiB more of their own, so output, which a guest in `auto` can cause,
+  cannot end the audit trail. Past that reserve everything stops with a
+  last marker, and a write error stops it the same way. The share goes on
   either way. A recording holds an exclusive lock (`flock`) on its file
-  while its share runs. Starting one first removes the oldest recordings
-  until fewer than 50 remain and a new one at its largest fits in 1 GiB,
-  skipping locked ones (another share's, however quiet); `tma recordings
-  --delete` refuses them too. A share that cannot start its recording does
-  not open.
+  while its share runs. Only once the share has opened (the relay
+  confirmed guests are told) does it make room: it removes the oldest
+  other recordings until fewer than 50 remain and it fits in 1 GiB at its
+  largest, skipping locked ones (another share's, however quiet), and
+  tells the supervisor which it removed; a share that never opens removes
+  nothing. `tma recordings --delete` refuses locked ones too. A share that
+  cannot start its recording does not open.
 - **Visible**: `HostMessage::Open` carries `recorded` (left out when
   false, so older relays read it as before); `session_info` reports it,
   and the invite page, the MCP instructions, and `tma join` say so. The
@@ -92,7 +97,9 @@ locks), plus each guest request as `<guest> request <id>: <what>`
   it told them; like the audit, it is the relay's word.
 - **Ending**: when the agent exits, `tma share` reads its last output for
   at most 0.5 s (a process the agent left behind may keep writing), then
-  gives the link up to 2 s to send it and close the recording.
+  gives the link up to 2 s to send it and close the recording. `tma mcp`
+  does the same when its harness exits or calls `share_stop`. The link
+  finishes its recording however it ends, an error included.
 - **Replay**: `tma replay` rebuilds screens with vt100 (at most 400x200)
   and redraws them re-encoded, so recorded escape sequences never reach
   the terminal as written; conversation text and events are cleaned of

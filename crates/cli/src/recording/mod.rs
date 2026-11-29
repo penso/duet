@@ -4,7 +4,8 @@
 //! resizes, and guest events as markers); a conversation share as
 //! timestamped JSONL. Both live in [`Store::open`]'s directory, private to
 //! the user, each bounded in size, the whole directory bounded by count and
-//! size: starting a recording removes the oldest ones first.
+//! size: once a recorded share opens, the oldest recordings go to make
+//! room for it.
 
 mod player;
 mod serve;
@@ -23,11 +24,16 @@ pub(crate) use self::{
     writer::{Entry, Recorder},
 };
 
-/// Largest a recording grows; past it, recording stops with a marker.
+/// Most output, resizes, and conversation a recording holds; past it,
+/// output stops being recorded, with a marker.
 pub(crate) const MAX_RECORDING_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Room past [`MAX_RECORDING_BYTES`] kept for guest events, so output
+/// cannot end the audit trail.
+pub(crate) const EVENT_RESERVE_BYTES: u64 = 1024 * 1024;
+
 /// Recordings kept, at most; the oldest go first.
-const KEEP_COUNT: usize = 50;
+pub(crate) const KEEP_COUNT: usize = 50;
 
 /// Bytes the recordings directory holds, at most, counting a new
 /// recording at its largest.
@@ -143,16 +149,22 @@ impl Store {
         std::fs::remove_file(&path).with_context(|| format!("could not delete {}", path.display()))
     }
 
-    /// Make room for one more recording: remove the oldest until fewer
-    /// than [`KEEP_COUNT`] remain and a new one at its largest fits in
-    /// [`KEEP_BYTES`]. Returns the names removed.
-    fn rotate(&self) -> anyhow::Result<Vec<String>> {
-        let listed = self.list()?;
+    /// Make room for `new`, a recording just started: remove the oldest
+    /// others until fewer than [`KEEP_COUNT`] remain and `new` at its
+    /// largest fits in [`KEEP_BYTES`]. Returns the names removed.
+    pub(crate) fn make_room(&self, new: &Path) -> anyhow::Result<Vec<String>> {
+        let new = new.file_name().and_then(|name| name.to_str());
+        let listed: Vec<Listed> = self
+            .list()?
+            .into_iter()
+            .filter(|entry| Some(entry.name.as_str()) != new)
+            .collect();
         let mut count = listed.len();
         let mut bytes: u64 = listed.iter().map(|entry| entry.bytes).sum();
         let mut removed = Vec::new();
         for entry in &listed {
-            if count < KEEP_COUNT && bytes + MAX_RECORDING_BYTES <= KEEP_BYTES {
+            if count < KEEP_COUNT && bytes + MAX_RECORDING_BYTES + EVENT_RESERVE_BYTES <= KEEP_BYTES
+            {
                 break;
             }
             // Another share's live recording, however quiet, stays.
@@ -169,14 +181,11 @@ impl Store {
     }
 
     /// A new, empty recording file, private to the user, named after
-    /// when it starts and what it shares.
+    /// when it starts and what it shares. It removes nothing: see
+    /// [`Store::make_room`], once the share opened.
     fn create(&self, label: &str, kind: Kind) -> anyhow::Result<(PathBuf, std::fs::File)> {
         self.ensure()?;
         let now = SystemTime::now();
-        let removed = self.rotate()?;
-        if !removed.is_empty() {
-            tracing::debug!(?removed, "removed old recordings");
-        }
         let stem = format!("{}_{}", stamp(now), clean_label(label));
         for attempt in 1..100 {
             let name = match attempt {

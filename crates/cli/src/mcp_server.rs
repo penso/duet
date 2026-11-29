@@ -60,6 +60,15 @@ struct Active {
     task: JoinHandle<anyhow::Result<()>>,
 }
 
+impl Active {
+    /// End the share, and give the link time to close it and finish its
+    /// recording: returning first would drop the link mid-write.
+    async fn stop(self) {
+        let _ = self.events.send(Event::Stop).await;
+        let _ = tokio::time::timeout(crate::share::CLOSE, self.task).await;
+    }
+}
+
 #[derive(Deserialize)]
 struct Request {
     id: Option<Value>,
@@ -132,7 +141,7 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
         peer.reply(id, result).await;
     }
     if let Some(active) = active {
-        let _ = active.events.send(Event::Stop).await;
+        active.stop().await;
     }
     Ok(())
 }
@@ -336,7 +345,7 @@ async fn call(
         },
         "share_stop" => match active.take() {
             Some(share) => {
-                let _ = share.events.send(Event::Stop).await;
+                share.stop().await;
                 ok("Sharing stopped; the link no longer works.".into())
             },
             None => ok("Not shared.".into()),
