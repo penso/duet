@@ -8,6 +8,7 @@ pub mod guest;
 pub mod injection;
 mod keys;
 pub mod review;
+pub mod room;
 pub mod visibility;
 pub mod wire;
 

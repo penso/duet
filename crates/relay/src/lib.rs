@@ -17,6 +17,7 @@ mod limits;
 pub mod local;
 mod mcp;
 mod metrics;
+mod room;
 mod session;
 mod token;
 mod tools;

@@ -145,7 +145,7 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
     let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let markdown = |hint: bool| {
         let hint = if hint {
-            "argument-hint: share [read-only|ask|auto|bypass] [minutes] [code:off|ask] | status | stop | inbox | guests | kick <name> | lock | audit\n"
+            "argument-hint: share [read-only|ask|auto|bypass] [minutes] [code:off|ask] | status | stop | inbox | guests | kick <name> | lock | audit | room [text]\n"
         } else {
             ""
         };
@@ -198,7 +198,7 @@ fn codex_prompt() -> anyhow::Result<(PathBuf, String)> {
         codex_home()?.join("prompts/tma.md"),
         format!(
             "---\ndescription: {}\nargument-hint: share [read-only|ask|auto|bypass] [minutes] [code:off|ask] | \
-             status | stop | inbox | guests | kick <name> | lock | audit\n---\n\n{}",
+             status | stop | inbox | guests | kick <name> | lock | audit | room [text]\n---\n\n{}",
             catalog::COMMAND_DESCRIPTION,
             catalog::command_body(TmaCommand::Slash, "$ARGUMENTS")
         ),
