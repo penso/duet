@@ -36,6 +36,7 @@ use crate::{
     handoff::Then,
     page::Page,
     reviews::{self, ReviewLog},
+    room::Room,
     sink::Sink,
     surface::{Asked, Request, Supervisor, Surface},
 };
@@ -69,11 +70,26 @@ pub(crate) struct Question {
 pub(crate) struct Note {
     pub(crate) text: String,
     pub(crate) shown: Option<oneshot::Sender<bool>>,
+    /// Guests or the relay caused it (a room post, a join, an audit line),
+    /// rather than the person or tma: the `tma share` bar queues these, so
+    /// a flood of them never holds back the person's own notes.
+    pub(crate) from_guest: bool,
 }
 
 impl Note {
     pub(crate) fn plain(text: String) -> Self {
-        Self { text, shown: None }
+        Self {
+            text,
+            shown: None,
+            from_guest: false,
+        }
+    }
+
+    pub(crate) fn from_guest(text: String) -> Self {
+        Self {
+            from_guest: true,
+            ..Self::plain(text)
+        }
     }
 }
 
@@ -117,6 +133,15 @@ pub(crate) enum Event {
         then: Then,
         kept: oneshot::Sender<bool>,
     },
+    /// Post to the room as the host, text already checked.
+    RoomPost(String),
+    /// Stop a guest, by id, posting to the room, or let it again.
+    RoomMute {
+        guest: String,
+        muted: bool,
+    },
+    /// Open the room to guests' posts, or close it.
+    RoomOpen(bool),
     /// Deliver a review note the host chose to forward, once the person
     /// says yes: always asked.
     Forward {
@@ -153,6 +178,8 @@ pub(crate) struct Link {
     page: Option<(Page, mpsc::Receiver<HostMessage>)>,
     /// What guests did, as the relay reports it.
     pub(crate) audit: AuditLog,
+    /// The chat among the host and its guests.
+    pub(crate) room: Room,
     mode: Mode,
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
@@ -259,6 +286,7 @@ pub(crate) async fn open(
                 conversation: String::new(),
                 after_handoff: None,
                 offered: None,
+                room: Room::default(),
             });
         },
     };
@@ -297,6 +325,7 @@ pub(crate) async fn open(
         host_link: host_path.as_ref().map(|path| format!("{relay}{path}")),
         page: host_path.map(|_| Page::new()),
         audit: AuditLog::default(),
+        room: Room::default(),
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
@@ -533,6 +562,26 @@ impl Link {
                 };
                 supervisor.note(note);
             },
+            Event::RoomPost(text) => self.conn.send(&HostMessage::RoomPost { text }).await?,
+            Event::RoomMute { guest, muted } => {
+                let note = format!(
+                    "{} {} in the room",
+                    escaped(&guest),
+                    if muted { "muted" } else { "unmuted" }
+                );
+                self.conn
+                    .send(&HostMessage::RoomMute { guest, muted })
+                    .await?;
+                supervisor.note(note);
+            },
+            Event::RoomOpen(open) => {
+                self.conn.send(&HostMessage::RoomOpen { open }).await?;
+                supervisor.note(if open {
+                    "the room is open to guests' posts"
+                } else {
+                    "the room is closed: guests can read it, not post"
+                });
+            },
             Event::Stop => return Ok(false),
         }
         Ok(true)
@@ -605,14 +654,16 @@ impl Link {
             },
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
-                supervisor.note(format!("{who} says: {}", printable(&text, 200)));
+                supervisor.guest_note(format!("{who} says: {}", printable(&text, 200)));
             },
             RelayMessage::Review { review, guest } => {
                 // Only a share that asked for reviewers takes their notes.
                 if self.review_link.is_none() {
                     tracing::debug!("review note on a share without reviewers, dropped");
                 } else if let Some(line) = self.reviews.push(guest.as_ref(), review) {
-                    supervisor.note(line);
+                    // A reviewer's note queues like any guest's, so notes
+                    // never hide each other or hold back the person's.
+                    supervisor.guest_note(line);
                 }
             },
             RelayMessage::GuestChanged { guest, change } => {
@@ -622,7 +673,7 @@ impl Link {
                     GuestChange::Renamed => "renamed itself",
                     GuestChange::Left => "left",
                 };
-                supervisor.note(format!("{who} {what}"));
+                supervisor.guest_note(format!("{who} {what}"));
             },
             RelayMessage::Guests { guests } => {
                 if let Some(reply) = self.lists.pop_front() {
@@ -631,7 +682,12 @@ impl Link {
             },
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
-                    supervisor.note(note);
+                    supervisor.guest_note(note);
+                }
+            },
+            RelayMessage::Room { message } => {
+                if let Some(note) = self.room.receive(message) {
+                    supervisor.guest_note(note);
                 }
             },
             RelayMessage::HandoffOffered { kept } => {
@@ -658,7 +714,7 @@ impl Link {
                 }
             },
             RelayMessage::Error { message } => {
-                supervisor.note(format!("relay says: {}", printable(&message, 200)));
+                supervisor.guest_note(format!("relay says: {}", printable(&message, 200)));
             },
             RelayMessage::PagePresence { open } => {
                 if let Some((page, _)) = &self.page {

@@ -273,7 +273,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
 
     let guest = Guest::join(&mcp_url, "codex").await?;
     let tools = guest.rpc("tools/list", json!({})).await?;
-    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(11));
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(13));
 
     let refused = guest.call("send_prompt", json!({ "text": "hi" })).await?;
     assert_eq!(refused["isError"], true, "{refused}");

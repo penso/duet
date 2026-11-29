@@ -1,7 +1,7 @@
 //! A per-session change sequence that guests wait on instead of polling.
 //!
-//! Every screen output, resize, conversation update, mode change, and guest
-//! note bumps the sequence. `wait_for_change` returns as soon as it moves
+//! Every screen output, resize, conversation update, mode change, guest
+//! note, and room message bumps the sequence. `wait_for_change` returns as soon as it moves
 //! past what the guest last saw, or when its timeout runs out.
 //!
 //! A guest can also wait for a turn's end (`wait_for_change { turn: true }`,
@@ -40,19 +40,22 @@ pub(crate) enum Change {
     GuestNote,
     /// The host offered a handoff (`take_handoff`).
     Handoff,
+    /// A room message was posted, or the host opened or closed the room.
+    Room,
     /// The host's agent finished a turn: it went from working to idle.
     TurnEnded,
     /// The host left or the session expired: nothing will change again.
     Ended,
 }
 
-const KINDS: [Change; 8] = [
+const KINDS: [Change; 9] = [
     Change::Screen,
     Change::Size,
     Change::Conversation,
     Change::Mode,
     Change::GuestNote,
     Change::Handoff,
+    Change::Room,
     Change::TurnEnded,
     Change::Ended,
 ];

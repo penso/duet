@@ -29,6 +29,7 @@ use crate::{
     mcp_peer::{Client, Peer},
     opencode::FormSurface,
     reviews::{self, ReviewLog},
+    room::{self, Room},
     sink::Sink,
     source::{self, Context, Kind, Source},
     surface::{ChannelSurface, Supervisor, Surface},
@@ -63,6 +64,7 @@ struct Active {
     audit: AuditLog,
     /// Where the person reviews a handoff before it leaves.
     supervisor: Supervisor,
+    room: Room,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
 }
@@ -389,6 +391,15 @@ async fn call(
                 Err(message) => error_result(message),
             }
         },
+        "share_room_post" | "share_room_read" | "share_room_mute" | "share_room_close" => {
+            let Some(share) = active.as_ref() else {
+                return ok("Not shared.".into());
+            };
+            match room::tool(name, &share.events, &share.room, &params["arguments"]).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
+        },
         "share_stop" => match active.take() {
             Some(share) => {
                 let _ = share.events.send(Event::Stop).await;
@@ -538,6 +549,7 @@ async fn create(
         None => None,
     };
     let audit = link.audit.clone();
+    let room = link.room.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
     // The person is asked in the harness's own dialog when it has one
@@ -614,6 +626,7 @@ async fn create(
         host_link_file,
         audit,
         supervisor,
+        room,
         events: events_tx,
         task,
     })

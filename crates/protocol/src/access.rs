@@ -149,6 +149,9 @@ pub enum Action {
     ReadScrollback,
     /// Side message to the supervisor; never typed into the agent.
     Message,
+    /// A message to the room, which the host and every guest read; never
+    /// typed into the agent.
+    RoomPost,
     /// A review note for the supervisor (`post_review`); never typed.
     Review,
     /// Take the task the host handed off (`take_handoff`) and drive it on
@@ -182,17 +185,23 @@ impl Mode {
     }
 
     /// The policy for a guest joined as `role`. A reviewer reads and posts
-    /// reviews in every mode, and never types, asks for a mode, or takes a
-    /// handoff: the share's mode is for guests, not for reviewers, and a
-    /// reviewer never drives. Review notes are a reviewer's alone.
+    /// reviews in every mode (it reads the room too), and never types, asks
+    /// for a mode, posts to the room, or takes a handoff: the share's mode
+    /// is for guests, not for reviewers, and a reviewer never drives.
+    /// Review notes are a reviewer's alone.
     #[must_use]
     pub fn decide_as(self, role: Role, action: &Action) -> Decision {
         match (role, action) {
             (_, Action::ReadScreen | Action::ReadScrollback | Action::Message) => Decision::Allow,
             (Role::Reviewer, Action::Review) => Decision::Allow,
+            // A reviewer's words reach the person only, as review notes:
+            // never the room, which other guests' agents read.
             (
                 Role::Reviewer,
-                Action::RequestMode { .. } | Action::SendInput { .. } | Action::TakeHandoff,
+                Action::RequestMode { .. }
+                | Action::SendInput { .. }
+                | Action::RoomPost
+                | Action::TakeHandoff,
             )
             | (Role::Guest, Action::Review) => Decision::Deny,
             (Role::Guest, action) => self.decide_guest(action),
@@ -201,7 +210,9 @@ impl Mode {
 
     fn decide_guest(self, action: &Action) -> Decision {
         match action {
-            Action::ReadScreen | Action::ReadScrollback | Action::Message => Decision::Allow,
+            Action::ReadScreen | Action::ReadScrollback | Action::Message | Action::RoomPost => {
+                Decision::Allow
+            },
             Action::Review => Decision::Deny,
             // The person approved the offer; taking it is a read, in any
             // mode, and the host drops guests to read-only after.
@@ -317,7 +328,12 @@ mod tests {
     #[test]
     fn everyone_can_read_and_message() {
         for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
-            for action in [Action::ReadScreen, Action::ReadScrollback, Action::Message] {
+            for action in [
+                Action::ReadScreen,
+                Action::ReadScrollback,
+                Action::Message,
+                Action::RoomPost,
+            ] {
                 assert_eq!(mode.decide(&action), Decision::Allow);
             }
         }
@@ -357,6 +373,12 @@ mod tests {
                 mode.decide(&Action::Review),
                 Decision::Deny,
                 "reviewers only"
+            );
+            // Guests talk in the room in every mode; reviewers never post.
+            assert_eq!(mode.decide(&Action::RoomPost), Decision::Allow);
+            assert_eq!(
+                mode.decide_as(Role::Reviewer, &Action::RoomPost),
+                Decision::Deny
             );
             assert_eq!(
                 mode.decide_as(Role::Guest, &prompt("hi")),
