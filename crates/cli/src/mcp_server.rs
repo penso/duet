@@ -482,8 +482,6 @@ async fn create(
     })
 }
 
-/// The private host page, for the user only: told apart from the paste
-/// block, which goes to guests.
 /// The host page, while open, is asked alongside `surfaces`; never for a
 /// source that cannot show guest input at all, whose input stays refused.
 fn supervisor(
@@ -494,6 +492,8 @@ fn supervisor(
     Supervisor::new(surfaces).with_companion(page.filter(|_| takes_input))
 }
 
+/// The private host page, for the user only: told apart from the paste
+/// block, which goes to guests.
 fn host_link_note(share: &Active) -> String {
     share
         .host_link_file
