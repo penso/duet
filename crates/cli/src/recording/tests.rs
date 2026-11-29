@@ -347,7 +347,7 @@ fn frames_are_cleaned_of_control_characters() -> anyhow::Result<()> {
     let mut head = Playhead::new(&timeline);
     head.seek(&timeline, 1.0);
     let frame = render(&timeline, &head);
-    let text = frame["text"].as_str().unwrap_or_default();
+    let text = frame["conversation"].as_str().unwrap_or_default();
     assert!(
         !text.contains('\u{1b}') && !text.contains('\u{7}'),
         "{text:?}"
@@ -377,7 +377,31 @@ async fn the_page_answers_only_this_machine_under_its_path() -> anyhow::Result<(
         .unwrap_or_default()
         .to_owned();
     assert!(csp.contains("default-src 'none'"), "{csp}");
-    assert!(page.text().await?.contains("app.js"));
+    // The relay's web viewer, with playback controls beside it.
+    let body = page.text().await?;
+    assert!(
+        body.contains(r#"<script src="tma.js" defer></script>"#) && body.contains("replay.js"),
+        "{body}"
+    );
+    for (asset, kind) in [
+        ("tma.js", "text/javascript"),
+        ("tma.css", "text/css"),
+        ("replay.js", "text/javascript"),
+    ] {
+        let served = client.get(format!("{base}/{asset}")).send().await?;
+        let content_type = served
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(content_type.starts_with(kind), "{asset}: {content_type}");
+        let text = served.text().await?;
+        assert!(
+            kind == "text/css" || text.contains("textContent"),
+            "{asset}"
+        );
+    }
 
     let info: serde_json::Value = client
         .get(format!("{base}/info"))
@@ -387,19 +411,50 @@ async fn the_page_answers_only_this_machine_under_its_path() -> anyhow::Result<(
         .await?;
     assert_eq!(info["duration"], 2.0);
     assert_eq!(info["events"][0]["text"], "guest Bob (g1) joined");
-    let frame: serde_json::Value = client
-        .get(format!("{base}/frame?t=1.5"))
+    // Paused at 1.5 s, the stream draws the screen as the viewer does.
+    for control in [
+        serde_json::json!("pause"),
+        serde_json::json!({ "seek": 1.5 }),
+    ] {
+        let answered = client
+            .post(format!("{base}/control"))
+            .json(&control)
+            .send()
+            .await?;
+        assert_eq!(answered.status(), 204, "{control}");
+    }
+    let status: serde_json::Value = client
+        .get(format!("{base}/status"))
         .send()
         .await?
         .json()
         .await?;
-    assert!(
-        frame["text"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("hello"),
-        "{frame}"
+    assert_eq!(
+        (status["t"].as_f64(), status["playing"].as_bool()),
+        (Some(1.5), Some(false))
     );
+    let mut events = client.get(format!("{base}/events")).send().await?;
+    let chunk = tokio::time::timeout(Duration::from_secs(5), events.chunk())
+        .await??
+        .unwrap_or_default();
+    let chunk = String::from_utf8_lossy(&chunk);
+    assert!(chunk.starts_with("event: state"), "{chunk}");
+    assert!(chunk.contains(r#""t":"hello"#), "{chunk}");
+    // Not JSON (a form a hostile site posts): refused.
+    let form = client
+        .post(format!("{base}/control"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("seek=0")
+        .send()
+        .await?;
+    assert_eq!(form.status(), 415);
+    let infinite = client
+        .post(format!("{base}/control"))
+        .header("content-type", "application/json")
+        .body(r#"{"speed": 1e999}"#)
+        .send()
+        .await?;
+    assert!(infinite.status().is_client_error());
 
     let elsewhere = client
         .get(format!("{base}/info"))

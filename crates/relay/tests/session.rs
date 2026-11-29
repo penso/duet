@@ -127,6 +127,7 @@ async fn open_recorded(addr: &str, mode: Mode, recorded: bool) -> Result<(Host, 
         label: "claude".into(),
         view: Default::default(),
         recorded,
+        host_page: false,
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))
         .await?;
@@ -248,6 +249,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
         label: "claude".into(),
         view: Default::default(),
         recorded: false,
+        host_page: false,
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))
         .await?;

@@ -378,6 +378,7 @@ mod tests {
             label: String::new(),
             view: View::Screen,
             recorded: false,
+            host_page: false,
         }));
     }
 

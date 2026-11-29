@@ -7,6 +7,7 @@
 //! size: once a recorded share opens, the oldest recordings go to make
 //! room for it.
 
+pub(crate) mod events;
 mod player;
 mod serve;
 mod timeline;

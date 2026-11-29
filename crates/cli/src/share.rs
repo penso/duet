@@ -59,7 +59,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let interactive = std::io::stdin().is_terminal();
     let size = terminal_size();
 
-    let link = host::open(
+    let mut link = host::open(
         &args.via,
         args.mode,
         args.ttl,
@@ -74,6 +74,9 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         "{}",
         invite::banner(&label, args.mode, args.ttl, &join_link)
     );
+    if let Some(host_link) = &link.host_link {
+        eprint!("{}", invite::host_page(host_link));
+    }
     if let Some(path) = &link.recording {
         eprint!("Recording to {} (guests are told).\r\n", path.display());
     }
@@ -144,7 +147,10 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         notes_tx,
         Arc::new(AtomicBool::new(interactive)),
     );
-    let supervisor = Supervisor::new(vec![Arc::new(overlay_surface)]);
+    // The host page, while open, is asked alongside the bar.
+    let supervisor =
+        Supervisor::new(vec![Arc::new(overlay_surface)]).with_companion(link.page_surface());
+    let closer = link.closer();
     let mut link_task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),
@@ -213,8 +219,10 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
             let _ = events_tx.try_send(Event::Output(chunk));
         }
     }
+    // Let the link send what is queued and close its recording, then stop
+    // it in time to finish, however much a throttled relay still queues.
+    closer.within(CLOSE);
     let _ = events_tx.send(Event::Stop).await;
-    // Let the link send what is queued and close its recording.
     if sharing {
         let _ = tokio::time::timeout(CLOSE, &mut link_task).await;
     }

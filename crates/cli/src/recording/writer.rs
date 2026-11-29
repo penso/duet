@@ -53,6 +53,9 @@ pub(crate) struct Recorder {
     partial: Vec<u8>,
     /// The conversation last recorded, so growth is recorded as appends.
     conversation: String,
+    /// A write was cut short (its share stopped mid-line): the next line
+    /// starts on a new one, so it still parses.
+    torn: bool,
 }
 
 impl Recorder {
@@ -80,6 +83,7 @@ impl Recorder {
             full: false,
             partial: Vec::new(),
             conversation: String::new(),
+            torn: false,
         };
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -230,14 +234,20 @@ impl Recorder {
 
     /// Write one line; flushed when `urgent` or a second has passed.
     async fn line(&mut self, mut line: String, urgent: bool) -> Option<String> {
+        if self.torn {
+            line.insert(0, '\n');
+        }
         line.push('\n');
         let len = line.len() as u64;
         let flush = urgent || self.flushed.elapsed() >= FLUSH_EVERY;
         let file = self.file.as_mut()?;
+        // Cleared only if this write is not dropped halfway.
+        self.torn = true;
         let result = match file.write_all(line.as_bytes()).await {
             Ok(()) if flush => file.flush().await,
             other => other,
         };
+        self.torn = false;
         if flush {
             self.flushed = Instant::now();
         }

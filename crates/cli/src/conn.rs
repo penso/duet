@@ -19,6 +19,12 @@ pub(crate) enum Conn {
         from_guests: mpsc::Receiver<RelayMessage>,
         _hosted: Hosted,
     },
+    /// A connection that fails every send, or never finishes one, for
+    /// tests of how a link ends.
+    #[cfg(test)]
+    Fake {
+        fails: bool,
+    },
 }
 
 impl Conn {
@@ -34,6 +40,8 @@ impl Conn {
                     anyhow::bail!("the session refused the message");
                 }
             },
+            #[cfg(test)]
+            Self::Fake { fails } => Self::fake(*fails).await?,
         }
         Ok(())
     }
@@ -42,8 +50,18 @@ impl Conn {
         match self {
             Self::Relay(socket) => socket.send(Message::Binary(bytes.into())).await?,
             Self::Local { session, .. } => session.output(&bytes),
+            #[cfg(test)]
+            Self::Fake { fails } => Self::fake(*fails).await?,
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    async fn fake(fails: bool) -> anyhow::Result<()> {
+        if fails {
+            anyhow::bail!("the fake relay is gone");
+        }
+        std::future::pending().await
     }
 
     /// The next guest request; `None` once the relay is gone or the share
@@ -71,6 +89,8 @@ impl Conn {
                     () = tokio::time::sleep_until(session.expires_at()) => None,
                 }
             },
+            #[cfg(test)]
+            Self::Fake { .. } => std::future::pending().await,
         }
     }
 
@@ -79,6 +99,8 @@ impl Conn {
         match self {
             Self::Relay(_) => "relay connection lost; the share ended",
             Self::Local { .. } => "the share expired; guests can no longer join",
+            #[cfg(test)]
+            Self::Fake { .. } => "the fake relay ended",
         }
     }
 
@@ -88,6 +110,8 @@ impl Conn {
                 let _ = socket.close(None).await;
             },
             Self::Local { session, .. } => session.end(),
+            #[cfg(test)]
+            Self::Fake { .. } => {},
         }
     }
 }

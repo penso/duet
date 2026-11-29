@@ -53,6 +53,10 @@ pub enum HostMessage {
         /// out when false, so older relays read the message as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         recorded: bool,
+        /// Ask for a private host page (see [`RelayMessage::Opened`]).
+        /// Absent from older hosts, which get none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        host_page: bool,
     },
     Resize {
         size: TermSize,
@@ -85,6 +89,34 @@ pub enum HostMessage {
     Lock {
         locked: bool,
     },
+    /// Show a guest request on the host page, with Allow and Deny. `who`
+    /// and `text` are already escaped, and `text` is the whole request.
+    PageAsk {
+        id: u64,
+        who: String,
+        text: String,
+    },
+    /// Take a question off the host page: answered, or no longer waited for.
+    PageForget {
+        id: u64,
+    },
+    /// A note for the host page. With `confirm`, the page answers
+    /// [`RelayMessage::PageSeen`] once a visible page drew it.
+    PageNote {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm: Option<u64>,
+    },
+}
+
+/// What the host page asks the host to do. The host decides, as it does
+/// for its own keys: the relay only passes these on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum PageCommand {
+    SetMode { mode: Mode },
+    Kick { guest: String },
+    Lock { locked: bool },
 }
 
 /// Where input the host approved went, for [`HostMessage::Done`].
@@ -149,6 +181,11 @@ pub enum RelayMessage {
         /// asked to record then refuses to open.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         recorded: bool,
+        /// Path of the private host page, when the host asked for one: it
+        /// embeds a host token, separate from the guest token, that shows
+        /// and answers guest requests. Never give it to guests.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_path: Option<String>,
     },
     Error {
         message: String,
@@ -188,6 +225,25 @@ pub enum RelayMessage {
     /// Hosts that predate it ignore it.
     Audit {
         entry: AuditEntry,
+    },
+    /// Whether a host page is open and visible somewhere, so it can show
+    /// and ask. Sent when that changes.
+    PagePresence {
+        open: bool,
+    },
+    /// The host page answered question [`HostMessage::PageAsk`] `id`.
+    PageAnswer {
+        id: u64,
+        allow: bool,
+    },
+    /// A visible host page drew the note [`HostMessage::PageNote`] asked
+    /// to confirm.
+    PageSeen {
+        id: u64,
+    },
+    /// The host page asks for a mode, a kick, or a lock.
+    PageCommand {
+        command: PageCommand,
     },
 }
 
@@ -267,6 +323,12 @@ pub fn join_path(session_id: &str, guest_token: &str) -> String {
     format!("/j/{session_id}/{guest_token}")
 }
 
+/// Path of a session's private host page, for [`RelayMessage::Opened`].
+#[must_use]
+pub fn host_path(session_id: &str, host_token: &str) -> String {
+    format!("/h/{session_id}/{host_token}")
+}
+
 /// Appended to a join link to get its MCP endpoint.
 pub const MCP_SUFFIX: &str = "/mcp";
 
@@ -309,8 +371,13 @@ mod tests {
             label: "claude".into(),
             view: View::Conversation,
             recorded: false,
+            host_page: false,
         };
         let json = serde_json::to_string(&open)?;
+        assert!(
+            !json.contains("host_page"),
+            "older relays see what they know"
+        );
         assert!(json.contains("\"type\":\"open\""));
         assert!(json.contains("\"mode\":\"auto\""));
         assert!(!json.contains("recorded"), "left out when false: {json}");
@@ -322,6 +389,7 @@ mod tests {
             label: "claude".into(),
             view: View::Screen,
             recorded: true,
+            host_page: false,
         };
         let json = serde_json::to_string(&recorded)?;
         assert!(json.contains("\"recorded\":true"), "{json}");
@@ -336,6 +404,28 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn host_pages_are_opt_in_and_older_relays_offer_none() -> Result<(), serde_json::Error> {
+        let old = r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#;
+        assert_eq!(
+            serde_json::from_str::<RelayMessage>(old)?,
+            RelayMessage::Opened {
+                session_id: "s".into(),
+                join_path: "/j/s/t".into(),
+                host_path: None,
+                recorded: false,
+            }
+        );
+        let command = RelayMessage::PageCommand {
+            command: PageCommand::SetMode { mode: Mode::Ask },
+        };
+        let json = serde_json::to_string(&command)?;
+        assert!(json.contains(r#""command":"set_mode""#), "{json}");
+        assert_eq!(serde_json::from_str::<RelayMessage>(&json)?, command);
+        assert_eq!(host_path("s", "h"), "/h/s/h");
         Ok(())
     }
 

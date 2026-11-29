@@ -104,6 +104,42 @@ codex mcp add tma --url http://…/j/<session>/<token>/mcp
 While sharing, **Ctrl-] m** cycles the guests' mode and **Ctrl-] l** shows
 the link again.
 
+### Watch and approve from a browser
+
+Opened in a browser, the join link is a live, read-only view of the
+session (the screen in color, or the conversation), with nothing to
+install; agents fetching the same link still get their instructions. Each
+open viewer is a guest named `web viewer`, so you see it and can remove it.
+
+Below the paste block, tma also prints a **private host page** for you
+alone (never paste it):
+
+```text
+Your private host page, to watch and approve guest requests from any browser or phone (keep it to yourself; it ends with the share):
+  http://127.0.0.1:7878/h/<session>/<host token>
+```
+
+When your agent shares itself (`tma mcp`), the link is never in the tool's
+reply, since guests may read your agent's conversation or screen: the
+reply names an owner-only file holding it instead.
+
+Open it on your phone to see each guest request in full, who sent it and
+when, with **Allow** and **Deny**; the guest list with **Remove**; close
+the share to newcomers; and change the guests' mode (except to bypass,
+which only your terminal can grant: a guest asking for bypass is never
+asked on the page either). While the page is in front of you,
+each request is asked there **and** where you would be asked anyway (the
+terminal bar, the approve pane, your harness's dialog): the first answer
+wins and the other question goes away, so a tab left open elsewhere takes
+nothing from you. Its token is separate from the guest link, ends with the
+share, and the page can revoke it.
+
+The page is served by the relay, so a relay you do not trust could answer
+there in your place. To keep every approval on your machine, turn it off
+with `--no-host-page` (for `tma share` and `tma mcp`), `TMA_NO_HOST_PAGE=1`,
+or `host_page = false` in `~/.config/tma/config.toml`. `--via sheprd`
+shares never have one.
+
 ### End-to-end encrypted, through Sheprd's relays
 
 ```bash
@@ -142,7 +178,7 @@ says `recorded: true`, and the invite page and `tma join` say so too.
 ```bash
 tma recordings                     # list them, oldest first
 tma replay <name>                  # play in the terminal
-tma replay <name> --serve          # play in a browser, on this machine only
+tma replay <name> --serve          # play in the web viewer, on this machine only
 tma replay <name> --at 90          # print the screen at 1:30 and the events so far
 tma recordings --delete <name>     # or --delete-all
 ```
@@ -373,6 +409,13 @@ tma exposes a live terminal, so it is built to fail closed:
   they read inside `<tma-untrusted>` blocks. Text inside either that tries
   to close the block or imitate tma's framing is defused. See the threat
   model in [docs/design.md](docs/design.md#threat-model-prompt-injection).
+- **The web pages show guest text as text.** They run under a strict
+  Content Security Policy (no inline script or style) and put relay data in
+  the page as text only.
+- **The host page is yours alone.** Its link is a second 128-bit token,
+  never the guest's and never in the paste block; a guest token opens
+  nothing there. Answers count only for a question still open, and not in
+  the first 0.6 s.
 
 - **Recording is yours, and visible.** A recorded share keeps only what
   guests were sent and what they did, in files only you can read, bounded
@@ -406,7 +449,7 @@ and opencode as guests:
 - [ ] Structured sharing over ACP instead of screen text
 - [x] Named guests: list, kick one, lock the link to newcomers
 - [x] Recording and replay: `--record`, `tma replay`, `tma recordings`
-- [ ] A web viewer for humans
+- [x] A web viewer for humans, and approving guests from a phone
 
 ## Architecture
 
@@ -432,6 +475,12 @@ runs the real binary as relay, `tma share`, and `tma mcp`, and acts as a
 guest over MCP, on localhost only. CI runs all of this on macOS and Linux;
 [packaging/README.md](packaging/README.md) covers releases, `install.sh`,
 and Homebrew.
+
+`just pr-check <PR>` runs the same checks on this machine, on a pull
+request's head commit in a scratch worktree, and posts each result to that
+commit as a `local/…` status, so the PR lists them beside its checks. Use it
+when GitHub's runners cannot take the job. It refuses a fork's pull request
+unless `PR_CHECK_FORKS=1` is set, and never posts logs.
 
 ## License
 

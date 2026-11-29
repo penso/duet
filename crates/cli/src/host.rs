@@ -6,7 +6,7 @@
 //! the agent unless the person saw it first, on the overlay, the
 //! `tma approve` pane, or their harness's own dialog (`surface`).
 
-use std::{collections::VecDeque, path::PathBuf, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -15,13 +15,14 @@ use tma_protocol::{
     guest::{Guest, GuestStatus},
     visibility::{self, Gate},
     wire::{
-        Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage,
-        TermSize, View,
+        Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, PageCommand,
+        RelayMessage, TermSize, View,
     },
 };
 use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
+    time::Instant,
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
@@ -33,9 +34,10 @@ use crate::{
     conn::Conn,
     e2e,
     guests::{self, Kicked},
-    recording::{Entry, Recorder, Store},
+    page::Page,
+    recording::{Entry, Recorder, Store, events},
     sink::Sink,
-    surface::{Asked, Request, Supervisor},
+    surface::{Asked, Request, Supervisor, Surface},
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -104,8 +106,10 @@ pub(crate) enum Event {
 /// Where a share's guests reach it.
 #[derive(Clone, Debug)]
 pub(crate) enum Via {
-    /// A tma relay at this URL, which sees the session in plain text.
-    Relay(String),
+    /// A tma relay, which sees the session in plain text. With
+    /// `host_page`, it also serves the person's private host page, and so
+    /// can answer guest requests in their place.
+    Relay { url: String, host_page: bool },
     /// Sheprd's relays, end to end encrypted: these endpoints, or Sheprd's
     /// own list when there are none.
     Sheprd(Vec<String>),
@@ -114,6 +118,11 @@ pub(crate) enum Via {
 pub(crate) struct Link {
     conn: Conn,
     pub(crate) join_link: String,
+    /// The private host page's link, from relays that serve one. A secret
+    /// for the host only: never in the paste block, never logged.
+    pub(crate) host_link: Option<String>,
+    /// The host page, and what it sends the relay.
+    page: Option<(Page, mpsc::Receiver<HostMessage>)>,
     /// What guests did, as the relay reports it.
     pub(crate) audit: AuditLog,
     mode: Mode,
@@ -125,7 +134,30 @@ pub(crate) struct Link {
     pub(crate) recording: Option<PathBuf>,
     /// Old recordings removed to make room for this one, to tell the host.
     made_room: Vec<String>,
+    /// When the link must stop sending and finish, once its share ends:
+    /// see [`Link::closer`].
+    close_by: Option<oneshot::Receiver<Instant>>,
 }
+
+/// Tells a running [`Link`] when to stop, however much is still queued.
+pub(crate) struct Closer(oneshot::Sender<Instant>);
+
+impl Closer {
+    /// Give the link until `within` from now: it stops sending then,
+    /// [`FINISH`] before `within` runs out, records the end, and
+    /// finishes its recording.
+    pub(crate) fn within(self, within: Duration) {
+        let _ = self.0.send(Instant::now() + within.saturating_sub(FINISH));
+    }
+}
+
+/// Time a link keeps, out of its last [`Closer::within`], to record the
+/// end and finish its recording.
+const FINISH: Duration = Duration::from_millis(500);
+
+/// What the recording says when the share ended with output still queued.
+const UNSENT: &str = "the share ended with output still queued for guests; it was neither \
+                      sent nor recorded";
 
 /// What a guest request handled in its own task needs from the link.
 #[derive(Clone)]
@@ -158,7 +190,7 @@ pub(crate) async fn open(
     };
     let recording = recorder.as_ref().map(|recorder| recorder.path().to_owned());
     let opened = open_session(via, mode, ttl, size, label, view, recorder.is_some()).await;
-    let (conn, join_link) = match opened {
+    let (conn, join_link, host_link, page) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             if let Some(recorder) = recorder {
@@ -179,6 +211,8 @@ pub(crate) async fn open(
     Ok(Link {
         conn,
         join_link,
+        host_link,
+        page,
         audit: AuditLog::default(),
         mode,
         lists: VecDeque::new(),
@@ -186,10 +220,20 @@ pub(crate) async fn open(
         recorder,
         recording,
         made_room,
+        close_by: None,
     })
 }
 
-/// The connection to guests, and the join link.
+/// The connection to guests, the join link, and the host page's link and
+/// page when the relay serves one.
+type Session = (
+    Conn,
+    String,
+    Option<String>,
+    Option<(Page, mpsc::Receiver<HostMessage>)>,
+);
+
+/// Open the session itself; see [`open`].
 async fn open_session(
     via: &Via,
     mode: Mode,
@@ -198,9 +242,9 @@ async fn open_session(
     label: &str,
     view: View,
     record: bool,
-) -> anyhow::Result<(Conn, String)> {
-    let relay = match via {
-        Via::Relay(relay) => relay.trim_end_matches('/'),
+) -> anyhow::Result<Session> {
+    let (relay, host_page) = match via {
+        Via::Relay { url, host_page } => (url.trim_end_matches('/'), *host_page),
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
             let opened = open_local(mode, ttl, size, label, view, record);
@@ -210,7 +254,7 @@ async fn open_session(
                 from_guests: opened.from_guests,
                 _hosted: hosted,
             };
-            return Ok((conn, invite.to_string()));
+            return Ok((conn, invite.to_string(), None, None));
         },
     };
     let mut socket = connect(relay).await?;
@@ -221,12 +265,14 @@ async fn open_session(
         label: label.to_owned(),
         view,
         recorded: record,
+        host_page,
     };
     send(&mut socket, &open).await?;
-    let join_path = match socket.next().await {
+    let (join_path, host_path) = match socket.next().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str(&text)? {
             RelayMessage::Opened {
                 join_path,
+                host_path,
                 recorded,
                 ..
             } => {
@@ -236,14 +282,19 @@ async fn open_session(
                     let _ = socket.close(None).await;
                     bail!(NOT_TOLD);
                 }
-                join_path
+                (join_path, host_path)
             },
             RelayMessage::Error { message } => bail!("relay refused the session: {message}"),
             other => bail!("unexpected first message from relay: {other:?}"),
         },
         other => bail!("relay closed before opening the session: {other:?}"),
     };
-    Ok((Conn::Relay(Box::new(socket)), format!("{relay}{join_path}")))
+    Ok((
+        Conn::Relay(Box::new(socket)),
+        format!("{relay}{join_path}"),
+        host_path.as_ref().map(|path| format!("{relay}{path}")),
+        host_path.map(|_| Page::new()),
+    ))
 }
 
 /// A session served end to end, from this process: with `record`, it
@@ -351,6 +402,21 @@ async fn send(socket: &mut Socket, message: &HostMessage) -> anyhow::Result<()> 
 }
 
 impl Link {
+    /// The host page as a surface, when the relay serves one: the
+    /// supervisor's companion, asked alongside the other surfaces.
+    pub(crate) fn page_surface(&self) -> Option<Arc<dyn Surface>> {
+        self.page
+            .as_ref()
+            .map(|(page, _)| Arc::new(page.clone()) as Arc<dyn Surface>)
+    }
+
+    /// A handle to tell the link, once it runs, when it must be done.
+    pub(crate) fn closer(&mut self) -> Closer {
+        let (closer, close_by) = oneshot::channel();
+        self.close_by = Some(close_by);
+        Closer(closer)
+    }
+
     /// Serve the session until `Event::Stop`, the relay closes, or a revoke.
     pub(crate) async fn run(
         mut self,
@@ -366,9 +432,22 @@ impl Link {
                 std::mem::take(&mut self.made_room).join(", ")
             ));
         }
-        let served = self
-            .serve(&mut events, &events_tx, &sink, &supervisor)
-            .await;
+        let close_by = self.close_by.take();
+        // Past the deadline, stop at once, mid-send included: an agent's
+        // last burst can keep a throttled relay busy far longer.
+        let served = tokio::select! {
+            biased;
+            () = deadline(close_by) => None,
+            served = self.serve(&mut events, &events_tx, &sink, &supervisor) => Some(served),
+        };
+        let why = match &served {
+            None => Some(UNSENT.to_owned()),
+            Some(Err(error)) => Some(printable(&format!("the share failed: {error:#}"), 200)),
+            Some(Ok(())) => None,
+        };
+        if let Some(why) = why {
+            self.record(Entry::Event(&why), &supervisor).await;
+        }
         // However the share ended, the recording keeps its tail.
         self.record(Entry::Event("the share ended"), &supervisor)
             .await;
@@ -376,7 +455,7 @@ impl Link {
             recorder.finish().await;
         }
         self.conn.close().await;
-        served
+        served.unwrap_or(Ok(()))
     }
 
     async fn serve(
@@ -394,6 +473,7 @@ impl Link {
                         break;
                     }
                 },
+                Some(message) = page_out(&mut self.page) => self.conn.send(&message).await?,
                 incoming = self.conn.recv() => match incoming {
                     Some(message) => {
                         self.on_relay(message, events_tx, sink, supervisor).await?;
@@ -523,7 +603,7 @@ impl Link {
                 input,
                 guest,
             } => {
-                let asks = recorded_request(&guests::who(guest.as_ref()), request_id, &input);
+                let asks = events::request(&guests::who(guest.as_ref()), request_id, &input);
                 self.record(Entry::Event(&asks), supervisor).await;
                 if !sink.accepts(&input) {
                     return self
@@ -607,7 +687,53 @@ impl Link {
             RelayMessage::Error { message } => {
                 supervisor.note(format!("relay says: {}", printable(&message, 200)));
             },
-            RelayMessage::Opened { .. } => {},
+            RelayMessage::PagePresence { open } => {
+                if let Some((page, _)) = &self.page {
+                    page.set_open(open);
+                }
+            },
+            RelayMessage::PageAnswer { id, allow } => {
+                let question = self
+                    .page
+                    .as_ref()
+                    .and_then(|(page, _)| page.answered(id, allow));
+                if let Some(question) = question {
+                    let text = events::page_answer(allow, &question);
+                    self.record(Entry::Event(&text), supervisor).await;
+                }
+            },
+            RelayMessage::PageSeen { id } => {
+                if let Some((page, _)) = &self.page {
+                    page.seen(id);
+                }
+            },
+            RelayMessage::PageCommand { command } if self.page.is_some() => {
+                // Recorded as the page's, not the terminal's: the person
+                // with the host link, or the relay, sent it.
+                self.record(Entry::Event(&events::page_command(&command)), supervisor)
+                    .await;
+                let event = match command {
+                    // Bypass lets guest input through unasked: only a
+                    // surface on this machine may grant it, never a link
+                    // that could leak.
+                    PageCommand::SetMode { mode: Mode::Bypass } => {
+                        self.note(BYPASS_NOT_FROM_PAGE, supervisor).await;
+                        return Ok(());
+                    },
+                    PageCommand::SetMode { mode } => Event::SetMode(mode),
+                    PageCommand::Kick { guest } => {
+                        supervisor.note(format!(
+                            "guest {} removed from the host page",
+                            printable(&guest, 32)
+                        ));
+                        Event::Kick(guest)
+                    },
+                    PageCommand::Lock { locked } => Event::Lock(locked),
+                };
+                // Stop is not among them, so the share goes on.
+                self.on_event(event, events_tx, supervisor).await?;
+            },
+            RelayMessage::PageCommand { .. } | RelayMessage::Opened { .. } => {},
         }
         Ok(())
     }
@@ -634,26 +760,31 @@ impl Link {
         if self.recorder.is_none() {
             return;
         }
-        let outcome = serde_json::to_value(outcome)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        let text = format!("request {request_id}: {outcome}");
+        let text = events::outcome(request_id, outcome);
         self.record(Entry::Event(&text), supervisor).await;
     }
 }
 
-/// A guest request as the recording keeps it, escaped, and marked like
-/// the person's question when it looks like a prompt injection: whoever
-/// replays it later is warned too.
-fn recorded_request(who: &str, request_id: u64, input: &Input) -> String {
-    let asks = format!(
-        "{who} request {request_id}: {}",
-        printable(&what(input), REVIEW_LIMIT)
-    );
-    match tma_protocol::injection::warning(&input.injection_flags()) {
-        Some(warning) => format!("WARNING {warning}: {asks}"),
-        None => asks,
+/// When `close_by` says, else never.
+async fn deadline(close_by: Option<oneshot::Receiver<Instant>>) {
+    match close_by {
+        Some(close_by) => match close_by.await {
+            Ok(at) => tokio::time::sleep_until(at).await,
+            Err(_) => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
+}
+
+/// Why the host page's request for bypass did nothing.
+const BYPASS_NOT_FROM_PAGE: &str =
+    "the host page cannot choose bypass: choose it in your terminal (Ctrl-] m or the approve pane)";
+
+/// The next message the host page sends the relay; never, without a page.
+async fn page_out(page: &mut Option<(Page, mpsc::Receiver<HostMessage>)>) -> Option<HostMessage> {
+    match page {
+        Some((_, out)) => out.recv().await,
+        None => std::future::pending().await,
     }
 }
 
