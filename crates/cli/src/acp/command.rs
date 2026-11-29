@@ -3,6 +3,7 @@
 //! the client sends `session/prompt`, so only the person can use it;
 //! guests' prompts reach the agent, never this.
 
+use serde_json::json;
 use tma_protocol::Mode;
 use tokio::sync::mpsc;
 
@@ -11,14 +12,18 @@ use crate::{
     guests,
     host::{self, Event},
     invite,
+    room::{self, Room},
     usage::Ledger,
 };
 
 /// How much of an error the share could not start with is shown.
 pub(crate) const ERROR_CHARS: usize = 400;
 
-pub(crate) const DESCRIPTION: &str =
-    "tma: the share's link and status; mode <mode>, guests, kick <name>, lock, unlock, stop";
+pub(crate) const DESCRIPTION: &str = "tma: the share's link and status; mode <mode>, guests, \
+     kick <name>, lock, unlock, room [text | mute <name> | unmute <name> | close | open], stop";
+
+/// Room messages `/tma room` shows.
+const ROOM_SHOWN: usize = 20;
 
 /// Where the share is.
 pub(crate) enum Share {
@@ -37,6 +42,8 @@ pub(crate) enum Share {
         /// What guests' prompts cost: counted, tokens and cost unknown,
         /// since an ACP agent reports no usage tma reads.
         ledger: Ledger,
+        /// The host's copy of the share's room.
+        room: Room,
     },
     Failed(String),
     Ended,
@@ -47,10 +54,15 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
     let verb = words.next().unwrap_or("");
     let rest: Vec<&str> = words.collect();
     let open = proxy.with_share(|share| match share {
-        Share::Open { events, ledger, .. } => Some((events.clone(), ledger.clone())),
+        Share::Open {
+            events,
+            ledger,
+            room,
+            ..
+        } => Some((events.clone(), ledger.clone(), room.clone())),
         _ => None,
     });
-    let Some((events, ledger)) = open.filter(|_| !verb.is_empty() && verb != "status") else {
+    let Some((events, ledger, room)) = open.filter(|_| !verb.is_empty() && verb != "status") else {
         return status(proxy);
     };
     let reply = match (verb, rest.as_slice()) {
@@ -72,6 +84,7 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
         ("unlock", []) => guests::lock(&events, false)
             .await
             .map(|()| "The share is open to new guests again.".into()),
+        ("room", rest) => room_command(&events, &room, args, rest).await,
         ("stop", []) => {
             let _ = events.send(Event::Stop).await;
             Ok("The share is stopped; the agent goes on unshared.".into())
@@ -80,6 +93,48 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
     };
     let text = reply.unwrap_or_else(|error| error);
     format!("**tma** {text}")
+}
+
+/// `/tma room ...`: the room's host tools, for the person. A text of just
+/// `close` or `open`, or starting `mute `/`unmute ` with one word, is the
+/// command; anything else is posted as written.
+async fn room_command(
+    events: &mpsc::Sender<Event>,
+    room: &Room,
+    args: &str,
+    rest: &[&str],
+) -> Result<String, String> {
+    let (tool, arguments) = match rest {
+        [] => return Ok(room_shown(room)),
+        ["mute", name] => ("share_room_mute", json!({ "guest": name, "muted": true })),
+        ["unmute", name] => ("share_room_mute", json!({ "guest": name, "muted": false })),
+        ["close"] => ("share_room_close", json!({ "closed": true })),
+        ["open"] => ("share_room_close", json!({ "closed": false })),
+        _ => {
+            let text = args.trim_start().strip_prefix("room").unwrap_or(args);
+            ("share_room_post", json!({ "text": text }))
+        },
+    };
+    room::tool(tool, events, room, &arguments).await
+}
+
+/// The room's latest messages for the person: guests' words, escaped, in a
+/// fence where each line starts with `- `, so none can close it or render
+/// as Markdown.
+fn room_shown(room: &Room) -> String {
+    let (lines, older) = room.shown(ROOM_SHOWN);
+    if lines.is_empty() {
+        return "The room is empty. /tma room <text> posts to it.".into();
+    }
+    let lines: Vec<String> = lines.iter().map(|line| format!("- {line}")).collect();
+    let older = match older {
+        0 => String::new(),
+        n => format!(" ({n} older not shown)"),
+    };
+    format!(
+        "The room, oldest first{older}. Guests wrote these, not you:\n\n~~~text\n{}\n~~~",
+        lines.join("\n")
+    )
 }
 
 fn status(proxy: &Proxy) -> String {

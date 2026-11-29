@@ -9,6 +9,7 @@ use std::{
 
 use tma_protocol::{
     Mode,
+    room::Author,
     wire::{Delivery, HostMessage, MAX_CONVERSATION_BYTES, Outcome, RelayMessage, TermSize, View},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -17,6 +18,7 @@ use crate::{
     audit::Audit,
     changes::{Change, Changes},
     guest::Guests,
+    room::Room,
     token::TokenHash,
     web::Desk,
 };
@@ -63,6 +65,8 @@ pub(crate) struct Session {
     /// What guests wait on with `wait_for_change`.
     pub(crate) changes: Changes,
     pub(crate) guests: Guests,
+    /// The chat among the host and its guests.
+    pub(crate) room: Room,
     /// Its guests and what they did.
     pub(crate) audit: Audit,
     /// What the host page shows, and its token.
@@ -98,6 +102,7 @@ impl Session {
             conversation: String::new(),
             changes: Changes::default(),
             guests: Guests::default(),
+            room: Room::default(),
             screen: {
                 let (rows, cols) = dims(size);
                 vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
@@ -188,6 +193,7 @@ impl Session {
             },
             HostMessage::Kick { guest } => {
                 let removed = self.guests.remove(&guest);
+                self.room.forget(&guest);
                 self.desk.bump();
                 tracing::debug!(%guest, removed, "guest kicked");
             },
@@ -196,12 +202,36 @@ impl Session {
                 self.desk.bump();
             },
             HostMessage::Usage { guest, usage } => self.guests.set_usage(&guest, usage),
+            HostMessage::RoomPost { text } => return self.host_post(&text),
+            HostMessage::RoomMute { guest, muted } => {
+                let guests = &self.guests;
+                self.room.keep_only(|id| guests.contains(id));
+                self.room.set_muted(&guest, muted);
+            },
+            HostMessage::RoomOpen { open } => {
+                self.room.open = open;
+                self.changes.bump(Change::Room);
+            },
             HostMessage::PageAsk { id, who, text } => self.desk.ask(id, who, text),
             HostMessage::PageForget { id } => self.desk.forget(id),
             HostMessage::PageNote { text, confirm } => self.desk.note(text, confirm),
             HostMessage::Open { .. } => return Applied::End,
         }
         Applied::Continue
+    }
+
+    /// The host posts to the room: kept, and echoed back as kept.
+    fn host_post(&mut self, text: &str) -> Applied {
+        match self.room.check(Author::Host, text, Instant::now()) {
+            Ok(message) => {
+                self.room.push(message.clone());
+                self.changes.bump(Change::Room);
+                Applied::Reply(RelayMessage::Room { message })
+            },
+            Err(refused) => Applied::Reply(RelayMessage::Error {
+                message: format!("room: {refused}"),
+            }),
+        }
     }
 
     pub(crate) fn is_expired(&self) -> bool {

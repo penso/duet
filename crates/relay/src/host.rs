@@ -205,15 +205,35 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
                 Some(Ok(Message::Binary(bytes))) => lock(&session).output(&bytes),
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(message) => {
-                        let applied = lock(&session).apply(message);
+                        // Messages queued before the reply (a guest's room
+                        // post the relay already took) go first, in order,
+                        // as they do over the tunnel: a guest list then
+                        // confirms everything before it, and a room echo
+                        // never overtakes an earlier post. Taken under the
+                        // session lock, so nothing queued after is.
+                        let (applied, before) = {
+                            let mut guard = lock(&session);
+                            let applied = guard.apply(message);
+                            let mut before = Vec::new();
+                            if matches!(applied, Applied::Reply(_)) {
+                                while let Ok(queued) = from_guests.try_recv() {
+                                    before.push(queued);
+                                }
+                            }
+                            (applied, before)
+                        };
+                        let mut sent = true;
+                        for queued in &before {
+                            sent = sent && send(&mut socket, queued).await;
+                        }
                         match applied {
-                            Applied::Continue => {},
-                            Applied::Reply(reply) => {
+                            Applied::Continue if sent => {},
+                            Applied::Reply(reply) if sent => {
                                 if !send(&mut socket, &reply).await {
                                     break;
                                 }
                             },
-                            Applied::End => break,
+                            _ => break,
                         }
                     },
                     // A newer host's message: ignore it rather than end the share.

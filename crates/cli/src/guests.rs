@@ -208,7 +208,7 @@ pub(crate) async fn lock(events: &mpsc::Sender<Event>, locked: bool) -> Result<(
 /// Wait until the relay has applied what the link sent it so far: it
 /// handles host messages in order, so its answer to a guest list comes
 /// after. A tool must not report a kick or a lock the relay has not made.
-async fn applied(events: &mpsc::Sender<Event>) -> Result<(), String> {
+pub(crate) async fn applied(events: &mpsc::Sender<Event>) -> Result<(), String> {
     list(events).await.map(drop)
 }
 

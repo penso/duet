@@ -36,6 +36,7 @@ use crate::{
     guests::{self, Kicked},
     page::Page,
     reviews::{self, ReviewLog},
+    room::Room,
     sink::Sink,
     surface::{Asked, Request, Supervisor, Surface},
     usage::{self, Form, Ledger},
@@ -70,11 +71,26 @@ pub(crate) struct Question {
 pub(crate) struct Note {
     pub(crate) text: String,
     pub(crate) shown: Option<oneshot::Sender<bool>>,
+    /// Guests or the relay caused it (a room post, a join, an audit line),
+    /// rather than the person or tma: the `tma share` bar queues these, so
+    /// a flood of them never holds back the person's own notes.
+    pub(crate) from_guest: bool,
 }
 
 impl Note {
     pub(crate) fn plain(text: String) -> Self {
-        Self { text, shown: None }
+        Self {
+            text,
+            shown: None,
+            from_guest: false,
+        }
+    }
+
+    pub(crate) fn from_guest(text: String) -> Self {
+        Self {
+            from_guest: true,
+            ..Self::plain(text)
+        }
     }
 }
 
@@ -118,6 +134,15 @@ pub(crate) enum Event {
         usage: GuestUsage,
         note: String,
     },
+    /// Post to the room as the host, text already checked.
+    RoomPost(String),
+    /// Stop a guest, by id, posting to the room, or let it again.
+    RoomMute {
+        guest: String,
+        muted: bool,
+    },
+    /// Open the room to guests' posts, or close it.
+    RoomOpen(bool),
     /// Deliver a review note the host chose to forward, once the person
     /// says yes: always asked.
     Forward {
@@ -154,6 +179,8 @@ pub(crate) struct Link {
     page: Option<(Page, mpsc::Receiver<HostMessage>)>,
     /// What guests did, as the relay reports it.
     pub(crate) audit: AuditLog,
+    /// The chat among the host and its guests.
+    pub(crate) room: Room,
     mode: Mode,
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
@@ -253,6 +280,7 @@ pub(crate) async fn open(
                 kicked: Kicked::default(),
                 idle: None,
                 audit: AuditLog::default(),
+                room: Room::default(),
             });
         },
     };
@@ -291,6 +319,7 @@ pub(crate) async fn open(
         host_link: host_path.as_ref().map(|path| format!("{relay}{path}")),
         page: host_path.map(|_| Page::new()),
         audit: AuditLog::default(),
+        room: Room::default(),
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
@@ -431,55 +460,6 @@ impl Link {
         Ok(())
     }
 
-    /// Tell the relay what guests' prompts cost so far, for their own
-    /// `session_info`, and the supervisor when one reaches its cap.
-    async fn report_usage(
-        &mut self,
-        ledger: &Ledger,
-        supervisor: &Supervisor,
-    ) -> anyhow::Result<()> {
-        for change in ledger.take_changes() {
-            self.conn
-                .send(&HostMessage::Usage {
-                    guest: change.guest,
-                    usage: change.usage,
-                })
-                .await?;
-            if change.lost {
-                supervisor.note(format!(
-                    "tma could not find the turn of a prompt from {}: what its prompts spend is \
-                     unknown from now on, and a cap refuses it",
-                    change.who
-                ));
-            }
-            if change.reached {
-                supervisor.note(format!(
-                    "{} reached its cap ({}): its prompts are refused from now on",
-                    change.who,
-                    change.usage.describe()
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuse input from a guest past its cap. The relay hears its usage
-    /// first, so it tells the guest why; the supervisor is told too.
-    async fn refuse_for_cap(
-        &mut self,
-        request_id: u64,
-        guest: Option<String>,
-        usage: GuestUsage,
-        note: String,
-        supervisor: &Supervisor,
-    ) -> anyhow::Result<()> {
-        if let Some(guest) = guest {
-            self.conn.send(&HostMessage::Usage { guest, usage }).await?;
-        }
-        supervisor.note(note);
-        self.done(request_id, Outcome::NotAllowed).await
-    }
-
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
         self.mode = mode;
         self.conn.send(&HostMessage::SetMode { mode }).await?;
@@ -575,6 +555,26 @@ impl Link {
                 self.refuse_for_cap(request_id, guest, usage, note, supervisor)
                     .await?;
             },
+            Event::RoomPost(text) => self.conn.send(&HostMessage::RoomPost { text }).await?,
+            Event::RoomMute { guest, muted } => {
+                let note = format!(
+                    "{} {} in the room",
+                    escaped(&guest),
+                    if muted { "muted" } else { "unmuted" }
+                );
+                self.conn
+                    .send(&HostMessage::RoomMute { guest, muted })
+                    .await?;
+                supervisor.note(note);
+            },
+            Event::RoomOpen(open) => {
+                self.conn.send(&HostMessage::RoomOpen { open }).await?;
+                supervisor.note(if open {
+                    "the room is open to guests' posts"
+                } else {
+                    "the room is closed: guests can read it, not post"
+                });
+            },
             Event::Stop => return Ok(false),
         }
         Ok(true)
@@ -649,14 +649,16 @@ impl Link {
             },
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
-                supervisor.note(format!("{who} says: {}", printable(&text, 200)));
+                supervisor.guest_note(format!("{who} says: {}", printable(&text, 200)));
             },
             RelayMessage::Review { review, guest } => {
                 // Only a share that asked for reviewers takes their notes.
                 if self.review_link.is_none() {
                     tracing::debug!("review note on a share without reviewers, dropped");
                 } else if let Some(line) = self.reviews.push(guest.as_ref(), review) {
-                    supervisor.note(line);
+                    // A reviewer's note queues like any guest's, so notes
+                    // never hide each other or hold back the person's.
+                    supervisor.guest_note(line);
                 }
             },
             RelayMessage::GuestChanged { guest, change } => {
@@ -664,16 +666,9 @@ impl Link {
                 let what = match change {
                     GuestChange::Joined => "joined".to_owned(),
                     GuestChange::Renamed => "renamed itself".to_owned(),
-                    GuestChange::Left => match ledger.describe(&guest.id) {
-                        Some(usage) if ledger.at_cap(&guest.id) => format!(
-                            "left at its cap ({usage}); it can rejoin as a new guest with a new \
-                             budget until you lock the share"
-                        ),
-                        Some(usage) => format!("left ({usage})"),
-                        None => "left".to_owned(),
-                    },
+                    GuestChange::Left => costs::left(ledger, &guest.id),
                 };
-                supervisor.note(format!("{who} {what}"));
+                supervisor.guest_note(format!("{who} {what}"));
             },
             RelayMessage::Guests { guests } => {
                 if let Some(reply) = self.lists.pop_front() {
@@ -682,11 +677,16 @@ impl Link {
             },
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
-                    supervisor.note(note);
+                    supervisor.guest_note(note);
+                }
+            },
+            RelayMessage::Room { message } => {
+                if let Some(note) = self.room.receive(message) {
+                    supervisor.guest_note(note);
                 }
             },
             RelayMessage::Error { message } => {
-                supervisor.note(format!("relay says: {}", printable(&message, 200)));
+                supervisor.guest_note(format!("relay says: {}", printable(&message, 200)));
             },
             RelayMessage::PagePresence { open } => {
                 if let Some((page, _)) = &self.page {
@@ -899,24 +899,6 @@ impl Route {
         self.answer(request_id, outcome, Delivery::Session).await;
     }
 
-    /// Refused for its cap: the link tells the relay the
-    /// guest's usage, then refuses, and notes it.
-    async fn refuse_for_cap(
-        &self,
-        request_id: u64,
-        guest: Option<Guest>,
-        usage: GuestUsage,
-        note: String,
-    ) {
-        let refused = Event::CapRefused {
-            request_id,
-            guest: guest.map(|guest| guest.id),
-            usage,
-            note,
-        };
-        let _ = self.events.send(refused).await;
-    }
-
     async fn answer(&self, request_id: u64, outcome: Outcome, delivery: Delivery) {
         let _ = self
             .events
@@ -990,5 +972,6 @@ fn websocket_url(relay: &str) -> anyhow::Result<String> {
     Ok(format!("{rest}{HOST_PATH}"))
 }
 
+mod costs;
 #[cfg(test)]
 pub(crate) mod tests;

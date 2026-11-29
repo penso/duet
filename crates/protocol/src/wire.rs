@@ -9,6 +9,7 @@ use crate::{
     Input, Mode,
     guest::{Guest, GuestStatus},
     review::Review,
+    room::RoomMessage,
     usage::GuestUsage,
 };
 
@@ -101,6 +102,22 @@ pub enum HostMessage {
     Usage {
         guest: String,
         usage: GuestUsage,
+    },
+    /// Post to the room as the host. The relay answers
+    /// [`RelayMessage::Room`] with the message as kept.
+    RoomPost {
+        text: String,
+    },
+    /// Stop one guest posting to the room, by [`Guest::id`], or let it
+    /// post again.
+    RoomMute {
+        guest: String,
+        muted: bool,
+    },
+    /// Open the room to guests' posts, or close it. The host can still
+    /// post, and everyone can still read.
+    RoomOpen {
+        open: bool,
     },
     /// Show a guest request on the host page, with Allow and Deny. `who`
     /// and `text` are already escaped, and `text` is the whole request.
@@ -246,6 +263,12 @@ pub enum RelayMessage {
     Audit {
         entry: AuditEntry,
     },
+    /// A message posted to the room, by a guest or by the host. Never
+    /// input: the host shows it and keeps it, and its agent reads it only
+    /// by asking. Hosts that predate rooms ignore it.
+    Room {
+        message: RoomMessage,
+    },
     /// Whether a host page is open and visible somewhere, so it can show
     /// and ask. Sent when that changes.
     PagePresence {
@@ -323,6 +346,8 @@ pub enum GuestTool {
     RequestMode,
     SendMessage,
     SetName,
+    RoomPost,
+    RoomRead,
     PostReview,
 }
 
@@ -395,6 +420,41 @@ mod tests {
         let json = serde_json::to_string(&usage)?;
         assert!(json.contains(r#""type":"usage""#), "{json}");
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, usage);
+        Ok(())
+    }
+
+    #[test]
+    fn room_messages_are_tagged_json() -> Result<(), serde_json::Error> {
+        for message in [
+            HostMessage::RoomPost { text: "hi".into() },
+            HostMessage::RoomMute {
+                guest: "g2".into(),
+                muted: true,
+            },
+            HostMessage::RoomOpen { open: false },
+        ] {
+            let json = serde_json::to_string(&message)?;
+            assert!(json.contains(r#""type":"room_"#), "{json}");
+            assert_eq!(serde_json::from_str::<HostMessage>(&json)?, message);
+        }
+        let posted = RelayMessage::Room {
+            message: RoomMessage {
+                id: 1,
+                secs: 3,
+                author: crate::room::Author::Host,
+                text: "hi".into(),
+            },
+        };
+        let json = serde_json::to_string(&posted)?;
+        assert!(
+            json.starts_with(r#"{"type":"room","message":{"id":1"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<RelayMessage>(&json)?, posted);
+        assert_eq!(
+            serde_json::to_string(&GuestTool::RoomPost)?,
+            r#""room_post""#
+        );
         Ok(())
     }
 

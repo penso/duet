@@ -7,7 +7,8 @@
  * child and is its MCP client:
  *
  * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer]`,
- *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit|reviews|forward <n>`, and the same
+ *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit|reviews|forward <n>`,
+ *   `/tma room [text | mute <guest> | unmute <guest> | close | open]`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
  *   tma as it changes (no reasoning);
@@ -68,7 +69,7 @@ function guestPrompt(text: string): { name: string; text: string } | undefined {
 }
 
 const MODES = ["read-only", "ask", "auto", "bypass"];
-const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit", "reviews", "forward"];
+const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit", "room", "reviews", "forward"];
 
 type Json = any;
 
@@ -426,16 +427,30 @@ export default function (pi: ExtensionAPI) {
 				return { name: "share_lock", args: { locked: true } };
 			case "unlock":
 				return { name: "share_lock", args: { locked: false } };
+			case "room": {
+				// The text keeps its own spacing: everything after `room`.
+				const text = args.trim().slice(command.length).trim();
+				const [sub = "", ...who] = rest;
+				if (sub === "mute" || sub === "unmute") {
+					return who.length
+						? { name: "share_room_mute", args: { guest: who.join(" "), muted: sub === "mute" } }
+						: `say which guest: /tma room ${sub} <name or id>`;
+				}
+				if (rest.length === 1 && (sub === "close" || sub === "open")) {
+					return { name: "share_room_close", args: { closed: sub === "close" } };
+				}
+				return text ? { name: "share_room_post", args: { text } } : { name: "share_room_read", args: {} };
+			}
 			default:
 				return "";
 		}
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] | status | stop | guests | kick <guest> | lock | unlock | audit | reviews | forward <n>";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] | status | stop | guests | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n>";
 
 	pi.registerCommand("tma", {
-		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit, reviews",
+		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit, room, reviews",
 		getArgumentCompletions: (prefix: string) => {
 			const items = COMMANDS.filter((c) => c.startsWith(prefix)).map((c) => ({ value: c, label: c }));
 			return items.length ? items : null;
