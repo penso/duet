@@ -18,7 +18,9 @@ concurrency:
 # The repository variable TMA_RUNNER, a JSON list of runner labels such as
 # ["self-hosted","tma"], moves every job to the self-hosted runners with
 # those labels, with one test and one install.sh job rather than one per OS.
-# Unset, the jobs run on GitHub's hosted Linux and macOS runners.
+# Only pushes and pull requests from branches of this repository go there:
+# a fork's code never runs on those machines. Unset, or for a fork, the jobs
+# run on GitHub's hosted Linux and macOS runners.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -26,7 +28,7 @@ env:
 jobs:
   lint:
     name: fmt and clippy
-    runs-on: ${{ vars.TMA_RUNNER && fromJSON(vars.TMA_RUNNER) || 'ubuntu-latest' }}
+    runs-on: ${{ (vars.TMA_RUNNER && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.TMA_RUNNER) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(vars.TMA_RUNNER && '["self-hosted"]' || '["ubuntu-latest","macos-latest"]') }}
+        os: ${{ fromJSON((vars.TMA_RUNNER && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os == 'self-hosted' && fromJSON(vars.TMA_RUNNER) || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(vars.TMA_RUNNER && '["self-hosted"]' || '["ubuntu-latest","macos-latest"]') }}
+        os: ${{ fromJSON((vars.TMA_RUNNER && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os == 'self-hosted' && fromJSON(vars.TMA_RUNNER) || matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
