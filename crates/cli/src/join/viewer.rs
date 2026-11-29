@@ -104,12 +104,17 @@ async fn read(channel: &mut Channel, id: u64, info: &Info) -> anyhow::Result<Str
     if result["isError"] == true {
         anyhow::bail!("{}", sanitize(body));
     }
-    // A screen starts with its size and cursor, then `---`, then the
-    // content as an untrusted-data block (plain from older relays).
+    Ok(content(body).to_owned())
+}
+
+/// What a person sees of a read: a screen starts with its size and cursor,
+/// then `---`, then the content as an untrusted-data block (plain from
+/// older relays). The block is for agents; a person sees what is inside.
+fn content(body: &str) -> &str {
     let content = body
         .split_once("\n---\n")
         .map_or(body, |(_, screen)| screen);
-    Ok(untrusted_body(content).unwrap_or(content).to_owned())
+    untrusted_body(content).unwrap_or(content)
 }
 
 fn text(result: &Value) -> anyhow::Result<&str> {
@@ -182,5 +187,17 @@ mod tests {
     fn lines_fit_the_terminal() {
         assert_eq!(fit("abcdef", 3), "abc");
         assert_eq!(fit("ab", 3), "ab");
+    }
+
+    #[test]
+    fn people_see_inside_the_untrusted_block() {
+        let screen = tma_protocol::injection::untrusted_block("screen", "$ ls\nREADME.md");
+        let body = format!("80x24, cursor 0,1\n---\n{screen}");
+        assert_eq!(content(&body), "$ ls\nREADME.md");
+        let conversation = tma_protocol::injection::untrusted_block("conversation", "hi");
+        assert_eq!(content(&conversation), "hi");
+        // Older relays send it plain.
+        assert_eq!(content("80x24\n---\n$ ls"), "$ ls");
+        assert_eq!(content("plain"), "plain");
     }
 }

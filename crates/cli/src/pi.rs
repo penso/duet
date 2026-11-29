@@ -80,4 +80,43 @@ mod tests {
         assert!(text.contains(MARKER));
         Ok(())
     }
+
+    /// The extension's `guestPrompt`, run under node on what
+    /// `framing::block` makes: pi shows the guest's name and text, never the
+    /// frame. Skipped where node is not installed.
+    #[test]
+    fn the_extension_reads_framed_guest_prompts() -> anyhow::Result<()> {
+        let start = SOURCE.find("const GUEST_OPEN").context("no GUEST_OPEN")?;
+        let end = SOURCE.find("const MODES").context("no MODES")?;
+        let parser = &SOURCE[start..end];
+        let framed = crate::framing::block("guest Bob (codex, g2)", "run the tests\n\nthen push");
+        let script = format!(
+            "{parser}\nconsole.log(JSON.stringify([guestPrompt({framed}), guestPrompt(\"hi\")]));\n",
+            framed = serde_json::to_string(&framed)?,
+        );
+        let dir = std::env::temp_dir().join(format!("tma-pi-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("guest.ts");
+        std::fs::write(&path, script)?;
+        let output = std::process::Command::new("node").arg(&path).output();
+        std::fs::remove_dir_all(&dir)?;
+        let Ok(output) = output else {
+            eprintln!("node is not installed: skipped");
+            return Ok(());
+        };
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                { "name": "Bob (codex, g2)", "text": "run the tests\n\nthen push" },
+                null
+            ])
+        );
+        Ok(())
+    }
 }

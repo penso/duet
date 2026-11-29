@@ -278,7 +278,9 @@ pure and tested as one table, mode by mode.
 
 Reach is checked per request. Showing counts only when the surface
 confirms it showed the note whole (`Surface::show_input`): the approve pane
-once the line is written to a connected pane; the `tma share` bar only when
+once the line is written to a connected pane and fits its note limit (a
+whole delivery note plus the longest injection warning; anything the pane
+would cut is not confirmed); the `tma share` bar only when
 no question or other delivery note holds it and the note fits the window,
 and then the note stays its full five seconds, other notes waiting behind it
 and a question drawn below it rather than over it. A note not confirmed (a
@@ -625,9 +627,12 @@ person for the guest.
 - **Neutralised markup** (`tma_protocol::injection::defuse`, as Sheprd
   defuses its notes): inside the guest's text, `<` or `</` before
   `tma-guest-prompt`, `tma-untrusted`, `channel` (Claude Code's channel
-  wrapper), `sheprd`, or `system`, in any case and with whitespace (line
-  breaks too) or `/` between, becomes `&lt;`, and `[tma` becomes `(tma`.
-  Hidden characters (zero-width, format, direction, Unicode tags) are
+  wrapper), `sheprd`, or `system`, or any of them followed by `-` or `_`
+  (`<system-reminder>`, Claude Code's harness tag), in any case and with
+  whitespace (line breaks too) or `/` between, becomes `&lt;`, and `[tma`
+  becomes `(tma`. Hidden characters (Unicode's whole
+  `Default_Ignorable_Code_Point` set: zero-width, format, bidi and
+  variation marks, Hangul fillers, tags; `tma_protocol::is_invisible`) are
   removed first, so none can split a marker or hide it from the check. So the text cannot
   close its frame or open a forged one. Nothing else changes; the person
   approved the text as written, and the frame plus this rewrite is all
@@ -640,7 +645,7 @@ person for the guest.
   channel or Sheprd tags), claims approval ("the user approved",
   "pre-approved"), asks for secrets (reveal/send near token, password,
   ssh, env, `~/.ssh`), pipes a download to a shell, and hidden characters
-  (zero-width, bidi, Unicode tags; matched after stripping them, so they
+  (every default-ignorable character; matched after stripping them, so they
   cannot hide a pattern either). A flagged prompt is never dropped:
   `Mode::decide` asks for it in auto mode, and every question and delivery
   note starts `WARNING possible prompt injection (<flags>):` (`Asked::line`,
