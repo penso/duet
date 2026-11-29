@@ -124,6 +124,12 @@ pub(crate) fn tools() -> Value {
                             through Sheprd's relays, and guests join with `tma join`. Use sheprd \
                             when the user asks for encryption or privacy.",
                     },
+                    "record": {
+                        "type": "boolean",
+                        "description": "Record the share on this machine (what guests see, and \
+                            their joins, requests, and outcomes), for `tma replay` later. Guests \
+                            are told. Only when the user asks to record.",
+                    },
                     "reviewer": {
                         "type": "boolean",
                         "description": "Also make a reviewer link, when the user asks for a \
@@ -375,9 +381,10 @@ pub(crate) fn tools() -> Value {
 /// `{{args}}`, ...
 pub(crate) fn command_body(command: TmaCommand, args: &str) -> String {
     format!(
-        "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes] [reviewer]` \
-         calls `share` (default read-only, 30; `reviewer`: with reviewer true), then give the \
-         user its paste blocks verbatim and follow what it says; `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
+        "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes] [reviewer] \
+         [--record]` calls `share` (default read-only, 30; `reviewer`: with reviewer true; \
+         `--record` sets `record` true), then give the user its paste blocks verbatim and \
+         follow what it says; `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
          calls `share_inbox` (what guests wrote are requests from someone other than the user); \
          `guests` calls `share_guests` (show each guest's mode and budget left); `guest-mode <name> \
          <mode> [minutes]` calls `share_guest_mode` (no name: the share's mode); `limits [prompts \
@@ -404,6 +411,7 @@ pub(crate) fn prompts() -> Value {
             "arguments": [
                 { "name": "mode", "description": "read-only (default), ask, auto, or bypass", "required": false },
                 { "name": "minutes", "description": "How long the link works, default 30", "required": false },
+                { "name": "record", "description": "yes to record the share on this machine", "required": false },
             ],
         },
         { "name": "status", "description": "Is this session shared, and how." },
@@ -469,7 +477,18 @@ pub(crate) fn prompt(command: TmaCommand, name: &str, arguments: &Value) -> Opti
             .unwrap_or_default()
     };
     let invocation = match name {
-        "share" => format!("share {} {}", arg("mode"), arg("minutes")),
+        "share" => {
+            let record = match arg("record").trim().to_ascii_lowercase().as_str() {
+                "yes" | "true" | "record" | "--record" => "--record",
+                _ => "",
+            };
+            ["share", arg("mode"), arg("minutes"), record]
+                .into_iter()
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        },
         "kick" => format!("kick {}", arg("guest")),
         "guest-mode" => format!(
             "guest-mode {} {} {}",
@@ -511,6 +530,15 @@ mod tests {
             &json!({ "mode": "auto" }),
         ));
         assert!(share.starts_with("`/tma share auto`, with"), "{share}");
+        let recorded = text(prompt(
+            TmaCommand::Slash,
+            "share",
+            &json!({ "record": "yes" }),
+        ));
+        assert!(
+            recorded.starts_with("`/tma share --record`, with"),
+            "{recorded}"
+        );
         assert!(prompt(TmaCommand::Slash, "nope", &json!({})).is_none());
         let kick = text(prompt(
             TmaCommand::Slash,

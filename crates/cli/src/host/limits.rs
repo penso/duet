@@ -14,8 +14,16 @@ use super::{Event, Link};
 use crate::{guests, rights, surface::Supervisor};
 
 impl Link {
-    /// Refuse on one of the host's own limits or rules, saying which.
-    pub(super) async fn refuse(&mut self, request_id: u64, refusal: Refusal) -> anyhow::Result<()> {
+    /// Refuse on one of the host's own limits or rules, saying which, and
+    /// record the outcome as every other answer is (`record_outcome`).
+    pub(super) async fn refuse(
+        &mut self,
+        request_id: u64,
+        refusal: Refusal,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        self.record_outcome(request_id, Outcome::NotAllowed, supervisor)
+            .await;
         self.conn
             .send(&HostMessage::Done {
                 request_id,
@@ -35,12 +43,13 @@ impl Link {
         refusal: Refusal,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
-        supervisor.note(format!(
+        let text = format!(
             "refused {}'s input: {}",
             guests::who(guest),
             rights::describe_refusal(&refusal)
-        ));
-        self.refuse(request_id, refusal).await
+        );
+        self.guest_note(text, supervisor).await;
+        self.refuse(request_id, refusal, supervisor).await
     }
 
     /// A guest went over its requests a minute: refused, and the person
@@ -53,29 +62,31 @@ impl Link {
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
         if over.tell_host {
-            supervisor.note(format!(
+            let text = format!(
                 "refusing {}'s requests for now: over {}",
                 guests::who(guest),
                 rights::describe_refusal(&over.refusal)
-            ));
+            );
+            self.guest_note(text, supervisor).await;
         }
-        self.refuse(request_id, over.refusal).await
+        self.refuse(request_id, over.refusal, supervisor).await
     }
 
     /// A reviewer went over its requests a minute: its note is dropped
     /// (a note has no answer to refuse), and the person told once a minute.
-    pub(super) fn review_over_rate(
-        &self,
+    pub(super) async fn review_over_rate(
+        &mut self,
         guest: Option<&Guest>,
         over: &rights::Over,
         supervisor: &Supervisor,
     ) {
         if over.tell_host {
-            supervisor.note(format!(
+            let text = format!(
                 "dropping {}'s review notes for now: over {}",
                 guests::who(guest),
                 rights::describe_refusal(&over.refusal)
-            ));
+            );
+            self.guest_note(text, supervisor).await;
         }
     }
 
@@ -97,7 +108,11 @@ impl Link {
                 .send(&HostMessage::GuestMode { guest, mode: None })
                 .await?;
             let share = self.rights.share_mode();
-            supervisor.note(format!("{who} is back to the share's mode, {share}"));
+            self.note(
+                format!("{who} is back to the share's mode, {share}"),
+                supervisor,
+            )
+            .await;
             return Ok(());
         };
         let lease = self.rights.grant(&guest, mode, lasting, Instant::now());
@@ -111,7 +126,11 @@ impl Link {
             Some(lasting) => format!(" for {} min", lasting.as_secs().div_ceil(60)),
             None => String::new(),
         };
-        supervisor.note(format!("{who} now has mode {mode} of its own{until}"));
+        self.note(
+            format!("{who} now has mode {mode} of its own{until}"),
+            supervisor,
+        )
+        .await;
         if let Some(lasting) = lasting {
             let events_tx = events_tx.clone();
             tokio::spawn(async move {
@@ -138,9 +157,8 @@ impl Link {
                 .send(&HostMessage::GuestMode { guest, mode: None })
                 .await?;
             let share = self.rights.share_mode();
-            supervisor.note(format!(
-                "{who}'s own mode ran out: it is back to the share's, {share}"
-            ));
+            let text = format!("{who}'s own mode ran out: it is back to the share's, {share}");
+            self.note(text, supervisor).await;
         }
         Ok(())
     }

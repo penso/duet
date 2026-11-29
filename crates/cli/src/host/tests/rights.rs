@@ -1,6 +1,8 @@
 //! Guest rights on the link (`crate::rights`): per-guest modes, caps,
 //! forgetting, and the host page's commands, against a fake relay.
 
+use std::time::Instant;
+
 use super::*;
 
 /// A link whose relay is this test: every message the link sends it
@@ -36,6 +38,10 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         lists: VecDeque::new(),
         kicked: Kicked::default(),
         idle: None,
+        recorder: None,
+        recording: None,
+        made_room: Vec::new(),
+        close_by: None,
     };
     Ok((link, sent))
 }
@@ -331,5 +337,56 @@ async fn the_link_keeps_whether_the_share_is_locked() -> anyhow::Result<()> {
     };
     link.on_relay(open, &events_tx, &sink, &supervisor).await?;
     assert!(!link.rights.locked(), "the page opened it");
+    Ok(())
+}
+
+/// A recorded share (#24) keeps this PR's refusals in its audit trail, as
+/// it does every other answer: the note naming the rule, and the outcome.
+#[tokio::test]
+async fn a_recorded_share_records_refusals_by_rule() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("tma-host-rights-{}", std::process::id()));
+    let (link, mut relay) = fake_relay_recording(Some(Store::at(dir.clone()))).await?;
+    let path = link.recording.clone().context("not recording")?;
+    let spec: crate::rights::RulesSpec =
+        serde_json::from_value(serde_json::json!({ "deny": ["git push"] }))?;
+    link.rights
+        .set_rules(crate::rights::Rules::compile(&spec).map_err(anyhow::Error::msg)?);
+    link.rights.set_share_mode(Mode::Auto);
+    let (surface, _asked, _notes, _live) = crate::surface::tests::live_channel();
+    let (events_tx, events) = mpsc::channel(8);
+    let run = tokio::spawn(link.run(
+        events,
+        events_tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        Supervisor::new(vec![surface]),
+    ));
+    let input = RelayMessage::Input {
+        request_id: 1,
+        input: prompt("git push --force"),
+        guest: Some(alex()),
+    };
+    relay
+        .send(Message::Text(serde_json::to_string(&input)?.into()))
+        .await?;
+    let refused = loop {
+        if let HostMessage::Done { refusal, .. } = from_host(&mut relay).await? {
+            break refusal;
+        }
+    };
+    assert!(
+        matches!(refused, Some(tma_protocol::wire::Refusal::Rule { .. })),
+        "{refused:?}"
+    );
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    let recorded = std::fs::read_to_string(&path)?;
+    for line in [
+        "guest Alex (codex, g1) request 1: ",
+        "refused guest Alex (codex, g1)'s input: rule deny-1",
+        "request 1: not_allowed",
+    ] {
+        assert!(recorded.contains(line), "missing {line:?} in {recorded}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
