@@ -28,6 +28,7 @@ mod pi;
 mod recording;
 mod relay;
 mod reviews;
+mod room;
 mod share;
 mod sheprd;
 mod sink;

@@ -189,10 +189,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
                 KeyAction::Nothing => {},
             },
             Some(question) = questions_rx.recv() => overlay.ask(&mut stdout, question)?,
-            Some(note) = notes_rx.recv() => match note.shown {
-                Some(shown) => { let _ = shown.send(overlay.show_whole(&mut stdout, note.text)?); },
-                None => overlay.note(&mut stdout, note.text)?,
-            },
+            Some(note) = notes_rx.recv() => overlay.take(&mut stdout, note)?,
             result = &mut link_task, if sharing => {
                 sharing = false;
                 let message = match result {

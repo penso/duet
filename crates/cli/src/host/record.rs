@@ -120,6 +120,13 @@ impl Link {
         }
     }
 
+    /// Show a note guests caused, as theirs, and record it.
+    pub(super) async fn guest_note(&mut self, text: impl Into<String>, supervisor: &Supervisor) {
+        let text = text.into();
+        self.record(Entry::Event(&text), supervisor).await;
+        supervisor.guest_note(text);
+    }
+
     /// Tell the supervisor, and record it.
     pub(super) async fn note(&mut self, text: impl Into<String>, supervisor: &Supervisor) {
         let text = text.into();

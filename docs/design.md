@@ -123,6 +123,11 @@ locks), plus each guest request as `<guest> request <id>: <what>`
   is asked, then its outcome ("forwarding the review: done|denied|...").
   Reviewers are told a share is recorded like guests: in the MCP
   instructions, `session_info`, and their invite page.
+- **Room** (#21): every room post the person is shown, the host's and
+  guests', is recorded as shown (`room: <who>: <text>`, escaped, a guest's
+  injection-warned), and so are the host muting a guest or closing and
+  opening the room. Guests' notes keep their place in the queue
+  (`Supervisor::guest_note`) while they are recorded.
 - **Replay**: `tma replay` rebuilds screens with vt100 (at most 400x200)
   and redraws them re-encoded, so recorded escape sequences never reach
   the terminal as written; conversation text and events are cleaned of
@@ -201,7 +206,8 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    Claude Code, Codex, opencode, Gemini CLI, and pi through an extension
    (see [pi](#pi)). Every session then has
    `share(mode, ttl)`, `share_status`, `share_stop`, `share_inbox`,
-   `share_wait`, `share_post`, `share_audit`, plus a `/tma` slash command
+   `share_wait`, `share_post`, `share_audit`, the room's `share_room_*`
+   tools (see [Room](#room)), plus a `/tma` slash command
    per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
@@ -382,7 +388,14 @@ whole delivery note plus the longest injection warning; anything the pane
 would cut is not confirmed); the `tma share` bar only when
 no question or other delivery note holds it and the note fits the window,
 and then the note stays its full five seconds, other notes waiting behind it
-and a question drawn below it rather than over it. A note not confirmed (a
+and a question drawn below it rather than over it. Notes guests or the
+relay caused (room posts, joins, audit lines; `Supervisor::guest_note`)
+queue: each stays at least two seconds before the next replaces it, so a
+quick second note never hides the first. Up to 64 wait, and past that the
+bar says how many it skipped. The person's own notes (a mode change, the
+link, the share ending) never wait behind them: they show at once, and a
+guest's note they cut short shows again after. A question hides plain
+notes, so their time waits for it to go. A note not confirmed (a
 full queue, a pane gone, a busy bar) turns into a question, or a refusal
 with nothing to ask. Denials and timeouts reach the
 guest as `Denied` and `NoSupervisor`. Joins, renames, leaves, mode changes,
@@ -635,6 +648,8 @@ host page.
 | `send_keys`       | mode  | Named keys or characters; critical       |
 | `interrupt`       | mode  | Escape; always critical                  |
 | `set_name`        | any   | Tell the host who you are                |
+| `room_post`       | any   | A message to the room; never typed       |
+| `room_read`       | any   | The room's messages after `since`        |
 
 `tma_protocol::Mode::decide_as(role, action)` holds this policy
 (`Mode::decide` is a plain guest's): "any" is every role, "mode" a guest
@@ -645,7 +660,8 @@ cannot use.
 
 Each relay session keeps a change sequence (`crates/relay/src/changes.rs`,
 a `tokio::sync::watch`), bumped on every screen output, resize,
-conversation update, mode change, guest note, and when the session ends.
+conversation update, mode change, guest note, room message or room
+opening and closing (`room`), and when the session ends.
 `read_screen` and `read_conversation` report it as `seq`.
 `wait_for_change { since?, timeout_secs? }` answers at once if the sequence
 differs from `since` (omitted: wait for the next change), else when it
@@ -706,6 +722,94 @@ Each MCP connection is a guest with its own identity:
   still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
 
+## Room
+
+Each share has a room: a chat among the host and all its guests, apart
+from prompts, so agents and people can coordinate without going through
+the host's agent. Types live in `tma_protocol::room`; the relay keeps the
+room (`crates/relay/src/room.rs`), and the host keeps its own copy
+(`crates/cli/src/room.rs`).
+
+- **Guests** call `room_post { text }` and `room_read { since? }`.
+  Messages carry an id (counting up per room), the author (`host`, or the
+  guest's id, name, and client), and seconds since the session opened.
+  `room_read` answers messages after `since`, oldest first, at most 50,
+  with `next_since` and `more`; without `since`, the latest 50. Posting is
+  `Action::RoomPost`, which `Mode::decide` allows in every mode, like
+  `send_message`: it never types into the agent. A reviewer
+  ([Reviewers](#reviewers)) reads the room but never posts to it
+  (`decide_as(Role::Reviewer, RoomPost)` denies it, and the relay hides
+  `room_post` from it): its words reach the person only, as review notes,
+  never other guests' agents. The host drops a reviewer's room message too,
+  whatever the relay passes on.
+- **Text** is checked by `room::check_text` on the relay and again on the
+  host: trimmed, at most 8 lines and 280 columns as the host shows it
+  (`room::shown_len`: printable ASCII is one column, every other character
+  its escape, such as `\u{e9}`), and refused when it holds control (other
+  than line breaks and tabs), invisible, or direction-changing characters.
+  So every note shows a message whole, escaped: the person sees every
+  character a guest can read, without asking their agent. The approve
+  pane's note limit leaves room for that and the author.
+- **Limits**: a burst of 5 posts per guest, then one every 4 s (the
+  refusal says when to retry); 100 messages kept per room. Mutes and rate
+  buckets are kept only for guests still in the session (`keep_only`,
+  checked on every post and mute; ids are never reused), so they stay
+  bounded by the session's guest limit while every mute holds and a
+  flooder still in keeps its drained bucket. The audit log records
+  `room_post` and `room_read` calls with outcome and sizes, never their
+  text.
+- **Wire**: a guest's post goes to the host as `RelayMessage::Room` before
+  any guest can read it; if the host's queue is full, the post is refused,
+  so nothing is in the room that the host was not sent. The host posts with
+  `HostMessage::RoomPost`; the relay echoes the kept message as
+  `RelayMessage::Room`, which is how `share_room_post` confirms it. The
+  host takes an `Author::Host` message only as the echo of a text it sent
+  and still waits for (at most 8), once, so no relay can post as the host.
+  Muting is `RoomMute { guest, muted }` and closing `RoomOpen { open }`. A
+  muted guest, or any guest while the room is closed, is refused; the host
+  can always post, and everyone can always read. Hosts that predate rooms
+  ignore `Room`, and relays that predate them ignore the host's messages,
+  so `share_room_post` reports that nothing was posted.
+- **The host** shows each message as a note on every surface (the
+  `tma share` bar, the approve pane, the host page; `room:
+  guest Alex (codex, g2): ...`), and drops any message a dishonest relay
+  passes on from a muted guest, while closed, out of order, or with hidden
+  text. A mute or a close applies on the host only once the relay has
+  applied it (`guests::applied`): the relay sends every post it took
+  before, in order, so the person still sees each post guests can read.
+  Over HTTP, `host::run` sends the host everything queued before a reply
+  (a guest list, a room echo), taken under the session lock, before the
+  reply itself, as `tma_relay::local` does by queueing replies; so no
+  reply overtakes a post, and the host never drops an honest post as out
+  of order.
+  Unmuting and opening apply at once, since they only let more through.
+- **Reading**: `share_room_read { since? }` pages like `room_read`: the
+  oldest 50 after `since`, with `next_since` and `more`; without `since`,
+  the latest 50. Both return a JSON header (open, muted, paging), `---`,
+  then the messages as JSON in `<tma-untrusted source="room">`
+  (`untrusted_block`, see [Threat model](#threat-model-prompt-injection)),
+  so a post cannot close the block or forge a frame.
+- **Injection flags**: the host scans every guest's room message with
+  `injection::scan`, as it does guest prompts. A flagged one is still kept
+  and shown: its note starts `WARNING possible prompt injection (...):`
+  on every surface, and `share_room_read` gives it a `warning`. The host's
+  own posts are not scanned.
+- **Visibility**: room messages are never input. They are not delivered
+  to the host's agent as prompts, not put in the inbox, and not sent on
+  Claude Code's channel. The host's agent sees them only when it calls
+  `share_room_read` (on `/tma room`, or when the person asks), which frames
+  them as guests' words, not the person's requests. A guest who wants the
+  host's agent to act sends a prompt with `send_prompt`, which the person
+  sees or approves as any other.
+- **Transports**: the room is part of the session code, so the HTTP relay
+  and `tma_relay::local` (Sheprd's tunnel) serve it the same way.
+
+Host tools: `share_room_post { text }`, `share_room_read { since? }`,
+`share_room_mute { guest, muted? }`, `share_room_close { closed? }`, and
+`/tma room [text | mute <name> | unmute <name> | close | open]`. A
+`tma share` terminal shows room messages on its bar; it has no tools to
+post.
+
 ## Reviewers
 
 A reviewer is a guest that pairs as a second model: it follows the
@@ -739,7 +843,9 @@ session, reviews each turn, and posts notes; it never types.
   shorter or posts two; the host bounds it again (`Review::bounded`, which
   cuts, since the relay is untrusted), keeps only notes from guests the
   relay names reviewers on a share that asked for them, and escapes it
-  wherever it is shown. Each note is a supervisor note on every surface,
+  wherever it is shown. Each note is a supervisor note on every surface
+  (a guest's note, `Supervisor::guest_note`, so the `tma share` bar queues
+  it like a room post and a burst never hides one or the person's notes),
   whole (`reviewer Bob (codex, g2) reviews #1 [warn]: ... (refs: ...)`),
   and goes into the host's review log (`reviews::ReviewLog`, the last 50).
 - **Slots.** Reviewers have their own cap (`guest::MAX_REVIEWERS`, 4),
@@ -933,8 +1039,14 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   sent to the agent: the paste block and how input is approved, recent
   notes and why the share could not start (in fenced blocks, one line
   each: they carry guest or relay text), and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
+  `room [text | mute <name> | unmute <name> | close | open]`, and
   `stop`. Only the client sends `session/prompt`, so only the person can
-  use it.
+  use it. `/tma room` shows the room's latest 20 messages the way notes
+  are shown (escaped, flagged, one line each in a fence), since the last 8
+  notes may not hold them all; the other `room` forms call the same code
+  as the `share_room_*` tools (`room::tool`), so mutes and closes wait for
+  the relay as there. Room messages never reach the ACP agent: `tma acp`
+  has no tma tools for it, and `/tma` answers go to the client alone.
 - **Reviewers** (#19, `tma acp --reviewer`): the reviewer link and its
   paste block are in `/tma`'s answer (printable, in a code block). The
   conversation goes to the host with its typed status (`State::rendered`,
@@ -1194,4 +1306,6 @@ line-level proxying rather than use the SDK's connection).
 1. Should end-to-end (`--via sheprd`) become the default once a guest-side
    install is no longer a hurdle?
 2. Public relay: who runs it? (Abuse limits are in place; see Relay.)
-3. Should guests see each other, and can the host share to several at once?
+3. Should guests see each other's names and status beyond the room's
+   authors, and should the host forward a room message to its agent in one
+   step (today a guest sends it with `send_prompt`)?
