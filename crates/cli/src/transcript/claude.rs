@@ -261,6 +261,7 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         ledger.delivered(
             Some(&alex),
@@ -308,6 +309,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         let (alex, bo) = (guest("g1", "Alex"), guest("g2", "Bo"));
         ledger.delivered(Some(&alex), "run the tests", Form::Typed);
@@ -407,6 +409,7 @@ mod live {
             id: "g1".into(),
             name: "live".into(),
             client: "test".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         ledger.delivered(Some(&guest), &first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);

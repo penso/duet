@@ -25,6 +25,7 @@ mod page;
 mod pane;
 mod pi;
 mod relay;
+mod reviews;
 mod share;
 mod sheprd;
 mod sink;
@@ -142,6 +143,10 @@ enum Command {
         /// How long the link stays valid, in minutes.
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
+        /// Also print a reviewer link: a guest joining through it reads and
+        /// posts review notes, and never types.
+        #[arg(long)]
+        reviewer: bool,
         #[command(flatten)]
         cap: CapArgs,
         #[command(flatten)]
@@ -199,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
             mode,
             ttl_minutes,
             cap,
+            reviewer,
             route,
             agent,
         } => {
@@ -208,6 +214,7 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 ttl,
                 cap: cap.cap()?,
+                reviewer,
                 agent,
             })
             .await?;

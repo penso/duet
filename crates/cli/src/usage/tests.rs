@@ -13,6 +13,7 @@ fn guest(id: &str, name: &str) -> Guest {
         id: id.into(),
         name: name.into(),
         client: "codex".into(),
+        role: tma_protocol::guest::Role::Guest,
     }
 }
 

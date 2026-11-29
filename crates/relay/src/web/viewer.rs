@@ -68,13 +68,15 @@ pub(crate) async fn events(
     client: Client,
     Path((session_id, token)): Path<(String, String)>,
 ) -> Response {
-    let session = match authenticate(&state, &session_id, &token) {
-        Ok(session) => session,
+    // A viewer joins as its link's role: through the reviewer link, a
+    // reviewer, in the reviewers' own slots. It reads only, either way.
+    let (session, role) = match authenticate(&state, &session_id, &token) {
+        Ok(joined) => joined,
         Err(status) => return status.into_response(),
     };
     let (feed, joined) = {
         let mut guard = lock(&session);
-        let joined = guard.guests.join(CLIENT);
+        let joined = guard.guests.join(CLIENT, role);
         match &joined {
             Ok((guest, _)) => {
                 guard.audit.joined(guest, client);

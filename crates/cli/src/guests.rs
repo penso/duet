@@ -57,7 +57,7 @@ pub(crate) fn who(guest: Option<&Guest>) -> String {
     } else {
         format!("{}, {}", guest.client, guest.id)
     };
-    escaped(&format!("guest {} ({detail})", guest.name))
+    escaped(&format!("{} {} ({detail})", guest.role.name(), guest.name))
 }
 
 /// The name Sheprd shows for a guest: its name and id, so two guests who
@@ -214,6 +214,8 @@ async fn applied(events: &mpsc::Sender<Event>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use tma_protocol::guest::Role;
+
     use super::*;
 
     fn status(id: &str, name: &str) -> GuestStatus {
@@ -222,6 +224,7 @@ mod tests {
                 id: id.into(),
                 name: name.into(),
                 client: "codex".into(),
+                role: Role::Guest,
             },
             joined_secs: 90,
             idle_secs: 4,
@@ -238,6 +241,11 @@ mod tests {
             ..alex.clone()
         };
         assert_eq!(who(Some(&unnamed)), "guest codex (g2)");
+        let reviewer = Guest {
+            role: Role::Reviewer,
+            ..alex.clone()
+        };
+        assert_eq!(who(Some(&reviewer)), "reviewer Alex (codex, g2)");
         // A hostile relay's name cannot drive the terminal or hide text.
         let hostile = Guest {
             name: "x\u{1b}[2J\u{202e}`<b>".into(),

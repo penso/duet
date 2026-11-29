@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     channel::{self, Channel},
     client_source,
+    conversation::Rendered,
     harness::{self, Harness},
     host::Event,
     inbox::Inbox,
@@ -84,7 +85,7 @@ pub(crate) enum Kind {
 
 /// How the relay learns what the source shows.
 enum Feed {
-    Conversation(watch::Receiver<String>),
+    Conversation(watch::Receiver<Rendered>),
     Screen(Pane),
     /// The agent posts with `share_post`.
     Posts,
@@ -358,11 +359,14 @@ pub(crate) fn harness_plan(found: &harness::Found) -> String {
     )
 }
 
-async fn follow_conversation(mut updates: watch::Receiver<String>, events: mpsc::Sender<Event>) {
+async fn follow_conversation(mut updates: watch::Receiver<Rendered>, events: mpsc::Sender<Event>) {
     loop {
-        let text = updates.borrow_and_update().clone();
-        if events.send(Event::Conversation(text)).await.is_err() || updates.changed().await.is_err()
-        {
+        let rendered = updates.borrow_and_update().clone();
+        let event = Event::Conversation {
+            idle: rendered.idle(),
+            text: rendered.text,
+        };
+        if events.send(event).await.is_err() || updates.changed().await.is_err() {
             return;
         }
     }

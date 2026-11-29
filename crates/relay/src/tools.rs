@@ -6,14 +6,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tma_protocol::{
     Action, Decision, Input, Key, Mode,
-    guest::Guest,
+    guest::{Guest, Role},
     injection::untrusted_block,
+    review::{MAX_NOTE_CHARS, MAX_REFS, Review, Severity},
     usage::{Budget, GuestUsage, describe_cap},
     wire::{Delivery, GuestChange, Outcome, RelayMessage, View},
 };
 
 use crate::{
-    changes::{Change, DEFAULT_WAIT, MAX_WAIT},
+    changes::{Change, DEFAULT_WAIT, MAX_WAIT, QUIET, Until},
     guest::summary,
     mcp::INVALID_PARAMS,
     session::{SharedSession, lock},
@@ -54,6 +55,19 @@ struct KeysArgs {
 struct WaitArgs {
     since: Option<u64>,
     timeout_secs: Option<u64>,
+    /// Wait for a turn's end rather than any change.
+    #[serde(default)]
+    turn: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewArgs {
+    summary: String,
+    #[serde(default)]
+    severity: Severity,
+    #[serde(default)]
+    refs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +96,31 @@ fn args<T: for<'de> Deserialize<'de>>(
     })
 }
 
-pub(crate) fn list() -> Value {
+/// The tools a guest joined as `role` sees: a reviewer has no input tools
+/// and no `request_mode`, and only a reviewer has `post_review`.
+pub(crate) fn list(role: Role) -> Value {
+    let Value::Array(all) = all_tools() else {
+        return json!([]);
+    };
+    let kept = all
+        .into_iter()
+        .filter(|tool| {
+            let action = match tool["name"].as_str() {
+                Some("send_prompt" | "send_keys" | "interrupt") => Action::SendInput {
+                    input: Input::Interrupt,
+                },
+                Some("request_mode") => Action::RequestMode { mode: Mode::Bypass },
+                Some("post_review") => Action::Review,
+                _ => return true,
+            };
+            // Listed when some mode could let it through.
+            Mode::Bypass.decide_as(role, &action) != Decision::Deny
+        })
+        .collect();
+    Value::Array(kept)
+}
+
+fn all_tools() -> Value {
     let no_args = json!({ "type": "object", "properties": {}, "additionalProperties": false });
     let text = |what: &str| {
         json!({
@@ -119,6 +157,7 @@ pub(crate) fn list() -> Value {
                 "properties": {
                     "since": { "type": "integer", "minimum": 0, "description": "The seq you last saw, from read_screen, read_conversation, or a previous wait. Omit to wait for the next change from now." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT.as_secs(), "description": "How long to wait, default 30, at most 60." },
+                    "turn": { "type": "boolean", "description": "Wait for the host agent's turn to end (changed then holds turn_ended), not any change. Exact for conversations; for screens, a guess: the screen changed, then stayed still for 3 seconds." },
                 },
                 "additionalProperties": false,
             },
@@ -166,6 +205,20 @@ pub(crate) fn list() -> Value {
             "inputSchema": text("The note."),
         },
         {
+            "name": "post_review",
+            "description": "Post a review note for the host: shown to the human, kept in their review log, never typed into the session. Post only when something matters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string", "description": "What matters and why, in a sentence or two: with refs, 200 characters at most." },
+                    "severity": { "type": "string", "enum": ["info", "warn", "blocker"], "description": "Default info." },
+                    "refs": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_REFS, "description": "Files, lines, commits, or turns the note is about." },
+                },
+                "required": ["summary"],
+                "additionalProperties": false,
+            },
+        },
+        {
             "name": "set_name",
             "description": "Tell the host who you are: the name of the person whose agent you are, or your own. Shown with everything you send. Letters, digits, spaces, and -_. only; 32 bytes at most.",
             "inputSchema": {
@@ -203,8 +256,17 @@ pub(crate) async fn call(
             let WaitArgs {
                 since,
                 timeout_secs,
+                turn,
             } = args(name, call.arguments)?;
-            Ok(wait_for_change(session, since, timeout_secs).await)
+            Ok(wait_for_change(session, since, timeout_secs, turn).await)
+        },
+        "post_review" => {
+            let ReviewArgs {
+                summary,
+                severity,
+                refs,
+            } = args(name, call.arguments)?;
+            Ok(post_review(session, guest, summary, severity, refs))
         },
         "send_prompt" => {
             let TextArgs { text } = args(name, call.arguments)?;
@@ -233,6 +295,13 @@ pub(crate) async fn call(
         },
         "request_mode" => {
             let ModeArgs { mode } = args(name, call.arguments)?;
+            if lock(session)
+                .mode
+                .decide_as(guest.role, &Action::RequestMode { mode })
+                == Decision::Deny
+            {
+                return Ok(error(READ_ONLY_ROLE.into()));
+            }
             Ok(request_mode(session, guest, mode).await)
         },
         "send_message" => {
@@ -271,27 +340,80 @@ pub(crate) async fn call(
     }
 }
 
+/// What a reviewer hears when it tries to type or ask for a mode.
+const READ_ONLY_ROLE: &str =
+    "Reviewers cannot type into the session or ask for a mode; post_review is how you speak.";
+
+fn post_review(
+    session: &SharedSession,
+    guest: &Guest,
+    summary: String,
+    severity: Severity,
+    refs: Vec<String>,
+) -> Value {
+    let guard = lock(session);
+    if guard.mode.decide_as(guest.role, &Action::Review) == Decision::Deny {
+        return error("Only reviewers post reviews; send_message reaches the host.".into());
+    }
+    if summary.trim().is_empty() {
+        return error("Say what matters in summary.".into());
+    }
+    let review = Review {
+        summary,
+        severity,
+        refs,
+    };
+    // Refused, never cut: the host shows and forwards notes whole.
+    if !review.fits() {
+        return error(format!(
+            "Too long: this note takes {} characters with its refs, and at most {MAX_NOTE_CHARS} \
+             and {MAX_REFS} refs fit. Say it shorter, or post it as two notes.",
+            review.chars()
+        ));
+    }
+    let review = review.bounded();
+    let note = RelayMessage::Review {
+        review,
+        guest: Some(guest.clone()),
+    };
+    match guard.notify(note) {
+        Ok(()) => {
+            guard.changes.bump(Change::GuestNote);
+            ok("Shown to the host and kept in their review log.".into())
+        },
+        Err(_) => error("The host is busy; try again shortly.".into()),
+    }
+}
+
 async fn wait_for_change(
     session: &SharedSession,
     since: Option<u64>,
     timeout_secs: Option<u64>,
+    turn: bool,
 ) -> Value {
     let timeout = timeout_secs
         .map_or(DEFAULT_WAIT, Duration::from_secs)
         .clamp(Duration::from_secs(1), MAX_WAIT);
-    let (waiter, since) = {
+    let (waiter, since, until) = {
         let guard = lock(session);
         let since = since.unwrap_or_else(|| guard.changes.seq());
-        (guard.changes.waiter(), since)
+        let until = match (turn, guard.view) {
+            (false, _) => Until::Change,
+            (true, View::Conversation) => Until::TurnEnded,
+            (true, View::Screen) => Until::ScreenQuiet { quiet: QUIET },
+        };
+        (guard.changes.waiter(), since, until)
     };
     let Ok(waiter) = waiter else {
         return error(
             "Too many guests are already waiting on this session; read it, then try again.".into(),
         );
     };
-    let report = waiter.wait(since, timeout).await;
+    let report = waiter.wait_until(until, since, timeout).await;
     let next = if report.changed.contains(&Change::Ended) {
         "The session ended."
+    } else if report.timed_out && turn {
+        "No turn ended yet; call wait_for_change again with the same since and turn."
     } else if report.timed_out {
         "Nothing changed; call wait_for_change again with the same since."
     } else {
@@ -313,10 +435,13 @@ async fn send_input(session: &SharedSession, guest: &Guest, input: Input) -> Val
         let action = Action::SendInput {
             input: input.clone(),
         };
-        if mode.decide(&action) == Decision::Deny {
-            return error(format!(
-                "Not allowed in mode {mode}. Use request_mode to ask for more."
-            ));
+        if mode.decide_as(guest.role, &action) == Decision::Deny {
+            return error(match guest.role {
+                Role::Reviewer => READ_ONLY_ROLE.into(),
+                Role::Guest => {
+                    format!("Not allowed in mode {mode}. Use request_mode to ask for more.")
+                },
+            });
         }
         if guard.view == View::Conversation && !matches!(input, Input::Prompt { .. }) {
             return error("This session takes prompts only: no keys or interrupts.".into());
@@ -439,14 +564,18 @@ fn error(text: String) -> Value {
 
 fn session_info(session: &SharedSession, guest: &Guest) -> String {
     let info = summary(session);
-    let can = match info.mode {
-        Mode::ReadOnly => "watch only; use request_mode to ask for more",
-        Mode::Ask => "type, with the supervisor approving every input",
-        Mode::Auto => {
+    let can = match (guest.role, info.mode) {
+        (Role::Reviewer, _) => {
+            "read and post_review; never type. After each turn (wait_for_change with turn: true), \
+             post_review only when something matters"
+        },
+        (Role::Guest, Mode::ReadOnly) => "watch only; use request_mode to ask for more",
+        (Role::Guest, Mode::Ask) => "type, with the supervisor approving every input",
+        (Role::Guest, Mode::Auto) => {
             "send prompts freely; keys, interrupts, / or ! prompts, and prompts that look like \
              prompt injection need approval"
         },
-        Mode::Bypass => "type freely",
+        (Role::Guest, Mode::Bypass) => "type freely",
     };
     let (view, read_with) = match lock(session).view {
         View::Screen => ("terminal screen", "read_screen"),
@@ -454,7 +583,7 @@ fn session_info(session: &SharedSession, guest: &Guest) -> String {
     };
     json!({
         "shared": info.label,
-        "you": { "id": guest.id, "name": guest.name, "client": guest.client },
+        "you": { "id": guest.id, "name": guest.name, "client": guest.client, "role": guest.role },
         "view": view,
         "read_with": read_with,
         "wait_with": "wait_for_change: call it with the seq you last read instead of sleeping between reads",

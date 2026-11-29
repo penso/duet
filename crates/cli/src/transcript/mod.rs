@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::{
-    conversation::Conversation,
+    conversation::{Conversation, Rendered},
     usage::{Measures, Meter},
 };
 
@@ -42,14 +42,14 @@ pub(crate) trait Format: Send + 'static {
 /// A transcript being followed.
 pub(crate) struct Following {
     pub(crate) path: PathBuf,
-    pub(crate) conversation: watch::Receiver<String>,
+    pub(crate) conversation: watch::Receiver<Rendered>,
 }
 
 /// Follow the transcript `format` finds, or `None` when there is none.
 /// What the agent spends is charged through `meter`.
 pub(crate) fn follow(mut format: impl Format, agent: &str, meter: Meter) -> Option<Following> {
     let path = format.locate()?;
-    let (updates, conversation) = watch::channel(String::new());
+    let (updates, conversation) = watch::channel(Rendered::default());
     let agent = agent.to_owned();
     let first = path.clone();
     std::thread::spawn(move || run(format, &agent, first, &updates, meter));
@@ -90,7 +90,7 @@ fn run(
     mut format: impl Format,
     agent: &str,
     mut path: PathBuf,
-    updates: &watch::Sender<String>,
+    updates: &watch::Sender<Rendered>,
     mut meter: Meter,
 ) {
     let mut tail = tail::Tail::open(&path);
@@ -111,7 +111,7 @@ fn run(
             format.apply(&record, &mut conversation);
             format.meter(&record, &mut meter);
         }
-        let text = conversation.render();
+        let text = conversation.rendered();
         updates.send_if_modified(|current| {
             let changed = *current != text;
             if changed {

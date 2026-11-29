@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    conversation::{Conversation, Item, MAX_ITEMS, Status, ToolStatus},
+    conversation::{Conversation, Item, MAX_ITEMS, Rendered, Status, ToolStatus},
     transcript::tool_title,
     usage::{Meter, Spent, micros},
 };
@@ -47,7 +47,7 @@ pub(crate) struct Opencode {
 /// What connecting returns: the session and its conversation as text.
 pub(crate) struct Connected {
     pub(crate) session: Opencode,
-    pub(crate) conversation: watch::Receiver<String>,
+    pub(crate) conversation: watch::Receiver<Rendered>,
 }
 
 /// `$XDG_STATE_HOME/opencode/service.json`, or under `~/.local/state`.
@@ -194,7 +194,7 @@ impl Opencode {
         Ok(page["data"].take())
     }
 
-    async fn follow(self, updates: watch::Sender<String>, mut meter: Meter) {
+    async fn follow(self, updates: watch::Sender<Rendered>, mut meter: Meter) {
         let mut interval = tokio::time::interval(POLL);
         while !updates.is_closed() {
             interval.tick().await;
@@ -271,10 +271,10 @@ fn pick_session(sessions: &Value, active: &Value, cwd: &str) -> Option<String> {
 }
 
 /// opencode messages, newest first, as conversation text.
-fn render(messages: &Value) -> String {
+fn render(messages: &Value) -> Rendered {
     let mut conversation = Conversation::new("opencode");
     let Some(messages) = messages.as_array() else {
-        return conversation.render();
+        return conversation.rendered();
     };
     for message in messages.iter().rev() {
         match message["type"].as_str() {
@@ -292,7 +292,7 @@ fn render(messages: &Value) -> String {
             _ => {},
         }
     }
-    conversation.render()
+    conversation.rendered()
 }
 
 /// Charge what each assistant message spent to whoever started its turn.
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn renders_an_opencode_session() -> serde_json::Result<()> {
         let page: Value = serde_json::from_str(FIXTURE)?;
-        let text = render(&page["data"]);
+        let text = render(&page["data"]).text;
         let expected = "### Person\nclean up the build\n\n\
             ### opencode\nChecking disk use first.\n\n\
             - [done] shell: df -h\n\
@@ -405,6 +405,7 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         ledger.delivered(
             Some(&alex),
@@ -445,6 +446,7 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         ledger.delivered(
             Some(&alex),
@@ -522,7 +524,7 @@ mod live {
     async fn reads_a_live_session() -> anyhow::Result<()> {
         let dir = std::env::var("TMA_OPENCODE_DIR")?;
         let connected = Opencode::connect(&dir, Meter::none()).await?;
-        let text = connected.conversation.borrow().clone();
+        let text = connected.conversation.borrow().text.clone();
         println!("{text}");
         assert!(text.contains("(agent is"));
         Ok(())
@@ -551,6 +553,7 @@ mod live {
             id: "g1".into(),
             name: "live".into(),
             client: "test".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         ledger.delivered(Some(&guest), first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);

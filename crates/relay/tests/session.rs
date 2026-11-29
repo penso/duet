@@ -123,6 +123,7 @@ async fn open_session(addr: &str, mode: Mode) -> Result<(Host, String), Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        reviewers: false,
         host_page: false,
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))
@@ -317,6 +318,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        reviewers: false,
         host_page: false,
     };
     host.send(Message::Text(serde_json::to_string(&open)?.into()))

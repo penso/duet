@@ -274,6 +274,7 @@ mod tests {
             id: "g2".into(),
             name: "Bo".into(),
             client: "claude-code".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         // Typed into the pane Codex runs in, as written.
         ledger.delivered(
@@ -388,6 +389,7 @@ mod live {
             id: "g1".into(),
             name: "live".into(),
             client: "test".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         ledger.delivered(Some(&guest), &first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);

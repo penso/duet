@@ -31,7 +31,7 @@ use tma_protocol::wire::Outcome;
 use tokio::sync::{oneshot, watch};
 
 use crate::{
-    conversation::{self, Item},
+    conversation::{self, Item, Rendered},
     usage::{Meter, Spent},
 };
 
@@ -78,7 +78,7 @@ pub(crate) struct SheprdChat {
 pub(crate) struct Connected {
     pub(crate) chat: SheprdChat,
     pub(crate) agent: String,
-    pub(crate) conversation: watch::Receiver<String>,
+    pub(crate) conversation: watch::Receiver<Rendered>,
 }
 
 /// The chat this process runs under, if any.
@@ -115,7 +115,7 @@ impl SheprdChat {
             Some(ServerMessage::Bye { reason }) => bail!("the chat refused tma: {reason:?}"),
             other => bail!("unexpected first message from the chat: {other:?}"),
         };
-        let (updates, conversation) = watch::channel(String::new());
+        let (updates, conversation) = watch::channel(Rendered::default());
         let waiting: Waiting = Arc::default();
         let reader_waiting = Arc::clone(&waiting);
         std::thread::spawn(move || follow(reader, &updates, &reader_waiting, meter));
@@ -264,7 +264,7 @@ fn outcome(rejection: Option<Rejection>) -> Outcome {
 /// Keep the transcript current and publish it as text until the chat closes.
 fn follow(
     mut reader: UnixStream,
-    updates: &watch::Sender<String>,
+    updates: &watch::Sender<Rendered>,
     waiting: &Waiting,
     mut meter: Meter,
 ) {
@@ -356,7 +356,7 @@ fn tma_guest_id(guest: &sheprd_chat_protocol::Guest) -> Option<&str> {
 
 /// The conversation as plain text for guests: what was asked, answered,
 /// and done, without the agent's private reasoning.
-pub(crate) fn render(transcript: &Transcript) -> String {
+pub(crate) fn render(transcript: &Transcript) -> Rendered {
     let skip = transcript
         .entries
         .len()
@@ -398,7 +398,10 @@ pub(crate) fn render(transcript: &Transcript) -> String {
         Status::Failed { .. } => conversation::Status::Failed,
         Status::Exited { .. } => conversation::Status::Exited,
     };
-    conversation::render(&transcript.agent, items.iter(), Some(status))
+    Rendered {
+        text: conversation::render(&transcript.agent, items.iter(), Some(status)),
+        status: Some(status),
+    }
 }
 
 #[cfg(test)]
@@ -448,7 +451,7 @@ mod tests {
                 },
             ),
         ];
-        let text = render(&transcript);
+        let text = render(&transcript).text;
         assert!(text.contains("### Person\nfix the test, café"), "{text}");
         assert!(text.contains("### Claude\nDone.[2J\n"), "{text}");
         assert!(!text.contains("secret reasoning"), "{text}");
@@ -475,6 +478,7 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         };
         let capped = Cap {
             tokens: Some(1_000_000),

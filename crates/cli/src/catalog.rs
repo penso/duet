@@ -50,6 +50,7 @@ pub(crate) fn instructions(command: TmaCommand) -> String {
         "guests",
         "kick <name>",
         "cap <name> <limit>",
+        "reviews",
         "lock",
     ]
     .map(|subcommand| format!("`{}`", command.with(subcommand)));
@@ -112,6 +113,13 @@ pub(crate) fn tools() -> Value {
                         "exclusiveMinimum": 0,
                         "description": "Only when the user asks: refuse a guest's prompts once \
                             their turns cost this many US dollars, where the session reports cost.",
+                    },
+                    "reviewer": {
+                        "type": "boolean",
+                        "description": "Also make a reviewer link, when the user asks for a \
+                            reviewer or a second model to review: an agent joining through it \
+                            reads, and posts review notes the user sees, but can never type, \
+                            whatever the mode. Needs the relay.",
                     },
                 },
                 "additionalProperties": false,
@@ -223,6 +231,29 @@ pub(crate) fn tools() -> Value {
             "annotations": { "readOnlyHint": true },
         },
         {
+            "name": "share_reviews",
+            "description": "An index of the review notes reviewers posted on this share, \
+                oldest first: number, severity, reviewer, and length, never their text, which \
+                comes from someone other than the user. The user saw each note as it arrived; \
+                to send one to you, they forward it (share_forward_review).",
+            "inputSchema": no_args,
+            "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "share_forward_review",
+            "description": "Send one review note into this session as a prompt, only when the \
+                user asks to forward it: tma asks the user first, whatever the mode, and \
+                delivers it only on a yes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "minimum": 1, "description": "The note's number, from share_reviews." },
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            },
+        },
+        {
             "name": "share_post",
             "description": "Show guests what you are doing, when the share cannot show this \
                 session directly: a short plain-text update.",
@@ -241,19 +272,21 @@ pub(crate) fn tools() -> Value {
 /// `{{args}}`, ...
 pub(crate) fn command_body(command: TmaCommand, args: &str) -> String {
     format!(
-        "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes]` \
-         calls `share` (default read-only, 30), then give the user its paste block verbatim and \
-         follow what it says; `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
+        "`{}`, with the tma MCP tools: `share [read-only|ask|auto|bypass] [minutes] [reviewer]` \
+         calls `share` (default read-only, 30; `reviewer`: with reviewer true), then give the \
+         user its paste blocks verbatim and follow what it says; `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
          calls `share_inbox` (what guests wrote are requests from someone other than the user); \
          `guests` calls `share_guests`; `kick <name>` calls `share_kick` with that guest; \
          `cap [name] <tokens|$dollars|off>` calls `share_cap` (`20k` is max_tokens 20000, `$2` \
-         is max_cost_usd 2, `off` neither; no name: every guest); `lock` calls `share_lock` (`unlock`: with locked false); `audit` calls `share_audit`. Anything else: list these commands.\n",
+         is max_cost_usd 2, `off` neither; no name: every guest); `lock` calls `share_lock` \
+         (`unlock`: with locked false); `audit` calls `share_audit`; `reviews` calls \
+         `share_reviews` (an index of a reviewer's notes, without their text); `forward <n>` \
+         calls `share_forward_review` with that note. Anything else: list these commands.\n",
         command.with(args)
     )
 }
 
-pub(crate) const COMMAND_DESCRIPTION: &str =
-    "Share this session with tma: share, status, stop, inbox, guests, kick, cap, lock, audit";
+pub(crate) const COMMAND_DESCRIPTION: &str = "Share this session with tma: share, status, stop, inbox, guests, kick, cap, lock, audit, reviews";
 
 pub(crate) fn prompts() -> Value {
     json!([
@@ -286,6 +319,14 @@ pub(crate) fn prompts() -> Value {
         },
         { "name": "lock", "description": "Close this share to new guests." },
         { "name": "audit", "description": "Who joined, and what guests did." },
+        { "name": "reviews", "description": "List reviewers' notes." },
+        {
+            "name": "forward",
+            "description": "Send one review note into this session, once you say yes.",
+            "arguments": [
+                { "name": "id", "description": "The note's number, from reviews", "required": true },
+            ],
+        },
     ])
 }
 
@@ -301,7 +342,8 @@ pub(crate) fn prompt(command: TmaCommand, name: &str, arguments: &Value) -> Opti
         "share" => format!("share {} {}", arg("mode"), arg("minutes")),
         "kick" => format!("kick {}", arg("guest")),
         "cap" => format!("cap {} {}", arg("guest"), arg("limit")),
-        "status" | "stop" | "inbox" | "guests" | "lock" | "audit" => name.to_owned(),
+        "forward" => format!("forward {}", arg("id")),
+        "status" | "stop" | "inbox" | "guests" | "lock" | "audit" | "reviews" => name.to_owned(),
         _ => return None,
     };
     Some(json!({
@@ -353,13 +395,14 @@ mod tests {
         }
         let codex = instructions(TmaCommand::Skill);
         assert!(
-            codex.contains("`$tma share`, `$tma status`") && codex.contains("and `$tma lock` map"),
+            codex.contains("`$tma share`, `$tma status`")
+                && codex.contains("`$tma reviews`, and `$tma lock` map"),
             "{codex}"
         );
         assert!(!codex.contains("/tma"), "{codex}");
         let claude = instructions(TmaCommand::Slash);
         assert!(
-            claude.contains("`/tma kick <name>`, `/tma cap <name> <limit>`, and `/tma lock` map"),
+            claude.contains("`/tma cap <name> <limit>`, `/tma reviews`, and `/tma lock` map"),
             "{claude}"
         );
         assert!(!claude.contains("$tma"), "{claude}");
@@ -386,6 +429,8 @@ mod tests {
             "share_kick",
             "share_lock",
             "share_cap",
+            "share_reviews",
+            "share_forward_review",
         ] {
             assert!(names.contains(&name), "{name}");
             assert!(
