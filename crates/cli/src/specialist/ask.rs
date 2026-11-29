@@ -208,7 +208,7 @@ pub(crate) async fn ask(
         Ok(done) => done,
         Err(why) => {
             record.outcome = "failed";
-            return refused(&mut record, why);
+            return refused(&mut record, message::failed(&specialist.name, &why));
         },
     };
     record.joined = joined;
@@ -232,10 +232,7 @@ pub(crate) async fn ask(
         },
         Ended::Failed(why) => {
             record.outcome = "failed";
-            Err(format!(
-                "Asking `{}` failed: {why}. Its access has ended.",
-                specialist.name
-            ))
+            Err(message::failed(&specialist.name, &why))
         },
     };
     record.keep();

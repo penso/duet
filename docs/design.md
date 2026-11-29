@@ -742,7 +742,10 @@ sequenceDiagram
    [Threat model](#threat-model-prompt-injection)). What
    `injection::scan` flags in it is named in the label (`tma flags it:
    possible prompt injection (...)`) and in the audit line's `injection`.
-   Timeouts and failures say the access has ended. The specialist's side
+   Timeouts and failures say the access has ended; a failure's reason can
+   hold the relay's or the specialist session's own text (a JSON-RPC
+   error, a refusal), so it is defused, escaped to one line, cut to 500
+   characters, and flagged like the answer (`message::failed`). The specialist's side
    is the same as for any guest: the briefing and the session it reads
    come in untrusted-data blocks, and in a shared session the invitation
    reaches its agent framed as a guest prompt, with that session's
