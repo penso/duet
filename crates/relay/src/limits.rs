@@ -96,7 +96,7 @@ impl Bucket {
     }
 
     /// Take one token, or say how long until one is there.
-    fn take(&mut self, now: Instant, rate: f64, capacity: f64) -> Result<(), Duration> {
+    pub(crate) fn take(&mut self, now: Instant, rate: f64, capacity: f64) -> Result<(), Duration> {
         self.refill(now, rate, capacity);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;

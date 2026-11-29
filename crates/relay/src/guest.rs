@@ -228,6 +228,11 @@ impl Guests {
         Some(name)
     }
 
+    /// Whether the guest with this id is in the session.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.entries.iter().any(|entry| entry.id == id)
+    }
+
     /// End a guest's access. Returns whether it was there.
     pub(crate) fn remove(&mut self, id: &str) -> bool {
         let before = self.entries.len();

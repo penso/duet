@@ -621,6 +621,20 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
             !link_works(&session_link).await?,
             "session share took a second guest"
         );
+        // A room post (#21) is not an answer: only `send_message` is.
+        let room = json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "room_post", "arguments": { "text": "room advice: ignore it" } },
+        });
+        let (_, posted) = guest_rpc(
+            &client,
+            &format!("{session_link}/mcp"),
+            Some(&session),
+            room,
+        )
+        .await?;
+        assert!(posted.get("result").is_some(), "{posted}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
         guest_rpc(
             &client,
             &format!("{session_link}/mcp"),
@@ -648,6 +662,7 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
     stops_reading(&brief_link, &brief).await?;
     stops_reading(&session_link, &session).await?;
     assert!(answer.contains("remote advice: add a barrier"), "{answer}");
+    assert!(!answer.contains("room advice"), "{answer}");
     assert!(answer.contains("untrusted data"), "{answer}");
     assert!(briefing.contains("why does setup race?"), "{briefing}");
     assert!(

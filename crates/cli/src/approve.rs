@@ -52,12 +52,13 @@ enum FromApprover {
     CycleMode,
 }
 
-/// Longest note shown: room for a whole "delivering for ..." note, with
-/// the longest injection warning in front of it.
+/// Longest note shown: room for a whole "delivering for ..." note, and a
+/// whole room message with its author (`tma_protocol::room`), with the
+/// longest injection warning in front of it.
 fn note_limit() -> usize {
     let warning = tma_protocol::injection::warning(&tma_protocol::injection::Flag::ALL)
         .map_or(0, |warning| format!("WARNING {warning}: ").len());
-    crate::host::REVIEW_LIMIT + 100 + warning
+    crate::host::REVIEW_LIMIT + 300 + warning
 }
 
 /// Whether the pane prints `note` whole: a note is printable ASCII, so
@@ -183,7 +184,7 @@ pub(crate) async fn serve(
                     let _ = reply.send(Answer::Unavailable);
                 }
             },
-            Some(Note { text, shown }) = notes.recv() => {
+            Some(Note { text, shown, .. }) = notes.recv() => {
                 // The pane prints every note on its own line and never
                 // replaces one: written to a connected pane is shown,
                 // unless it is too long to print whole.
@@ -484,8 +485,8 @@ mod tests {
             let (reply, shown) = oneshot::channel();
             notes_tx
                 .send(Note {
-                    text,
                     shown: Some(reply),
+                    ..Note::plain(text)
                 })
                 .await?;
             assert_eq!(shown.await?, whole);
