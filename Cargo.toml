@@ -20,6 +20,8 @@ unwrap_used = "deny"
 tma-protocol = { path = "crates/protocol" }
 tma-relay    = { path = "crates/relay" }
 anyhow       = "1.0.105"
+# Agent Client Protocol types, for `tma acp`.
+agent-client-protocol = { version = "5.6.1", default-features = false }
 clap         = { version = "4.6.10", features = ["derive", "env"] }
 serde        = { version = "1.0.229", features = ["derive"] }
 serde_json   = "1.0.154"
