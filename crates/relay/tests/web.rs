@@ -42,6 +42,7 @@ async fn open(host_page: bool) -> Result<Share, Error> {
         label: "claude".into(),
         view: Default::default(),
         admit: None,
+        reviewers: false,
         host_page,
     };
     send(&mut host, &open).await?;

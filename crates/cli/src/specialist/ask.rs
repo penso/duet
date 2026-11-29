@@ -302,7 +302,13 @@ async fn consult(
                 .await
             {
                 Ok(brief) => {
-                    let _ = brief.events.send(Event::Conversation(briefing)).await;
+                    let _ = brief
+                        .events
+                        .send(Event::Conversation {
+                            text: briefing,
+                            idle: None,
+                        })
+                        .await;
                     let invitation = message::invitation(&brief.link);
                     shares.push(brief);
                     reach::link(link, &invitation, notes, specialist.timeout).await
@@ -316,6 +322,15 @@ async fn consult(
     }
     Ok((ended, joined.load(Ordering::Relaxed)))
 }
+
+/// What a specialist's share offers: one guest, admitted and closed to
+/// others in the same step, and no reviewer link (#19), which would be a
+/// second way in.
+const OFFER: host::Offer = host::Offer {
+    reviewers: false,
+    admit: Some(1),
+};
+const _: () = assert!(!OFFER.reviewers && matches!(OFFER.admit, Some(1)));
 
 /// `via`, asking for no host page (#17): a specialist's share is answered
 /// by nobody, and a page could post mode changes, kicks, and locks.
@@ -360,12 +375,16 @@ impl Opening<'_> {
         // One guest, admitted and locked out to others atomically by the
         // relay; the lock after the first join stays for older relays.
         let via = without_host_page(self.via);
-        let mut link = host::open_for(&via, Mode::ReadOnly, self.ttl, size, label, view, Some(1))
+        let mut link = host::open(&via, Mode::ReadOnly, self.ttl, size, label, view, OFFER)
             .await
             .map_err(|error| format!("could not open a share for the specialist: {error:#}"))?;
         if link.host_link.is_some() {
             // Nobody would watch it, and a host page can set the mode.
             return Err("the relay opened a host page for the specialist's share".into());
+        }
+        if link.review_link.is_some() {
+            // A second way in, past the one admission.
+            return Err("the relay opened a reviewer link for the specialist's share".into());
         }
         let (watch_tx, watch_rx) = mpsc::channel(16);
         link.watch(watch_tx);
