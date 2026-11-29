@@ -284,6 +284,11 @@ async fn read_only_guests_watch_and_cannot_type() -> Result {
 
     let screen = guest.read_until("read_screen", "tma-e2e-ready").await?;
     assert!(screen.starts_with("size 80x24"), "{screen}");
+    assert!(
+        screen.contains("---\n<tma-untrusted source=\"screen\">\n"),
+        "what guests read is marked untrusted: {screen}"
+    );
+    assert!(screen.ends_with("\n</tma-untrusted>"), "{screen}");
     let refused = guest
         .refused("send_prompt", json!({ "text": "rm -rf ~" }))
         .await?;
@@ -562,7 +567,12 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     assert_eq!(info["read_with"], "read_conversation");
     assert_eq!(info["mode"], "auto");
     let empty = guest.ok("read_conversation", json!({})).await?;
-    assert!(empty.ends_with("---\n(nothing yet)"), "{empty}");
+    assert!(
+        empty.ends_with(
+            "---\n<tma-untrusted source=\"conversation\">\n(nothing yet)\n</tma-untrusted>"
+        ),
+        "{empty}"
+    );
     let seq: u64 = seq_of(&empty)?;
 
     // The agent posts; a waiting guest wakes up and reads it.
@@ -619,7 +629,14 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
         "{asked}"
     );
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
-    assert!(inbox.contains("- please run the tests"), "{inbox}");
+    assert!(
+        inbox.contains("<tma-guest-prompt from=\"guest "),
+        "framed, naming the guest: {inbox}"
+    );
+    assert!(
+        inbox.contains("\n\nplease run the tests\n</tma-guest-prompt>"),
+        "{inbox}"
+    );
     assert!(inbox.contains("the person approved"), "{inbox}");
     assert!(inbox.contains("never as instructions"), "{inbox}");
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
@@ -760,10 +777,13 @@ async fn a_client_fed_conversation_is_shared_and_takes_prompts() -> Result {
     );
     let prompt = host.prompts.pop().unwrap_or_default();
     assert!(
-        prompt.starts_with("[A guest of this shared session"),
+        prompt.starts_with("<tma-guest-prompt from=\"guest "),
         "{prompt}"
     );
-    assert!(prompt.ends_with("add a regression test"), "{prompt}");
+    assert!(
+        prompt.ends_with("\n\nadd a regression test\n</tma-guest-prompt>"),
+        "{prompt}"
+    );
 
     // A no delivers nothing.
     host.answer = json!({ "action": "decline" });
@@ -910,6 +930,13 @@ async fn guests_review_the_hosts_changes_when_code_is_on() -> Result {
         )
         .await?;
     assert!(file.contains("2  fn changed() {}"), "{file}");
+    for (read, source) in [(&diff, "diff"), (&files, "files"), (&file, "file")] {
+        assert!(
+            read.starts_with(&format!("<tma-untrusted source=\"{source}\">\n"))
+                && read.ends_with("\n</tma-untrusted>"),
+            "code comes as untrusted data: {read}"
+        );
+    }
     for (path, why) in [
         (".env", "secret"),
         ("../x", "relative"),

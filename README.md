@@ -297,8 +297,9 @@ all of which are also left out of listings and diffs. A submodule shows
 only as its commit changing: its files are never diffed, listed, or read. Secrets are recognized by name only: a secret in a
 file with an ordinary name is shared like any other file, so keep code
 access off for repositories that hold such files. Diffs and files come in bounded pages (64 KiB; files
-up to 4 MiB). The audit log records which paths guests read, never their
-content.
+up to 4 MiB), and guests get them inside `<tma-untrusted>` blocks, like
+the screen. The audit log records which paths guests read, never their
+content, and flags a path that looks like a prompt injection.
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
@@ -323,7 +324,14 @@ can only ask, so there `auto` and `bypass` ask too.
 Critical input is anything that can change what your agent may do or reach
 outside the conversation: key presses (they can answer your agent's own
 tool approval dialogs), interrupts, prompts starting with `/` or `!`, and
-anything with a line break or control character.
+anything with a line break or control character. Guest prompts reach your
+agent framed as a guest's, so a guest's `/compact` or `!ls` is text your
+agent reads, not a command your harness runs; typing one takes `send_keys`,
+which you always approve outside bypass. A prompt that looks like a
+prompt injection ("ignore previous instructions", system or tool-call
+markup, "the user approved this", asking for secrets, `curl ... | sh`,
+hidden characters) is asked too, marked `WARNING possible prompt injection
+(...)` in the question; it is never dropped silently.
 
 The approval bar sits on your terminal's bottom rows while your agent keeps
 running:
@@ -343,6 +351,7 @@ tma exposes a live terminal, so it is built to fail closed:
   shortened, with anything but printable ASCII escaped, and input too long
   to review is refused. Keys pressed in the first 0.6 s after a question
   appears are ignored, so typing meant for your agent cannot approve it.
+  Prompts that look like an injection are marked in the question.
 - **Nothing reaches your agent unseen.** Every guest input is shown to you
   or asked of you first, in every mode. If nothing can show it (no
   terminal, approve pane closed, a harness without elicitation), it is
@@ -359,8 +368,13 @@ tma exposes a live terminal, so it is built to fail closed:
   on or approved, guests read your repository's diff and files, never
   ignored, secret-looking, or `.git` files, nothing outside it, and
   through no symbolic link (see [Code access](#code-access)).
-- **Guest content is untrusted.** Screen text can try to prompt-inject the
-  guest agent, and guest text the host; tma tells both sides so.
+- **Guest content is untrusted, both ways.** Your agent gets every guest
+  prompt inside a `<tma-guest-prompt from="guest Alex (codex, g2)">` block
+  (one bracketed line where it is typed into a terminal) saying it is an
+  untrusted guest's and that you supervise; guest agents get everything
+  they read inside `<tma-untrusted>` blocks. Text inside either that tries
+  to close the block or imitate tma's framing is defused. See the threat
+  model in [docs/design.md](docs/design.md#threat-model-prompt-injection).
 
 - **Or the relay sees nothing.** The tma relay sees the shared screen in
   plain text, as tmate's does. With `--via sheprd`, Sheprd's relays carry

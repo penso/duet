@@ -193,6 +193,11 @@ async fn a_guest_reads_code_end_to_end() -> anyhow::Result<()> {
         !failed && file.contains("name") && file.contains("\"tma\""),
         "{file}"
     );
+    assert!(
+        file.starts_with("<tma-untrusted source=\"file\">\n")
+            && file.ends_with("\n</tma-untrusted>"),
+        "code comes as untrusted data: {file}"
+    );
     let (escape, failed) = text(read_line(&mut reader).await?)?;
     assert!(failed && escape.contains("relative"), "{escape}");
     Ok(())

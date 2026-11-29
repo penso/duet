@@ -10,6 +10,7 @@ mod conversation;
 mod doctor;
 mod e2e;
 mod elicit;
+mod framing;
 mod guests;
 mod harness;
 mod host;

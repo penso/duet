@@ -3,7 +3,9 @@
 //! The relay only forwards them: the host decides every read and serves it
 //! from its own disk (`RelayMessage::Code`, answered by
 //! `HostMessage::CodeResult`). The relay refuses early when the host's
-//! code access is off, as it refuses input early by mode.
+//! code access is off, as it refuses input early by mode. What the host
+//! sends back is repository content, written by anyone: the guest gets it
+//! inside a `<tma-untrusted>` block, as it gets the screen.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -11,6 +13,7 @@ use serde_json::{Value, json};
 use tma_protocol::{
     code::{CodeAccess, CodeCall, CodeResult},
     guest::Guest,
+    injection::untrusted_block,
     wire::RelayMessage,
 };
 use tokio::sync::oneshot;
@@ -117,6 +120,11 @@ pub(crate) async fn call(
             format!("paths are limited to {MAX_PATH} bytes"),
         ));
     }
+    let source = match call {
+        CodeCall::ReadDiff { .. } => "diff",
+        CodeCall::ListFiles { .. } => "files",
+        CodeCall::ReadFile { .. } => "file",
+    };
     let answer = {
         let mut guard = lock(session);
         if guard.code == CodeAccess::Off {
@@ -146,7 +154,7 @@ pub(crate) async fn call(
         rx
     };
     Ok(match tokio::time::timeout(TIMEOUT, answer).await {
-        Ok(Ok(CodeResult::Ok { text })) => ok(text),
+        Ok(Ok(CodeResult::Ok { text })) => ok(untrusted_block(source, &text)),
         Ok(Ok(CodeResult::Error { message })) => error(message),
         Ok(Err(_)) => error("The session ended.".into()),
         Err(_) => error("No answer from the host in time.".into()),
