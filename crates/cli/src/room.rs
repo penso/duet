@@ -83,13 +83,7 @@ impl Room {
                 inner.host_posts += 1;
             },
         }
-        let note = format!("room: {}: {}", who(&author), escaped(&text));
-        // Flagged as guest prompts are, on every surface: `WARNING possible
-        // prompt injection (...): room: ...`.
-        let note = match flagged(&author, &text) {
-            Some(warning) => format!("WARNING {warning}: {note}"),
-            None => note,
-        };
+        let note = note(&author, &text);
         if inner.messages.len() >= ROOM_HISTORY {
             inner.messages.pop_front();
         }
@@ -157,6 +151,20 @@ impl Room {
         )
     }
 
+    /// The latest `count` messages as the person sees them in notes,
+    /// oldest first, and how many older ones the room keeps besides.
+    pub(crate) fn shown(&self, count: usize) -> (Vec<String>, usize) {
+        let inner = self.inner();
+        let skip = inner.messages.len().saturating_sub(count);
+        let lines = inner
+            .messages
+            .iter()
+            .skip(skip)
+            .map(|message| note(&message.author, &message.text))
+            .collect();
+        (lines, skip)
+    }
+
     fn host_posts(&self) -> u64 {
         self.inner().host_posts
     }
@@ -191,6 +199,17 @@ impl Room {
 
     fn set_open(&self, open: bool) {
         self.inner().closed = !open;
+    }
+}
+
+/// A room message as the person sees it, on one line, safe to print:
+/// `room: <who>: <text escaped>`, flagged as guest prompts are, on every
+/// surface: `WARNING possible prompt injection (...): room: ...`.
+fn note(author: &Author, text: &str) -> String {
+    let note = format!("room: {}: {}", who(author), escaped(text));
+    match flagged(author, text) {
+        Some(warning) => format!("WARNING {warning}: {note}"),
+        None => note,
     }
 }
 

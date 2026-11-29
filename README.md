@@ -192,7 +192,8 @@ Other clients take the same command wherever they name an agent's
 command, for example `sheprd-acp -- tma acp -- opencode acp`. Type
 `/tma` in the client for the link to send (tma answers it, the agent
 never sees it), and `/tma mode <mode>`, `/tma guests`, `/tma kick <name>`,
-`/tma lock`, `/tma unlock`, or `/tma stop` to control the share.
+`/tma lock`, `/tma unlock`, `/tma room [text | mute <name> | unmute
+<name> | close | open]`, or `/tma stop` to control the share.
 `tma acp --reviewer` adds a reviewer link to `/tma`'s answer: reviewers
 read, wake when a turn ends, and post notes, which `/tma` lists; they
 can never prompt the agent.

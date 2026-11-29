@@ -937,8 +937,14 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   sent to the agent: the paste block and how input is approved, recent
   notes and why the share could not start (in fenced blocks, one line
   each: they carry guest or relay text), and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
+  `room [text | mute <name> | unmute <name> | close | open]`, and
   `stop`. Only the client sends `session/prompt`, so only the person can
-  use it.
+  use it. `/tma room` shows the room's latest 20 messages the way notes
+  are shown (escaped, flagged, one line each in a fence), since the last 8
+  notes may not hold them all; the other `room` forms call the same code
+  as the `share_room_*` tools (`room::tool`), so mutes and closes wait for
+  the relay as there. Room messages never reach the ACP agent: `tma acp`
+  has no tma tools for it, and `/tma` answers go to the client alone.
 - **Reviewers** (#19, `tma acp --reviewer`): the reviewer link and its
   paste block are in `/tma`'s answer (printable, in a code block). The
   conversation goes to the host with its typed status (`State::rendered`,
