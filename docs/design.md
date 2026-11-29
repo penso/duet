@@ -661,9 +661,18 @@ sequenceDiagram
    their word, unless they also answer, and the answer is untrusted
    anyway. The same rule locks out a specialist whose MCP client
    reconnects: its second connection is a new guest.
-5. **The answer** goes to the host's agent fenced with a random mark and
-   labelled as another agent's untrusted advice, control characters
-   replaced. Timeouts and failures say the access has ended.
+5. **The answer** goes to the host's agent labelled as another agent's
+   untrusted advice, control characters replaced, inside
+   `<tma-untrusted source="specialist NAME">` (`injection::untrusted_block`,
+   so the answer cannot close it or forge a guest-prompt frame; see
+   [Threat model](#threat-model-prompt-injection)). What
+   `injection::scan` flags in it is named in the label (`tma flags it:
+   possible prompt injection (...)`) and in the audit line's `injection`.
+   Timeouts and failures say the access has ended. The specialist's side
+   is the same as for any guest: the briefing and the session it reads
+   come in untrusted-data blocks, and in a shared session the invitation
+   reaches its agent framed as a guest prompt, with that session's
+   scanner and supervisor in front of it.
 6. **Audit**: every ask, refused or not, is one JSON line in
    `$XDG_STATE_HOME/tma/specialists.log` (else `~/.local/state/tma/`,
    rotated past 1 MiB): time, specialist, question length, file names and
@@ -792,6 +801,10 @@ person for the guest.
   `Asked::message`, `Asked::delivering`), on the bar, the approve pane,
   elicitation, and opencode forms. Sheprd draws its own dialog, so tma adds
   a supervisor note beside it. False positives cost one question.
+- **Specialist answers** (`specialist::message::framed`): another agent's
+  text that no person approves on the way in, so it arrives as an
+  untrusted-data block (defused like the rest) with the scanner's flags in
+  its label; see [Specialists](#specialists).
 
 ### Into guest agents
 

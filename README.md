@@ -280,7 +280,8 @@ a second read-only share holding the question, and answers with
 `send_message` on your share. That prompt sits in its shared session, so
 anyone else who can read that session could follow it too; the dialog
 says so, and only the first guest in each share is let in and heard. Its answer comes back to your agent labelled
-as another agent's untrusted advice. The share ends with the answer, or
+as another agent's untrusted advice, inside a `<tma-untrusted>` block it
+cannot close, with any likely prompt injection flagged. The share ends with the answer, or
 after the timeout (5 minutes; `--timeout-secs`, 30 s to 30 min).
 
 `include_code` sends only files git tracks in this repository: ignored,

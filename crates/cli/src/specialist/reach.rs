@@ -391,7 +391,7 @@ async fn prompt(channel: &mut Channel, text: &str) -> Result<(), String> {
         let said = result["content"][0]["text"].as_str().unwrap_or("refused");
         return Err(format!(
             "the specialist's session did not take the question: {}",
-            crate::host::printable(said, 200)
+            crate::host::printable(&tma_protocol::injection::defuse(said), 200)
         ));
     }
     Ok(())

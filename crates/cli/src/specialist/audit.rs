@@ -38,6 +38,9 @@ pub(crate) struct Record {
     /// `cancelled`.
     pub(crate) outcome: &'static str,
     pub(crate) answer_chars: usize,
+    /// What `injection::scan` flagged in the answer (labels only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) injection: Vec<&'static str>,
     /// Guests that joined the specialist's read-only share.
     pub(crate) joined: usize,
 }
@@ -60,6 +63,7 @@ impl Record {
             approval: Approval::Refused,
             outcome: "not_sent",
             answer_chars: 0,
+            injection: Vec::new(),
             joined: 0,
         }
     }

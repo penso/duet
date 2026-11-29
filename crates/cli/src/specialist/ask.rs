@@ -216,6 +216,10 @@ pub(crate) async fn ask(
         Ended::Answered { text, cut } => {
             record.outcome = "answered";
             record.answer_chars = text.chars().count();
+            record.injection = tma_protocol::injection::scan(&text)
+                .into_iter()
+                .map(tma_protocol::injection::Flag::label)
+                .collect();
             Ok(message::framed(&specialist.name, &text, cut))
         },
         Ended::TimedOut => {
