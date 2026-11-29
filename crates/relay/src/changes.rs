@@ -3,6 +3,12 @@
 //! Every screen output, resize, conversation update, mode change, and guest
 //! note bumps the sequence. `wait_for_change` returns as soon as it moves
 //! past what the guest last saw, or when its timeout runs out.
+//!
+//! A guest can also wait for a turn's end (`wait_for_change { turn: true }`,
+//! what a reviewer does): for a conversation, the host says when its agent
+//! goes from working to idle ([`Change::TurnEnded`]); for a screen, which
+//! says no such thing, it is a guess: the screen changed, then stayed still
+//! for [`QUIET`].
 
 use std::time::Duration;
 
@@ -20,6 +26,10 @@ pub(crate) const MAX_WAIT: Duration = Duration::from_secs(60);
 /// redraw, a spinner) settle before answering, so one change is one wake.
 const SETTLE: Duration = Duration::from_millis(150);
 
+/// How long a screen must stay still after changing to count as a turn's
+/// end, for screens: a guess, since an agent can think silently longer.
+pub(crate) const QUIET: Duration = Duration::from_secs(3);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Change {
@@ -28,16 +38,19 @@ pub(crate) enum Change {
     Conversation,
     Mode,
     GuestNote,
+    /// The host's agent finished a turn: it went from working to idle.
+    TurnEnded,
     /// The host left or the session expired: nothing will change again.
     Ended,
 }
 
-const KINDS: [Change; 6] = [
+const KINDS: [Change; 7] = [
     Change::Screen,
     Change::Size,
     Change::Conversation,
     Change::Mode,
     Change::GuestNote,
+    Change::TurnEnded,
     Change::Ended,
 ];
 
@@ -46,6 +59,8 @@ const KINDS: [Change; 6] = [
 struct Seqs {
     seq: u64,
     last: [u64; KINDS.len()],
+    /// Turns ended so far.
+    turns: u64,
 }
 
 impl Seqs {
@@ -60,6 +75,10 @@ impl Seqs {
 
     fn ended(&self) -> bool {
         self.last[Change::Ended as usize] > 0
+    }
+
+    fn at(&self, change: Change) -> u64 {
+        self.last[change as usize]
     }
 }
 
@@ -95,6 +114,9 @@ impl Changes {
         self.tx.send_modify(|seqs| {
             seqs.seq += 1;
             seqs.last[change as usize] = seqs.seq;
+            if change == Change::TurnEnded {
+                seqs.turns += 1;
+            }
         });
         self.feed.send_replace(self.seq());
     }
@@ -108,6 +130,12 @@ impl Changes {
     /// Whether the session ended: nothing will change again.
     pub(crate) fn ended(&self) -> bool {
         self.tx.borrow().ended()
+    }
+
+    /// Turns ended so far.
+    #[cfg(test)]
+    pub(crate) fn turns(&self) -> u64 {
+        self.tx.borrow().turns
     }
 
     pub(crate) fn seq(&self) -> u64 {
@@ -154,9 +182,95 @@ impl Waiter {
     }
 }
 
+/// What a guest waits for: any change, or a turn's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Until {
+    Change,
+    /// The host's word that a turn ended.
+    TurnEnded,
+    /// The screen changed after `since`, then stayed still for `QUIET`.
+    ScreenQuiet {
+        quiet: Duration,
+    },
+}
+
+impl Waiter {
+    /// Wait for `until`; [`Until::Change`] is [`Waiter::wait`]. A turn
+    /// wait reports `turn_ended` among the changes when it saw one.
+    pub(crate) async fn wait_until(self, until: Until, since: u64, timeout: Duration) -> Report {
+        match until {
+            Until::Change => self.wait(since, timeout).await,
+            Until::TurnEnded => self.wait_turn(since, timeout).await,
+            Until::ScreenQuiet { quiet } => self.wait_quiet(since, timeout, quiet).await,
+        }
+    }
+
+    async fn wait_turn(mut self, since: u64, timeout: Duration) -> Report {
+        let done = |seqs: &Seqs| seqs.at(Change::TurnEnded) > since || seqs.ended();
+        let woke = tokio::time::timeout(timeout, self.0.wait_for(done))
+            .await
+            .is_ok_and(|seen| seen.is_ok());
+        let seqs = *self.0.borrow();
+        Report {
+            seq: seqs.seq,
+            changed: seqs.changed_since(since),
+            timed_out: !woke,
+        }
+    }
+
+    async fn wait_quiet(mut self, since: u64, timeout: Duration, quiet: Duration) -> Report {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let screen = |seqs: &Seqs| seqs.at(Change::Screen) > since || seqs.ended();
+        let mut quiet_seen = false;
+        if tokio::time::timeout_at(deadline, self.0.wait_for(screen))
+            .await
+            .is_ok_and(|seen| seen.is_ok())
+        {
+            // Then still for `quiet` after the last change, within the
+            // deadline; a session that ends stops the wait.
+            loop {
+                if self.0.borrow_and_update().ended() {
+                    break;
+                }
+                let until = tokio::time::Instant::now() + quiet;
+                match tokio::time::timeout_at(until.min(deadline), self.0.changed()).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        quiet_seen = until <= deadline;
+                        break;
+                    },
+                }
+            }
+        }
+        let seqs = *self.0.borrow();
+        let mut changed = seqs.changed_since(since);
+        if quiet_seen && !changed.contains(&Change::TurnEnded) {
+            changed.push(Change::TurnEnded);
+        }
+        Report {
+            seq: seqs.seq,
+            timed_out: !quiet_seen && !seqs.ended(),
+            changed,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One sequence: a turn's end advances #17's web feed like any change,
+    /// and waiters and pages agree on the number.
+    #[test]
+    fn turns_and_the_web_feed_share_one_sequence() {
+        let changes = Changes::default();
+        let feed = changes.feed();
+        changes.bump(Change::Conversation);
+        changes.bump(Change::TurnEnded);
+        assert_eq!(*feed.borrow(), 2);
+        assert_eq!(changes.seq(), 2);
+    }
 
     #[tokio::test]
     async fn returns_at_once_when_behind() {
@@ -198,6 +312,59 @@ mod tests {
         let waiter = changes.waiter().unwrap_or_else(|_| unreachable!());
         let report = waiter.wait(1, Duration::from_secs(5)).await;
         assert!(!report.timed_out);
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[tokio::test]
+    async fn a_turn_wait_skips_other_changes() {
+        let changes = std::sync::Arc::new(Changes::default());
+        let waiter = changes.waiter().unwrap_or_else(|_| unreachable!());
+        let task = tokio::spawn(waiter.wait_until(Until::TurnEnded, 0, Duration::from_secs(30)));
+        tokio::time::sleep(20 * MS).await;
+        changes.bump(Change::Conversation);
+        tokio::time::sleep(100 * MS).await;
+        assert!(!task.is_finished(), "a conversation update is not a turn");
+        changes.bump(Change::TurnEnded);
+        let report = task.await.unwrap_or_else(|_| unreachable!());
+        assert!(!report.timed_out);
+        assert_eq!(report.changed, [Change::Conversation, Change::TurnEnded]);
+    }
+
+    #[tokio::test]
+    async fn a_screen_turn_ends_once_the_screen_is_still() {
+        let changes = std::sync::Arc::new(Changes::default());
+        let waiter = changes.waiter().unwrap_or_else(|_| unreachable!());
+        let quiet = Until::ScreenQuiet { quiet: 200 * MS };
+        let task = tokio::spawn(waiter.wait_until(quiet, 0, Duration::from_secs(30)));
+        for _ in 0..5 {
+            tokio::time::sleep(50 * MS).await;
+            changes.bump(Change::Screen);
+        }
+        tokio::time::sleep(50 * MS).await;
+        assert!(!task.is_finished(), "still drawing");
+        let report = task.await.unwrap_or_else(|_| unreachable!());
+        assert!(!report.timed_out);
+        assert_eq!(report.seq, 5);
+        assert_eq!(report.changed, [Change::Screen, Change::TurnEnded]);
+    }
+
+    #[tokio::test]
+    async fn a_busy_or_silent_screen_times_out() {
+        let changes = std::sync::Arc::new(Changes::default());
+        let quiet = Until::ScreenQuiet { quiet: 200 * MS };
+        let silent = changes.waiter().unwrap_or_else(|_| unreachable!());
+        let report = silent.wait_until(quiet, 0, 100 * MS).await;
+        assert!(report.timed_out && report.changed.is_empty());
+        let busy = changes.waiter().unwrap_or_else(|_| unreachable!());
+        let task = tokio::spawn(busy.wait_until(quiet, 0, 400 * MS));
+        for _ in 0..12 {
+            tokio::time::sleep(50 * MS).await;
+            changes.bump(Change::Screen);
+        }
+        let report = task.await.unwrap_or_else(|_| unreachable!());
+        assert!(report.timed_out);
+        assert!(!report.changed.contains(&Change::TurnEnded));
     }
 
     #[test]

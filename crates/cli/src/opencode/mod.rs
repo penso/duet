@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    conversation::{Conversation, Item, MAX_ITEMS, Status, ToolStatus},
+    conversation::{Conversation, Item, MAX_ITEMS, Rendered, Status, ToolStatus},
     transcript::tool_title,
 };
 
@@ -41,7 +41,7 @@ pub(crate) struct Opencode {
 /// What connecting returns: the session and its conversation as text.
 pub(crate) struct Connected {
     pub(crate) session: Opencode,
-    pub(crate) conversation: watch::Receiver<String>,
+    pub(crate) conversation: watch::Receiver<Rendered>,
 }
 
 /// `$XDG_STATE_HOME/opencode/service.json`, or under `~/.local/state`.
@@ -174,7 +174,7 @@ impl Opencode {
             .context("opencode has no session in this directory")
     }
 
-    async fn conversation(&self) -> anyhow::Result<String> {
+    async fn conversation(&self) -> anyhow::Result<Rendered> {
         let limit = MAX_ITEMS.to_string();
         let messages = self
             .get(
@@ -185,7 +185,7 @@ impl Opencode {
         Ok(render(&messages["data"]))
     }
 
-    async fn follow(self, updates: watch::Sender<String>) {
+    async fn follow(self, updates: watch::Sender<Rendered>) {
         let mut interval = tokio::time::interval(POLL);
         while !updates.is_closed() {
             interval.tick().await;
@@ -260,10 +260,10 @@ fn pick_session(sessions: &Value, active: &Value, cwd: &str) -> Option<String> {
 }
 
 /// opencode messages, newest first, as conversation text.
-fn render(messages: &Value) -> String {
+fn render(messages: &Value) -> Rendered {
     let mut conversation = Conversation::new("opencode");
     let Some(messages) = messages.as_array() else {
-        return conversation.render();
+        return conversation.rendered();
     };
     for message in messages.iter().rev() {
         match message["type"].as_str() {
@@ -281,7 +281,7 @@ fn render(messages: &Value) -> String {
             _ => {},
         }
     }
-    conversation.render()
+    conversation.rendered()
 }
 
 fn assistant(message: &Value, conversation: &mut Conversation) {
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn renders_an_opencode_session() -> serde_json::Result<()> {
         let page: Value = serde_json::from_str(FIXTURE)?;
-        let text = render(&page["data"]);
+        let text = render(&page["data"]).text;
         let expected = "### Person\nclean up the build\n\n\
             ### opencode\nChecking disk use first.\n\n\
             - [done] shell: df -h\n\
@@ -393,7 +393,7 @@ mod live {
     async fn reads_a_live_session() -> anyhow::Result<()> {
         let dir = std::env::var("TMA_OPENCODE_DIR")?;
         let connected = Opencode::connect(&dir).await?;
-        let text = connected.conversation.borrow().clone();
+        let text = connected.conversation.borrow().text.clone();
         println!("{text}");
         assert!(text.contains("(agent is"));
         Ok(())
