@@ -336,6 +336,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_for_one_guest_takes_no_second() {
+        let Opened {
+            session,
+            from_guests: _from_guests,
+        } = opened(Mode::ReadOnly, Duration::from_secs(60));
+        session.admit_at_most(1);
+        let first = call(&session.guest(), INIT).await;
+        assert!(first.get("result").is_some(), "{first}");
+        let second = call(&session.guest(), INIT).await;
+        assert!(second.get("error").is_some(), "{second}");
+    }
+
+    #[tokio::test]
     async fn input_goes_to_the_host_and_waits_for_its_answer() {
         let Opened {
             session,

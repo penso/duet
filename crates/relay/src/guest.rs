@@ -50,7 +50,7 @@ pub(crate) fn summary(session: &SharedSession) -> Summary {
         label: guard.label.clone(),
         mode: guard.mode,
         expires_in: guard.expires_at.saturating_duration_since(Instant::now()),
-        locked: guard.guests.locked,
+        locked: guard.guests.closed(),
     }
 }
 
@@ -120,10 +120,15 @@ impl Guests {
         }
     }
 
+    /// Closed to new guests: locked by the host, or every admission used.
+    pub(crate) fn closed(&self) -> bool {
+        self.locked || self.admit == Some(0)
+    }
+
     /// Admit a new guest connecting with MCP client `client`. Returns the
     /// guest and the token it must send on every later request.
     pub(crate) fn join(&mut self, client: &str) -> Result<(Guest, String), JoinError> {
-        if self.locked || self.admit == Some(0) {
+        if self.closed() {
             return Err(JoinError::Locked);
         }
         if self.entries.len() >= self.max {
@@ -261,7 +266,9 @@ mod tests {
             admit: Some(1),
             ..Guests::default()
         };
+        assert!(!guests.closed());
         assert_eq!(guests.join("specialist")?.0.id, "g1");
+        assert!(guests.closed(), "reported closed, as a locked share is");
         assert_eq!(guests.join("onlooker").err(), Some(JoinError::Locked));
         guests.remove("g1");
         assert_eq!(
