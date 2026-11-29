@@ -88,6 +88,19 @@ pub enum HostMessage {
         /// and left out when it is the session.
         #[serde(default, skip_serializing_if = "Delivery::is_session")]
         delivery: Delivery,
+        /// Why the host refused it, when a limit or rule of its own did:
+        /// the relay tells the guest. Absent otherwise, and from hosts
+        /// that predate limits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<Refusal>,
+    },
+    /// Give one guest, by [`Guest::id`], a mode of its own, or with `None`
+    /// put it back on the share's mode. The relay uses it to refuse early;
+    /// the host still decides. Relays that predate it ignore it.
+    GuestMode {
+        guest: String,
+        #[serde(default)]
+        mode: Option<Mode>,
     },
     /// Ask for the guest list; the relay answers [`RelayMessage::Guests`].
     ListGuests,
@@ -173,6 +186,31 @@ impl Delivery {
     pub fn is_session(&self) -> bool {
         *self == Self::Session
     }
+}
+
+/// Why the host refused guest input or a mode request on its own limits,
+/// for [`HostMessage::Done`]. The outcome is then [`Outcome::NotAllowed`],
+/// so relays that predate it still refuse.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Refusal {
+    /// The guest used up one of its budgets.
+    Budget { budget: Budget, limit: u64 },
+    /// One of the host's rules refused the input. `rule` is the rule's
+    /// name, host-chosen text: clean it before showing it.
+    Rule { rule: String },
+}
+
+/// A per-guest budget the host sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Budget {
+    /// Prompts the guest may send.
+    Prompts,
+    /// Characters, over all its prompts.
+    PromptChars,
+    /// Requests the host handles (input and mode requests) per minute.
+    RequestsPerMinute,
 }
 
 /// What happened to a guest request. The host decides; the relay relays.
@@ -417,6 +455,7 @@ mod tests {
             request_id: 3,
             outcome: Outcome::Done,
             delivery: Delivery::Session,
+            refusal: None,
         };
         let json = serde_json::to_string(&session)?;
         assert!(
@@ -429,10 +468,46 @@ mod tests {
             request_id: 3,
             outcome: Outcome::Done,
             delivery: Delivery::Inbox,
+            refusal: None,
         };
         let json = serde_json::to_string(&inbox)?;
         assert!(json.contains(r#""delivery":"inbox""#), "{json}");
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, inbox);
+        Ok(())
+    }
+
+    #[test]
+    fn refusals_are_optional_and_name_what_refused() -> Result<(), serde_json::Error> {
+        let done = HostMessage::Done {
+            request_id: 4,
+            outcome: Outcome::NotAllowed,
+            delivery: Delivery::Session,
+            refusal: Some(Refusal::Rule {
+                rule: "no-push".into(),
+            }),
+        };
+        let json = serde_json::to_string(&done)?;
+        assert!(
+            json.contains(r#""refusal":{"kind":"rule","rule":"no-push"}"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<HostMessage>(&json)?, done);
+        let budget = Refusal::Budget {
+            budget: Budget::RequestsPerMinute,
+            limit: 6,
+        };
+        let json = serde_json::to_string(&budget)?;
+        assert_eq!(
+            json,
+            r#"{"kind":"budget","budget":"requests_per_minute","limit":6}"#
+        );
+        let mode = HostMessage::GuestMode {
+            guest: "g2".into(),
+            mode: None,
+        };
+        let json = serde_json::to_string(&mode)?;
+        assert_eq!(json, r#"{"type":"guest_mode","guest":"g2","mode":null}"#);
+        assert_eq!(serde_json::from_str::<HostMessage>(&json)?, mode);
         Ok(())
     }
 

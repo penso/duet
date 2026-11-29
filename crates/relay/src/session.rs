@@ -10,8 +10,12 @@ use std::{
 use tma_protocol::{
     Mode,
     code::CodeAccess,
+    guest::Guest,
     room::Author,
-    wire::{Delivery, HostMessage, MAX_CONVERSATION_BYTES, Outcome, RelayMessage, TermSize, View},
+    wire::{
+        Delivery, HostMessage, MAX_CONVERSATION_BYTES, Outcome, Refusal, RelayMessage, TermSize,
+        View,
+    },
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -82,8 +86,17 @@ pub(crate) struct Session {
     pub(crate) code: CodeAccess,
     pub(crate) code_waiters: Waiters,
     to_host: mpsc::Sender<RelayMessage>,
-    pending: HashMap<u64, oneshot::Sender<(Outcome, Delivery)>>,
+    pending: HashMap<u64, oneshot::Sender<HostAnswer>>,
     next_request: u64,
+}
+
+/// The host's answer to a guest request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostAnswer {
+    pub(crate) outcome: Outcome,
+    pub(crate) delivery: Delivery,
+    /// The host's own limit or rule that refused it, if one did.
+    pub(crate) refusal: Option<Refusal>,
 }
 
 /// Too many requests are already waiting on the host, or it is gone.
@@ -135,7 +148,7 @@ impl Session {
     pub(crate) fn request(
         &mut self,
         message: impl FnOnce(u64) -> RelayMessage,
-    ) -> Result<oneshot::Receiver<(Outcome, Delivery)>, Busy> {
+    ) -> Result<oneshot::Receiver<HostAnswer>, Busy> {
         self.pending.retain(|_, waiter| !waiter.is_closed());
         if self.pending.len() >= MAX_PENDING {
             return Err(Busy);
@@ -149,10 +162,16 @@ impl Session {
     }
 
     /// The host answered request `id`. Unknown ids are ignored.
-    pub(crate) fn resolve(&mut self, id: u64, outcome: Outcome, delivery: Delivery) {
+    pub(crate) fn resolve(&mut self, id: u64, answer: HostAnswer) {
         if let Some(waiter) = self.pending.remove(&id) {
-            let _ = waiter.send((outcome, delivery));
+            let _ = waiter.send(answer);
         }
+    }
+
+    /// The mode a guest acts in: its own, if the host gave it one, else
+    /// the share's. Used to refuse early; the host re-checks.
+    pub(crate) fn mode_for(&self, guest: &Guest) -> Mode {
+        self.guests.mode_of(&guest.id).unwrap_or(self.mode)
     }
 
     /// Fire-and-forget message to the host.
@@ -196,7 +215,20 @@ impl Session {
                 request_id,
                 outcome,
                 delivery,
-            } => self.resolve(request_id, outcome, delivery),
+                refusal,
+            } => self.resolve(
+                request_id,
+                HostAnswer {
+                    outcome,
+                    delivery,
+                    refusal,
+                },
+            ),
+            HostMessage::GuestMode { guest, mode } => {
+                if self.guests.set_mode(&guest, mode) {
+                    self.changes.bump(Change::Mode);
+                }
+            },
             HostMessage::ListGuests => {
                 return Applied::Reply(RelayMessage::Guests {
                     guests: self.guests.list(),

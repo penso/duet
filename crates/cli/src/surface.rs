@@ -50,7 +50,7 @@ use futures_util::future::BoxFuture;
 use tma_protocol::{Input, Mode, injection, visibility::Reach};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::host::{Answer, Note, Question, describe, escaped, what};
+use crate::host::{Answer, Note, Question, REVIEW_LIMIT, describe, escaped, what};
 
 /// What a guest asks the person to allow.
 #[derive(Clone, Debug)]
@@ -61,6 +61,16 @@ pub(crate) enum Request {
     /// `repo` is its name, already safe to print.
     Code {
         repo: String,
+    },
+    /// The host's own agent wants to give guests more: a mode, a looser
+    /// budget or rule. Safe to print, already whole: "give guest Alex
+    /// (codex, g2) mode auto for 10 min". The agent may have been asked by
+    /// a guest, so the person decides. `bypass` when the change gives a
+    /// guest bypass, now or when a time box ends: only a surface on this
+    /// machine may allow that ([`Asked::gives_bypass`]).
+    Grant {
+        change: String,
+        bypass: bool,
     },
 }
 
@@ -83,6 +93,13 @@ impl Asked {
                 "{} wants to read this repo's code ({repo}), read-only, for the share",
                 self.who
             ),
+            Request::Grant { change, .. } => {
+                let question = format!("{} wants to {change}", self.who);
+                if question.len() > REVIEW_LIMIT {
+                    return None;
+                }
+                question
+            },
         };
         Some(self.warned(line))
     }
@@ -103,8 +120,19 @@ impl Asked {
                  share ends",
                 self.who
             ),
+            Request::Grant { change, .. } => format!("{} wants tma to {change}", self.who),
         };
         Some(self.warned(message))
+    }
+
+    /// Whether a yes gives bypass, which turns supervision off: a mode
+    /// request for it, or the host agent's change that gives it.
+    pub(crate) fn gives_bypass(&self) -> bool {
+        match &self.request {
+            Request::Mode(mode) => *mode == Mode::Bypass,
+            Request::Grant { bypass, .. } => *bypass,
+            Request::Input(_) | Request::Code { .. } => false,
+        }
     }
 
     /// The note shown before input the mode allows is delivered.
@@ -115,7 +143,7 @@ impl Asked {
                 let note = format!("delivering for {}: {}", self.who, what(input));
                 Some(self.warned(note))
             },
-            Request::Mode(_) | Request::Code { .. } => None,
+            Request::Mode(_) | Request::Code { .. } | Request::Grant { .. } => None,
         }
     }
 
@@ -125,7 +153,7 @@ impl Asked {
     pub(crate) fn warning(&self) -> Option<String> {
         match &self.request {
             Request::Input(input) => injection::warning(&input.injection_flags()),
-            Request::Mode(_) | Request::Code { .. } => None,
+            Request::Mode(_) | Request::Code { .. } | Request::Grant { .. } => None,
         }
     }
 
@@ -446,6 +474,35 @@ pub(crate) mod tests {
             .send(false);
         assert!(!showing.await?, "an unconfirmed note counted as shown");
         Ok(())
+    }
+
+    #[test]
+    fn grants_name_the_agent_and_the_change_whole() {
+        let asked = Asked {
+            who: "your agent".into(),
+            request: Request::Grant {
+                change: "give guest Bob (codex, g2) mode auto for 10 min".into(),
+                bypass: false,
+            },
+        };
+        assert_eq!(
+            asked.line().as_deref(),
+            Some("your agent wants to give guest Bob (codex, g2) mode auto for 10 min")
+        );
+        assert_eq!(
+            asked.message().as_deref(),
+            Some("your agent wants tma to give guest Bob (codex, g2) mode auto for 10 min")
+        );
+        assert_eq!(asked.delivering(), None, "a grant is always asked");
+        let long = Asked {
+            who: "your agent".into(),
+            request: Request::Grant {
+                change: "x".repeat(REVIEW_LIMIT),
+                bypass: false,
+            },
+        };
+        assert_eq!(long.line(), None, "too long to review is never cut");
+        assert_eq!(long.message(), None);
     }
 
     #[tokio::test]

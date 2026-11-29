@@ -83,10 +83,7 @@ impl Surface for FormSurface {
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
         let (session, timeout) = (self.session.clone(), self.timeout);
         let message = asked.message();
-        let field = match asked.request {
-            Request::Code { .. } => CODE_FIELD,
-            _ => INPUT_FIELD,
-        };
+        let field = field(&asked.request);
         Box::pin(async move {
             let Some(message) = message else {
                 return Answer::Unavailable;
@@ -110,10 +107,22 @@ impl Surface for FormSurface {
     }
 }
 
-const INPUT_FIELD: &str =
-    "Let it through to your agent? It comes from a guest of your shared session, not from you.";
-const CODE_FIELD: &str = "Let this guest read the code, read-only, until the share ends? It \
-                          comes from a guest of your shared session, not from you.";
+/// What the yes or no field asks, by what a yes does.
+fn field(request: &Request) -> &'static str {
+    match request {
+        Request::Grant { .. } => {
+            "Give guests this? Your agent asks, but a guest may have asked it to."
+        },
+        Request::Code { .. } => {
+            "Let this guest read the code, read-only, until the share ends? It comes from a \
+             guest of your shared session, not from you."
+        },
+        Request::Input(_) | Request::Mode(_) => {
+            "Let it through to your agent? It comes from a guest of your shared session, not \
+             from you."
+        },
+    }
+}
 
 /// The form: the whole question as its title, and one yes or no field
 /// with no selected, so Enter alone refuses.
@@ -227,7 +236,7 @@ mod tests {
     #[test]
     fn the_form_asks_the_whole_question_with_no_selected() {
         let message = bob_asks("run the tests\n").message().unwrap_or_default();
-        let form = form(&message, INPUT_FIELD);
+        let form = form(&message, field(&bob_asks("x").request));
         assert_eq!(
             form["title"],
             "guest Bob (codex, g2) via tma asks: run the tests\\n"
@@ -347,5 +356,14 @@ mod tests {
         let probed = FormSurface::new(Opencode::at("http://127.0.0.1:9", "ses_1")?).await;
         assert!(!probed.reach().asks, "no forms without a server");
         Ok(())
+    }
+
+    /// Each question's field says what a yes does: a code question lets a
+    /// guest read, it sends nothing to the agent.
+    #[test]
+    fn a_code_question_asks_about_reading_the_code() {
+        let code = field(&Request::Code { repo: "tma".into() });
+        assert!(code.starts_with("Let this guest read the code"), "{code}");
+        assert_ne!(code, field(&bob_asks("x").request));
     }
 }

@@ -221,6 +221,22 @@ mod tests {
         Ok(())
     }
 
+    /// A prompt is one submit, whatever its line breaks: the budget
+    /// charges it as one prompt (`rights::budget`).
+    #[tokio::test]
+    async fn a_prompt_with_line_breaks_submits_once() -> anyhow::Result<()> {
+        let (tx, typed) = std::sync::mpsc::channel();
+        let prompt = Input::Prompt {
+            text: "echo one\recho two\necho three".into(),
+        };
+        Sink::Pty(tx).deliver(&prompt, "guest Bob (g2)").await?;
+        let line = typed.recv()?;
+        assert!(!line.contains(&b'\r') && !line.contains(&b'\n'), "{line:?}");
+        assert_eq!(typed.recv()?, b"\r".to_vec());
+        assert!(typed.try_recv().is_err(), "one Enter only");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn channel_prompts_are_framed() -> anyhow::Result<()> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);

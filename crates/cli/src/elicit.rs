@@ -175,6 +175,11 @@ fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, 
              hidden. From a guest of your shared session, not from you."
                 .into(),
         ),
+        Request::Grant { .. } => (
+            "Give guests this",
+            "Your agent asks, but a guest may have asked it to: say yes only if you want it."
+                .into(),
+        ),
         Request::Input(_) if inbox => (
             "Put it in tma's inbox",
             format!(
