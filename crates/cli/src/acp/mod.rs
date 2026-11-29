@@ -252,6 +252,7 @@ async fn serve(
         about,
         host_link: link.host_link.clone(),
         review_link: link.review_link.clone(),
+        rights: link.rights.clone(),
         events: events_tx.clone(),
         ledger: ledger.clone(),
         room: link.room.clone(),

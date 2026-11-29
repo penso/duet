@@ -160,6 +160,7 @@ async fn the_host_page_link_is_shown_in_tma_as_text() -> anyhow::Result<()> {
         about: "Guests read this session.".into(),
         review_link: None,
         host_link: Some("http://r.example/h/s/secret\n~~~\n![](http://evil.example/x)".into()),
+        rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
         ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
         room: crate::room::Room::default(),
@@ -252,6 +253,7 @@ async fn tma_says_acp_usage_is_unknown() -> anyhow::Result<()> {
         events,
         ledger: ledger.clone(),
         room: crate::room::Room::default(),
+        rights: crate::rights::Rights::new(Mode::ReadOnly),
     });
     let said = tma_says(&mut rig, 3).await?;
     assert!(said.contains("tokens and cost are unknown"), "{said}");
@@ -280,6 +282,7 @@ async fn the_person_reads_and_runs_the_room_from_the_client() -> anyhow::Result<
         about: "Guests read this session.".into(),
         review_link: None,
         host_link: None,
+        rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
         room: room.clone(),
         ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),

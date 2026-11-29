@@ -7,7 +7,7 @@
  * child and is its MCP client:
  *
  * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] [--record]`,
- *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit|reviews|forward <n>`,
+ *   `/tma status|stop|guests|guest-mode|limits|rules|kick <guest>|lock|unlock|audit|reviews|forward <n>`,
  *   `/tma room [text | mute <guest> | unmute <guest> | close | open]`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
@@ -69,7 +69,41 @@ function guestPrompt(text: string): { name: string; text: string } | undefined {
 }
 
 const MODES = ["read-only", "ask", "auto", "bypass"];
-const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit", "room", "reviews", "forward"];
+const COMMANDS = ["share", "status", "stop", "guests", "guest-mode", "limits", "rules", "kick", "lock", "unlock", "audit", "room", "reviews", "forward"];
+
+/** Words of a `/tma` command line; "double" or 'single' quotes keep spaces. */
+function words(line: string): string[] {
+	const found: string[] = [];
+	for (const match of line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+		found.push(match[1] ?? match[2] ?? match[3] ?? "");
+	}
+	return found;
+}
+
+/** `/tma limits [prompts N] [chars N] [per-minute N]`: what `share_limits` takes. */
+function limits(rest: string[]): Json | string {
+	const keys: Record<string, string> = { prompts: "max_prompts", chars: "max_prompt_chars", "per-minute": "requests_per_minute" };
+	const call: Json = {};
+	for (let i = 0; i < rest.length; i += 2) {
+		const key = keys[rest[i]];
+		const value = rest[i + 1];
+		if (!key || value === undefined || !/^\d+$/.test(value)) return "usage: /tma limits [prompts N] [chars N] [per-minute N]";
+		call[key] = Number(value);
+	}
+	return call;
+}
+
+/** `/tma rules [deny <pattern>]... [allow <pattern>]... [questions-only]`: what `share_rules` takes. */
+function rules(rest: string[]): Json | string {
+	const call: Json = { deny: [], allow: [], questions_only: false };
+	for (let i = 0; i < rest.length; i++) {
+		const word = rest[i];
+		if (word === "questions-only") call.questions_only = true;
+		else if ((word === "deny" || word === "allow") && rest[i + 1] !== undefined) call[word].push(rest[++i]);
+		else return 'usage: /tma rules [deny "<pattern>"]... [allow "<pattern>"]... [questions-only]';
+	}
+	return call;
+}
 
 type Json = any;
 
@@ -289,7 +323,7 @@ export default function (pi: ExtensionAPI) {
 			const left = deadline - Date.now();
 			if (!ui?.hasUI || left <= 0) throw new Error("nobody answered");
 			const signal = AbortSignal.timeout(left);
-			const allowed = await ask(ui, "tma: a guest asks", String(params?.message ?? ""), signal);
+			const allowed = await ask(ui, "tma asks", String(params?.message ?? ""), signal);
 			if (signal.aborted) throw new Error("nobody answered in time");
 			return allowed ? { action: "accept", content: { allow: true } } : { action: "decline" };
 		});
@@ -398,7 +432,7 @@ export default function (pi: ExtensionAPI) {
 
 	/** `/tma <command>` as tool calls. */
 	function parse(args: string): { name: string; args: Json } | string {
-		const [command = "", ...rest] = args.trim().split(/\s+/);
+		const [command = "", ...rest] = words(args.trim());
 		switch (command) {
 			case "share": {
 				const share: Json = {};
@@ -418,6 +452,24 @@ export default function (pi: ExtensionAPI) {
 			case "audit":
 			case "reviews":
 				return { name: `share_${command}`, args: {} };
+			case "guest-mode": {
+				// `[guest] <mode> [minutes]`; no guest sets the share's mode.
+				const call: Json = {};
+				const guest: string[] = [];
+				for (const word of rest) {
+					if (MODES.includes(word) || word === "default") call.mode = word;
+					else if (/^\d+$/.test(word)) call.minutes = Number(word);
+					else guest.push(word);
+				}
+				if (!call.mode) return "say which mode: /tma guest-mode [guest] <read-only|ask|auto|bypass|default> [minutes]";
+				if (guest.length) call.guest = guest.join(" ");
+				return { name: "share_guest_mode", args: call };
+			}
+			case "limits":
+			case "rules": {
+				const call = command === "limits" ? limits(rest) : rules(rest);
+				return typeof call === "string" ? call : { name: `share_${command}`, args: call };
+			}
 			case "forward":
 				return /^\d+$/.test(rest[0] ?? "")
 					? { name: "share_forward_review", args: { id: Number(rest[0]) } }
@@ -448,10 +500,10 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] [--record] | status | stop | guests | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n>";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] [--record] | status | stop | guests | guest-mode [guest] <mode> [minutes] | limits [prompts N] [chars N] [per-minute N] | rules [deny "<pattern>"] [allow "<pattern>"] [questions-only] | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n>";
 
 	pi.registerCommand("tma", {
-		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit, room, reviews",
+		description: "Share this session with tma: share, status, stop, guests, guest-mode, limits, rules, kick, lock, audit, room, reviews",
 		getArgumentCompletions: (prefix: string) => {
 			const items = COMMANDS.filter((c) => c.startsWith(prefix)).map((c) => ({ value: c, label: c }));
 			return items.length ? items : null;

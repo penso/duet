@@ -115,30 +115,6 @@ async fn the_share_closes_with_the_agent() -> Result {
     Guest::new(&share.link).wait_gone().await
 }
 
-/// A cap needs a session that reports usage: `tma share` of anything but
-/// Claude Code refuses one before sharing anything.
-#[tokio::test]
-async fn caps_on_an_unmeasured_agent_are_refused() -> Result {
-    let output = tma()
-        .args([
-            "share",
-            "--guest-max-tokens",
-            "5000",
-            "--relay",
-            "http://127.0.0.1:9",
-        ])
-        .args(["--", "sh", "-c", "true"])
-        .output()
-        .await?;
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("guest caps need a session that reports usage"),
-        "{stderr}"
-    );
-    Ok(())
-}
-
 /// The `seq N` header of a read.
 fn seq_of(text: &str) -> Result<u64> {
     let line = text.lines().next().unwrap_or_default();
@@ -475,6 +451,110 @@ async fn an_agent_shares_itself_through_tma_mcp() -> Result {
     guest.wait_gone().await?;
     let (status, _) = host.call("share_status", json!({})).await?;
     assert_eq!(status, "Not shared.");
+    Ok(())
+}
+
+/// The host gives one guest a mode of its own (after the person's yes),
+/// then rules and budgets refuse that guest's input on the host, naming
+/// why, and the guest list shows what is left.
+#[tokio::test]
+async fn guests_get_their_own_rights_budgets_and_rules() -> Result {
+    let relay = relay().await?;
+    let mut host = HostAgent::start(&relay).await?;
+    host.initialize(true).await?;
+    let (text, _) = host
+        .call("share", json!({ "mode": "read-only", "ttl_minutes": 5 }))
+        .await?;
+    let link = join_link(&text).ok_or_else(|| format!("no link in {text}"))?;
+    let guest = std::sync::Arc::new(Guest::join(&link).await?);
+    let early = guest
+        .refused("send_prompt", json!({ "text": "hi" }))
+        .await?;
+    assert!(early.contains("mode read-only"), "{early}");
+
+    host.answer = json!({ "action": "accept", "content": { "allow": true } });
+    let (granted, is_error) = host
+        .call(
+            "share_guest_mode",
+            json!({ "guest": "g1", "mode": "ask", "minutes": 5 }),
+        )
+        .await?;
+    assert!(!is_error, "{granted}");
+    // The dialog wraps to the terminal's width, whatever runs the test.
+    let asked = host.asked.pop_front().unwrap_or_default();
+    let asked = asked.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        asked.contains("your agent wants tma to give guest e2e-guest (g1) mode ask for 5 min"),
+        "{asked}"
+    );
+    // Tighter rules and budgets need no yes.
+    host.answer = json!({ "action": "decline" });
+    let (ruled, is_error) = host
+        .call("share_rules", json!({ "deny": ["git push"] }))
+        .await?;
+    assert!(!is_error, "{ruled}");
+    let (limited, is_error) = host
+        .call("share_limits", json!({ "max_prompts": 1 }))
+        .await?;
+    assert!(!is_error, "{limited}");
+    assert!(host.asked.is_empty(), "{:?}", host.asked);
+
+    let send = |text: &'static str| {
+        let guest = guest.clone();
+        tokio::spawn(async move {
+            guest
+                .call("send_prompt", json!({ "text": text }))
+                .await
+                .map_err(|error| error.to_string())
+        })
+    };
+    let (refused, is_error) = serve_until_done(&mut host, send("git push")).await?;
+    assert!(is_error, "{refused}");
+    assert!(
+        refused.contains("<tma-untrusted source=\"rule\">\ndeny-1\n</tma-untrusted>"),
+        "{refused}"
+    );
+    assert!(
+        host.asked.is_empty(),
+        "a rule refuses before anyone is asked"
+    );
+
+    host.answer = json!({ "action": "accept", "content": { "allow": true } });
+    let (approved, is_error) = serve_until_done(&mut host, send("hello")).await?;
+    assert!(!is_error, "{approved}");
+    let (over, is_error) = serve_until_done(&mut host, send("again")).await?;
+    assert!(is_error, "{over}");
+    assert!(over.contains("all 1 prompts"), "{over}");
+    // Locked, the guest cannot rejoin for a fresh budget: the agent's
+    // unlock asks first, and a no keeps it locked.
+    host.call("share_lock", json!({ "locked": true })).await?;
+    host.answer = json!({ "action": "decline" });
+    let (unlocked, is_error) = host.call("share_lock", json!({ "locked": false })).await?;
+    assert!(is_error, "unlocked without a yes: {unlocked}");
+    let asked = host.asked.back().cloned().unwrap_or_default();
+    let asked = asked.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        asked.contains("open the share to new guests again"),
+        "{asked}"
+    );
+    assert!(Guest::join(&link).await.is_err(), "rejoined a locked share");
+
+    let (guests, _) = host.call("share_guests", json!({})).await?;
+    assert!(
+        guests.contains("mode ask (its own, 5m left); 0 of 1 prompts left"),
+        "{guests}"
+    );
+    assert!(guests.contains("Rules: deny deny-1 `git push`"), "{guests}");
+    // Back on the share's mode, refused early again.
+    host.call(
+        "share_guest_mode",
+        json!({ "guest": "g1", "mode": "default" }),
+    )
+    .await?;
+    let back = guest
+        .refused("send_prompt", json!({ "text": "hi" }))
+        .await?;
+    assert!(back.contains("mode read-only"), "{back}");
     Ok(())
 }
 

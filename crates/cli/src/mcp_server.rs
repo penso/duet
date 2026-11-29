@@ -29,6 +29,7 @@ use crate::{
     mcp_peer::{Client, Peer},
     opencode::FormSurface,
     reviews::{self, ReviewLog},
+    rights::{self, Rights},
     room::{self, Room},
     sink::Sink,
     source::{self, Context, Kind, Source},
@@ -53,7 +54,6 @@ struct Active {
     inbox: Option<Inbox>,
     /// The conversation an inbox share shows, written with `share_post`.
     posts: String,
-    mode: Mode,
     ttl: Duration,
     link: String,
     /// The recording file, when recording.
@@ -67,6 +67,10 @@ struct Active {
     audit: AuditLog,
     /// What guests' prompts cost, and their caps.
     ledger: Ledger,
+    /// The share's mode and each guest's rights, as the link checks them.
+    rights: Rights,
+    /// Where the person is asked before guests get more rights.
+    supervisor: Supervisor,
     room: Room,
     events: mpsc::Sender<Event>,
     closer: host::Closer,
@@ -74,6 +78,14 @@ struct Active {
 }
 
 impl Active {
+    fn rights(&self) -> rights::tools::Share<'_> {
+        rights::tools::Share {
+            events: &self.events,
+            rights: &self.rights,
+            supervisor: &self.supervisor,
+        }
+    }
+
     /// End the share, and give the link time to close it and finish its
     /// recording: returning first would drop the link mid-write.
     async fn stop(self) {
@@ -251,7 +263,12 @@ async fn call(
                 Ok(share) => {
                     let text = format!(
                         "{}{}\nShared: {}.\n{}{}\nGive the user {} to send.{}{}",
-                        invite::banner(&share.label, share.mode, share.ttl, &share.link),
+                        invite::banner(
+                            &share.label,
+                            share.rights.share_mode(),
+                            share.ttl,
+                            &share.link
+                        ),
                         reviewer_block(&share),
                         share.about,
                         share.approvals,
@@ -285,7 +302,7 @@ async fn call(
             Some(share) => format!(
                 "Shared as {} ({}) at {}{}\nHow it works: {}.{}{}\n{}",
                 share.label,
-                share.mode,
+                share.rights.share_mode(),
                 share.link,
                 share
                     .review_link
@@ -300,7 +317,14 @@ async fn call(
             None => "Not shared.".into(),
         }),
         "share_cap" => match active.as_ref() {
-            Some(share) => set_cap(share, &params["arguments"]).await,
+            Some(share) => {
+                match usage::tool::set_cap(&share.rights(), &share.ledger, &params["arguments"])
+                    .await
+                {
+                    Ok(text) => ok(text),
+                    Err(message) => error_result(message),
+                }
+            },
             None => ok("Not shared.".into()),
         },
         "share_inbox" => match active.as_ref().and_then(|share| share.inbox.as_ref()) {
@@ -365,10 +389,42 @@ async fn call(
         },
         "share_guests" => match active.as_ref() {
             Some(share) => match guests::list(&share.events).await {
-                Ok(list) => ok(guests::describe_list(&list, Some(&share.ledger))),
+                Ok(list) => ok(rights::tools::describe_list(
+                    &list,
+                    &share.rights,
+                    Some(&share.ledger),
+                )),
                 Err(message) => error_result(message),
             },
             None => ok("Not shared.".into()),
+        },
+        "share_guest_mode" | "share_limits" | "share_rules" => {
+            let Some(share) = active.as_ref() else {
+                return ok("Not shared.".into());
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let share = share.rights();
+            let done = match name {
+                "share_guest_mode" => match serde_json::from_value(arguments) {
+                    Ok(args) => rights::tools::guest_mode(&share, args).await,
+                    Err(error) => Err(format!("bad arguments: {error}")),
+                },
+                "share_limits" => match serde_json::from_value(arguments) {
+                    Ok(budget) => rights::tools::limits(&share, budget).await,
+                    Err(error) => Err(format!("bad arguments: {error}")),
+                },
+                _ => match serde_json::from_value(arguments) {
+                    Ok(spec) => rights::tools::rules(&share, &spec).await,
+                    Err(error) => Err(format!("bad arguments: {error}")),
+                },
+            };
+            match done {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
         },
         "share_kick" => {
             let Some(share) = active.as_ref() else {
@@ -387,6 +443,9 @@ async fn call(
                 return ok("Not shared.".into());
             };
             let locked = params["arguments"]["locked"].as_bool().unwrap_or(true);
+            if let Err(message) = rights::tools::unlock(&share.rights(), locked).await {
+                return error_result(message);
+            }
             if let Err(message) = guests::lock(&share.events, locked).await {
                 return error_result(message);
             }
@@ -402,7 +461,13 @@ async fn call(
             let Some(share) = active.as_ref() else {
                 return ok("Not shared.".into());
             };
-            match room::tool(name, &share.events, &share.room, &params["arguments"]).await {
+            let arguments = &params["arguments"];
+            if let Err(message) =
+                rights::tools::room_change(&share.rights(), &share.room, name, arguments).await
+            {
+                return error_result(message);
+            }
+            match room::tool(name, &share.events, &share.room, arguments).await {
                 Ok(text) => ok(text),
                 Err(message) => error_result(message),
             }
@@ -423,7 +488,12 @@ async fn call(
 fn already_shared(share: &Active, reviewer: bool) -> Value {
     let text = format!(
         "Already shared.\n{}{}",
-        invite::banner(&share.label, share.mode, share.ttl, &share.link),
+        invite::banner(
+            &share.label,
+            share.rights.share_mode(),
+            share.ttl,
+            &share.link
+        ),
         reviewer_block(share),
     );
     if reviewer && share.review_link.is_none() {
@@ -517,58 +587,6 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
     }
 }
 
-/// `share_cap`: set one guest's cap (by name or id), or every guest's
-/// with no guest. Raising a cap lets a guest spend more, so it is a tool
-/// call the user approves, like `share`; every surface is told.
-async fn set_cap(share: &Active, arguments: &Value) -> Value {
-    let cap = match cap_of(
-        arguments["max_tokens"].as_u64(),
-        arguments["max_cost_usd"].as_f64(),
-    ) {
-        Ok(cap) => cap,
-        Err(message) => return error_result(message),
-    };
-    let guest = match arguments["guest"].as_str() {
-        Some(query) => match guests::list(&share.events).await {
-            Ok(list) => match guests::find(&list, query) {
-                Ok(guest) => Some(guest.clone()),
-                Err(message) => return error_result(message),
-            },
-            Err(message) => return error_result(message),
-        },
-        None => None,
-    };
-    if let Err(message) = share.ledger.set_cap(guest.as_ref(), cap) {
-        return error_result(format!("No cap set: {message}."));
-    }
-    let whom = guest.as_ref().map_or_else(
-        || "every guest".to_owned(),
-        |guest| guests::who(Some(guest)),
-    );
-    let what = tma_protocol::usage::describe_cap(&cap).unwrap_or_else(|| match guest {
-        Some(_) => "the share's default".into(),
-        None => "none".into(),
-    });
-    let note = format!("cap for {whom} is now {what}");
-    let _ = share.events.send(Event::Note(note.clone())).await;
-    ok(format!("The {note}.\n{}", share.ledger.report()))
-}
-
-/// A cap from tool arguments; a cost must be a positive amount.
-fn cap_of(tokens: Option<u64>, dollars: Option<f64>) -> Result<tma_protocol::usage::Cap, String> {
-    let cost_micros = match dollars {
-        Some(dollars) => Some(
-            usage::dollars_to_micros(dollars)
-                .ok_or_else(|| "max_cost_usd must be a positive amount".to_owned())?,
-        ),
-        None => None,
-    };
-    Ok(tma_protocol::usage::Cap {
-        tokens,
-        cost_micros,
-    })
-}
-
 /// Tells the agent and the user where a share is recorded.
 fn recording_note(recording: Option<&std::path::Path>) -> String {
     recording.map_or_else(String::new, |path| {
@@ -586,7 +604,8 @@ async fn create(
     args: CreateArgs,
 ) -> anyhow::Result<Active> {
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
-    let cap = cap_of(args.max_guest_tokens, args.max_guest_cost_usd).map_err(anyhow::Error::msg)?;
+    let cap = usage::tool::cap_of(args.max_guest_tokens, args.max_guest_cost_usd)
+        .map_err(anyhow::Error::msg)?;
     let ledger = Ledger::new(cap);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
     let client = peer.client();
@@ -629,6 +648,7 @@ async fn create(
         None => None,
     };
     let audit = link.audit.clone();
+    let rights = link.rights.clone();
     let room = link.room.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
@@ -690,7 +710,7 @@ async fn create(
         events_rx,
         events_tx.clone(),
         source.sink.clone(),
-        supervisor,
+        supervisor.clone(),
         ledger.clone(),
     ));
     Ok(Active {
@@ -700,7 +720,6 @@ async fn create(
         approvals: approvals(source.kind, source.takes_input, elicits, pane),
         inbox: source.inbox(),
         posts: String::new(),
-        mode,
         ttl,
         link: join_link,
         recording,
@@ -709,6 +728,8 @@ async fn create(
         host_link_file,
         audit,
         ledger,
+        rights,
+        supervisor,
         room,
         events: events_tx,
         closer,

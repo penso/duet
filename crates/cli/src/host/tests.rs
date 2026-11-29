@@ -1,4 +1,5 @@
 use tma_protocol::{Key, usage::Cap, visibility::Reach};
+use tokio::net::TcpListener;
 
 use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -464,7 +465,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
 /// real relay: a room post, a join, an audit line, then a mode change.
 #[tokio::test]
 async fn guests_notes_and_the_persons_reach_surfaces_marked_apart() -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(tma_relay::serve(listener, tma_relay::Config::default()));
     let via = Via::Relay {
@@ -600,7 +601,7 @@ pub(crate) async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStr
 pub(super) async fn fake_relay_recording(
     record: Option<Store>,
 ) -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let relay = format!("http://{}", listener.local_addr()?);
     let accept = tokio::spawn(async move {
         let (stream, _) = listener.accept().await?;
@@ -691,6 +692,7 @@ async fn a_lying_relay_cannot_make_a_reviewer_type() -> anyhow::Result<()> {
             request_id,
             outcome: Outcome::NotAllowed,
             delivery: Delivery::Session,
+            refusal: None,
         };
         assert_eq!(done, refused);
     }
@@ -778,3 +780,5 @@ async fn review_notes_reach_surfaces_as_guests_notes() -> anyhow::Result<()> {
 }
 
 mod usage;
+
+mod rights;

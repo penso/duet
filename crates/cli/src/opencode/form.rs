@@ -31,7 +31,7 @@ use super::Opencode;
 use crate::{
     elicit::ANSWER_TIMEOUT,
     host::Answer,
-    surface::{Asked, Surface},
+    surface::{Asked, Request, Surface},
 };
 
 /// How often an open form is checked for an answer.
@@ -83,11 +83,12 @@ impl Surface for FormSurface {
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
         let (session, timeout) = (self.session.clone(), self.timeout);
         let message = asked.message();
+        let field = field(&asked.request);
         Box::pin(async move {
             let Some(message) = message else {
                 return Answer::Unavailable;
             };
-            let id = match session.open_form(&form(&message)).await {
+            let id = match session.open_form(&form(&message, field)).await {
                 Ok(id) => id,
                 Err(error) => {
                     tracing::debug!(%error, "opencode refused the form");
@@ -106,17 +107,29 @@ impl Surface for FormSurface {
     }
 }
 
+/// What the yes or no field asks, by what a yes does.
+fn field(request: &Request) -> &'static str {
+    match request {
+        Request::Grant { .. } => {
+            "Give guests this? Your agent asks, but a guest may have asked it to."
+        },
+        Request::Input(_) | Request::Mode(_) => {
+            "Let it through to your agent? It comes from a guest of your shared session, not \
+             from you."
+        },
+    }
+}
+
 /// The form: the whole question as its title, and one yes or no field
 /// with no selected, so Enter alone refuses.
-fn form(message: &str) -> Value {
+fn form(message: &str, field: &str) -> Value {
     json!({
         "title": message,
         "metadata": { "source": "tma" },
         "fields": [{
             "key": ALLOW,
             "type": "boolean",
-            "title": "Let it through to your agent? It comes from a guest of your shared \
-                      session, not from you.",
+            "title": field,
             "default": false,
         }],
     })
@@ -220,7 +233,7 @@ mod tests {
     #[test]
     fn the_form_asks_the_whole_question_with_no_selected() {
         let message = bob_asks("run the tests\n").message().unwrap_or_default();
-        let form = form(&message);
+        let form = form(&message, field(&bob_asks("x").request));
         assert_eq!(
             form["title"],
             "guest Bob (codex, g2) via tma asks: run the tests\\n"

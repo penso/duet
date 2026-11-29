@@ -62,6 +62,7 @@ async fn a_reviewer_never_prompts_the_acp_agent_even_in_bypass() -> anyhow::Resu
         request_id: 1,
         outcome: Outcome::NotAllowed,
         delivery: Delivery::Session,
+        refusal: None,
     };
     assert_eq!(from_host(&mut relay).await?, refused);
     assert!(
@@ -142,6 +143,7 @@ async fn review_notes_and_the_reviewer_link_show_in_tma_as_text() -> anyhow::Res
         about: "Guests read this session.".into(),
         host_link: None,
         review_link: Some("http://r.example/j/s/review\n![](http://evil.example/x)".into()),
+        rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
         ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
         room: crate::room::Room::default(),

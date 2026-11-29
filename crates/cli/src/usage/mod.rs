@@ -12,6 +12,7 @@
 //! rule; the host refuses a guest's input past it (see `host`).
 
 mod meter;
+pub(crate) mod tool;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -256,6 +257,16 @@ impl Ledger {
         drop(inner);
         self.bump();
         Ok(())
+    }
+
+    /// The cap `guest` is held to now (its own, else the share's), or the
+    /// share's with no guest.
+    pub(crate) fn cap(&self, guest: Option<&Guest>) -> Cap {
+        let inner = self.lock();
+        guest
+            .and_then(|guest| inner.accounts.get(&guest.id))
+            .and_then(|account| account.cap)
+            .unwrap_or(inner.default_cap)
     }
 
     /// Whether `guest` may still send input, and its usage. Input with no
@@ -605,6 +616,18 @@ fn refusal_note(guest: Option<&Guest>, budget: Budget, usage: &GuestUsage) -> Op
             format!("refused {who}'s keys: under its cap of {cap}, only prompts can be counted")
         },
     })
+}
+
+/// Whether going from cap `old` to `new` lets a guest spend more: a limit
+/// removed or raised. Such a change asks the person first, since a
+/// guest's prompt may have asked the host's agent for it.
+pub(crate) fn loosens(old: &Cap, new: &Cap) -> bool {
+    let looser = |old: Option<u64>, new: Option<u64>| match (old, new) {
+        (Some(_), None) => true,
+        (Some(old), Some(new)) => new > old,
+        (None, _) => false,
+    };
+    looser(old.tokens, new.tokens) || looser(old.cost_micros, new.cost_micros)
 }
 
 /// A cap given in dollars, as millionths: `None` unless positive.

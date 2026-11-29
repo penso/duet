@@ -110,38 +110,40 @@ fn cleaned(status: &GuestStatus) -> GuestStatus {
     }
 }
 
-/// The guest list for the agent to show the user, with what each
-/// guest's prompts cost so far when the share counts it.
-pub(crate) fn describe_list(guests: &[GuestStatus], ledger: Option<&Ledger>) -> String {
+/// The guest list for the agent to show the user.
+pub(crate) fn describe_list(guests: &[GuestStatus]) -> String {
     if guests.is_empty() {
         return "No guests are connected.".into();
     }
-    let rows: Vec<String> = guests
-        .iter()
-        .map(|status| {
-            let guest = &status.guest;
-            let usage = ledger
-                .map(|ledger| {
-                    ledger
-                        .describe(&guest.id)
-                        .unwrap_or_else(|| "no prompts yet".into())
-                })
-                .map(|usage| format!("; {usage}"))
-                .unwrap_or_default();
-            format!(
-                "- {} ({}, id {}): joined {} ago, last seen {} ago{usage}",
-                guest.name,
-                guest.client,
-                guest.id,
-                ago(status.joined_secs),
-                ago(status.idle_secs),
-            )
-        })
-        .collect();
+    let rows: Vec<String> = guests.iter().map(row).collect();
+    format!("{LIST_HEAD}\n{}", rows.join("\n"))
+}
+
+/// The first line of a guest list that has guests.
+pub(crate) const LIST_HEAD: &str =
+    "Guests, as they name themselves (names are their claim, not verified):";
+
+/// One guest of the list: "- Alex (codex, id g1): joined 1m ago, last
+/// seen 4s ago".
+pub(crate) fn row(status: &GuestStatus) -> String {
+    let guest = &status.guest;
     format!(
-        "Guests, as they name themselves (names are their claim, not verified):\n{}",
-        rows.join("\n")
+        "- {} ({}, id {}): joined {} ago, last seen {} ago",
+        guest.name,
+        guest.client,
+        guest.id,
+        ago(status.joined_secs),
+        ago(status.idle_secs),
     )
+}
+
+/// What one guest's prompts cost so far, to follow its row: `; 2 prompts,
+/// 12.4k tokens ...`, or `; no prompts yet`.
+pub(crate) fn usage_note(ledger: &Ledger, id: &str) -> String {
+    let usage = ledger
+        .describe(id)
+        .unwrap_or_else(|| "no prompts yet".into());
+    format!("; {usage}")
 }
 
 fn ago(secs: u64) -> String {
@@ -171,12 +173,12 @@ pub(crate) fn find<'a>(guests: &'a [GuestStatus], query: &str) -> Result<&'a Gue
         [] => Err(format!(
             "No guest is named `{}`.\n{}",
             escaped(query),
-            describe_list(guests, None)
+            describe_list(guests)
         )),
         _ => Err(format!(
             "Several guests are named `{}`: name one by id.\n{}",
             escaped(query),
-            describe_list(guests, None)
+            describe_list(guests)
         )),
     }
 }
@@ -290,23 +292,20 @@ mod tests {
 
     #[test]
     fn lists_say_names_are_claims() {
-        let text = describe_list(&[status("g1", "Alex")], None);
+        let text = describe_list(&[status("g1", "Alex")]);
         assert!(text.contains("not verified"), "{text}");
         assert!(text.contains("- Alex (codex, id g1): joined 1m ago, last seen 4s ago"));
-        assert_eq!(describe_list(&[], None), "No guests are connected.");
+        assert_eq!(describe_list(&[]), "No guests are connected.");
         let ledger = Ledger::new(tma_protocol::usage::Cap::default());
         ledger.delivered(
             Some(&status("g1", "Alex").guest),
             "hi",
             crate::usage::Form::Typed,
         );
-        let text = describe_list(&[status("g1", "Alex"), status("g2", "Bo")], Some(&ledger));
-        assert!(
-            text.contains("last seen 4s ago; 1 prompt, tokens unknown, cost unknown"),
-            "{text}"
+        assert_eq!(
+            usage_note(&ledger, "g1"),
+            "; 1 prompt, tokens unknown, cost unknown"
         );
-        assert!(
-            text.contains("- Bo (codex, id g2): joined 1m ago, last seen 4s ago; no prompts yet")
-        );
+        assert_eq!(usage_note(&ledger, "g2"), "; no prompts yet");
     }
 }

@@ -399,6 +399,7 @@ async fn the_link_tells_the_guest_and_the_person_about_caps() -> anyhow::Result<
             request_id: 7,
             outcome: Outcome::NotAllowed,
             delivery: Delivery::Session,
+            refusal: None,
         })
     );
     // Leaving at its cap: the person is warned it can rejoin afresh.
