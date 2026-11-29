@@ -531,3 +531,51 @@ async fn kicked_while_asked_reads_nothing() -> TestResult {
     );
     Ok(())
 }
+
+/// The host page, while open, is asked for a guest's first code read
+/// alongside the terminal, with the whole question, and its answer holds
+/// like any other.
+#[tokio::test]
+async fn the_host_page_can_answer_a_code_question() -> TestResult {
+    use tma_protocol::wire::HostMessage;
+
+    use crate::{page::Page, surface::Surface};
+
+    let fixture = fixture("page")?;
+    let code = Arc::new(Code::new(CodeAccess::Ask, &fixture.root).await);
+    let (page, mut out) = Page::new();
+    page.set_open(true);
+    let (bar, mut terminal, _notes, _live) = live_channel();
+    let companion: Arc<dyn Surface> = Arc::new(page.clone());
+    let supervisor = Supervisor::new(vec![bar]).with_companion(Some(companion));
+    let kicked = Kicked::default();
+    let read = tokio::spawn({
+        let (code, supervisor, kicked) = (code.clone(), supervisor.clone(), kicked.clone());
+        async move {
+            code.serve(&guest("g1"), read_lib(), &supervisor, &kicked)
+                .await
+        }
+    });
+    let Some(HostMessage::PageAsk { id, text, .. }) = out.recv().await else {
+        return Err("the page was not asked".into());
+    };
+    assert!(
+        text.starts_with("guest Bob (codex, g1) wants to read this repo's code (")
+            && text.ends_with("), read-only, for the share"),
+        "{text}"
+    );
+    let _asked_too = terminal.recv().await.ok_or("the terminal was not asked")?;
+    page.answered(id, true);
+    assert!(
+        !read.is_finished(),
+        "an answer before the page armed counted"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    page.answered(id, true);
+    assert!(
+        is_ok(&read.await?),
+        "the page's yes did not let the read through"
+    );
+    assert_eq!(code.answers().get("g1"), Some(&true), "the yes holds");
+    Ok(())
+}

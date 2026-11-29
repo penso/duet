@@ -20,6 +20,7 @@ use crate::{
     code::Waiters,
     guest::Guests,
     token::TokenHash,
+    web::Desk,
 };
 
 /// Messages from guests waiting to go out to the host.
@@ -64,6 +65,8 @@ pub(crate) struct Session {
     pub(crate) guests: Guests,
     /// Its guests and what they did.
     pub(crate) audit: Audit,
+    /// What the host page shows, and its token.
+    pub(crate) desk: Desk,
     /// Last host message or guest call, for the idle timeout.
     pub(crate) last_active: Instant,
     /// Whether guests may read code, used to refuse early. The host
@@ -103,6 +106,7 @@ impl Session {
                 vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
             },
             audit: Audit::default(),
+            desk: Desk::default(),
             last_active: Instant::now(),
             code: CodeAccess::Off,
             code_waiters: Waiters::default(),
@@ -188,9 +192,16 @@ impl Session {
             },
             HostMessage::Kick { guest } => {
                 let removed = self.guests.remove(&guest);
+                self.desk.bump();
                 tracing::debug!(%guest, removed, "guest kicked");
             },
-            HostMessage::Lock { locked } => self.guests.locked = locked,
+            HostMessage::Lock { locked } => {
+                self.guests.locked = locked;
+                self.desk.bump();
+            },
+            HostMessage::PageAsk { id, who, text } => self.desk.ask(id, who, text),
+            HostMessage::PageForget { id } => self.desk.forget(id),
+            HostMessage::PageNote { text, confirm } => self.desk.note(text, confirm),
             HostMessage::SetCode { code } => self.code = code,
             HostMessage::CodeResult { request_id, result } => {
                 self.code_waiters.resolve(request_id, result);
