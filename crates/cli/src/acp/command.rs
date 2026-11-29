@@ -63,7 +63,10 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
         },
         ("guests", []) => guests::list(&events)
             .await
-            .map(|list| rights::tools::describe_list(&list, &rights)),
+            // Rule patterns and guest names are untrusted (a guest may have
+            // asked the host agent for a rule): fenced, so a client that
+            // renders Markdown shows them as written, never as links.
+            .map(|list| fence(&rights::tools::describe_list(&list, &rights))),
         ("kick", [name]) => guests::kick(&events, name).await,
         ("lock", []) => guests::lock(&events, true)
             .await
@@ -79,6 +82,12 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
     };
     let text = reply.unwrap_or_else(|error| error);
     format!("**tma** {text}")
+}
+
+/// `text` in a `~~~text` fence. Every line of it is escaped already
+/// (`host::escaped`, cleaned names), so none can close the fence.
+fn fence(text: &str) -> String {
+    format!("\n\n~~~text\n{text}\n~~~")
 }
 
 fn status(proxy: &Proxy) -> String {

@@ -50,6 +50,10 @@ async fn tma_guests_shows_each_guests_rights() -> anyhow::Result<()> {
     let (events, mut link) = mpsc::channel(4);
     let rights = Rights::new(Mode::ReadOnly);
     rights.grant("g1", Mode::Auto, None, Instant::now());
+    // A pattern a guest may have asked the host agent for.
+    let spec: crate::rights::RulesSpec =
+        serde_json::from_value(json!({ "deny": ["[a](http://evil.example/x)\n~~~"] }))?;
+    rights.set_rules(crate::rights::Rules::compile(&spec).map_err(anyhow::Error::msg)?);
     rig.proxy.set_share(Share::Open {
         banner: "Join my live session".into(),
         about: "Guests read this session.".into(),
@@ -86,5 +90,9 @@ async fn tma_guests_shows_each_guests_rights() -> anyhow::Result<()> {
         "{text}"
     );
     assert!(text.contains("are in mode read-only"), "{text}");
+    assert!(
+        fenced(text, "[a](http://evil.example/x)\\n~~~"),
+        "untrusted text stays inside its fence: {text}"
+    );
     Ok(())
 }
