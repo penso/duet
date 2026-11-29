@@ -577,8 +577,9 @@ still holds.
 a limit left out is none. A prompt counts when the host takes it up,
 before anyone approves it, so a budget also bounds how often the person
 is asked; refused input counts nothing. Characters are counted over all a
-guest's prompts. A prompt with line breaks counts one prompt per line,
-since a terminal submits each. Keys are charged for what they type: their
+guest's prompts. A prompt counts once whatever its line breaks, since
+every sink submits it once (one framed line with its breaks escaped, or
+one framed block). Keys are charged for what they type: their
 characters, and a prompt for each Enter, so `send_keys` cannot type a
 prompt past the budget. Requests from relays without guest ids share one count,
 and so do new ids once 64 guests are counted (ids come from the untrusted
@@ -616,10 +617,14 @@ the next line), and `.` matches a line break too (`curl .*\|.*sh` catches a
 pipe continued on the next line).
 
 Rules see what an input types: a prompt's text, or the characters keys
-type (Enter as a line break), without the characters a terminal does not
-draw (Unicode's default-ignorable code points: zero-width and format
-characters, variation selectors, Hangul fillers, tags), so none of them
-can split a word a rule looks for. Combining marks are drawn, so they
+type (Enter as a line break), read two ways. A character a terminal does
+not draw (Unicode's default-ignorable code points: zero-width and format
+characters, variation selectors, Hangul fillers, tags) may sit inside a
+word or stand in for a space, so one reading drops them and the other
+makes each a space; in both, every other blank (no-break, ideographic,
+thin spaces) is a plain space. A deny rule refuses if it matches either
+reading, and the allow list must match both, so none of them can split a
+word a rule looks for. Combining marks are drawn, so they
 stay, and the person sees them.
 Keys that edit, recall, or complete text (Backspace, arrows, Tab, Escape)
 and control characters (other than a line break, in prompts and key

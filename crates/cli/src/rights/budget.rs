@@ -126,16 +126,13 @@ impl Usage {
     /// Charge a prompt against the budget, or refuse it, charging nothing.
     /// Charged when the host takes it up, before anyone approves it: the
     /// budget bounds how often the person is asked, not only what passes.
-    /// A prompt is one prompt, plus one for each line break in it, since
-    /// a terminal submits each line. Keys are charged for what they type:
-    /// their characters, and a prompt for each Enter.
+    /// A prompt is one prompt, whatever its line breaks: every sink
+    /// submits it once (typed on one framed line with its breaks escaped,
+    /// or sent as one framed block; see `framing`). Keys are charged for
+    /// what they type: their characters, and a prompt for each Enter.
     pub(crate) fn charge(&mut self, budget: &Budget, input: &Input) -> Result<(), Refusal> {
         let (prompts, chars) = match input {
-            Input::Prompt { text } => {
-                let breaks = text.chars().filter(|c| matches!(c, '\r' | '\n')).count();
-                let prompts = u32::try_from(breaks).unwrap_or(u32::MAX).saturating_add(1);
-                (prompts, text.chars().count() as u64)
-            },
+            Input::Prompt { text } => (1, text.chars().count() as u64),
             Input::Keys { keys } => {
                 // Every Enter submits a prompt, and so does a line break
                 // sent as a character (a relay could send one).
@@ -246,22 +243,20 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_with_line_breaks_is_several_prompts() {
+    fn a_prompt_with_line_breaks_is_one_prompt() {
         let budget = Budget {
-            max_prompts: Some(2),
+            max_prompts: Some(1),
             ..Budget::default()
         };
         let prompt = |text: &str| Input::Prompt { text: text.into() };
         let mut usage = Usage::default();
         assert_eq!(
             usage.charge(&budget, &prompt("echo one\recho two\necho three")),
-            Err(Refusal::Budget {
-                budget: Kind::Prompts,
-                limit: 2
-            })
+            Ok(()),
+            "one submit, as `sink` shows"
         );
-        assert_eq!(usage.charge(&budget, &prompt("echo one\recho two")), Ok(()));
-        assert_eq!(usage.prompts, 2);
+        assert_eq!(usage.prompts, 1);
+        assert!(usage.charge(&budget, &prompt("again")).is_err());
     }
 
     #[test]

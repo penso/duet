@@ -97,15 +97,20 @@ impl Rules {
         if (!self.deny.is_empty() || !self.allow.is_empty()) && edits(input) {
             return Err(EDITING_KEYS.into());
         }
-        // A terminal runs each line on its own, so patterns see the whole
-        // input and each line: any of them may trip a deny rule, and every
-        // line must be on the allow list.
-        let lines = lines(&text);
-        let seen = || std::iter::once(text.as_str()).chain(lines.iter().copied());
+        // Patterns see every reading of the text (`readings`), and a
+        // terminal runs each line on its own, so they see the whole input
+        // and each line: any of them may trip a deny rule, and every line
+        // of every reading must be on the allow list.
+        let readings = readings(input);
+        let parts = || {
+            readings
+                .iter()
+                .flat_map(|reading| std::iter::once(reading.as_str()).chain(lines(reading)))
+        };
         if let Some(rule) = self
             .deny
             .iter()
-            .find(|rule| seen().any(|part| rule.regex.is_match(part)))
+            .find(|rule| parts().any(|part| rule.regex.is_match(part)))
         {
             return Err(rule.name.clone());
         }
@@ -113,7 +118,8 @@ impl Rules {
             return Err(QUESTIONS_ONLY.into());
         }
         let allowed = |line: &str| self.allow.iter().any(|rule| rule.regex.is_match(line));
-        if !self.allow.is_empty() && !lines.iter().all(|line| allowed(line)) {
+        let mut every_line = readings.iter().flat_map(|reading| lines(reading));
+        if !self.allow.is_empty() && !every_line.all(allowed) {
             return Err(ALLOW_LIST.into());
         }
         Ok(())
@@ -222,6 +228,39 @@ fn compile(name: String, pattern: &str) -> Result<Rule, String> {
     })
 }
 
+/// The two readings of what an input types that patterns are matched
+/// against. A character a terminal does not draw may sit inside a word
+/// (`gi\u{34f}t`) or stand in for a space (`git\u{3164}push`, Hangul
+/// filler), so one reading drops those characters and the other makes
+/// each a space. In both, every other blank (no-break, ideographic, thin
+/// spaces, tabs) is a plain space, so `git\u{a0}push` reads `git push`.
+fn readings(input: &Input) -> [String; 2] {
+    let raw = match input {
+        Input::Prompt { text } => text.clone(),
+        Input::Interrupt => String::new(),
+        Input::Keys { keys } => keys
+            .iter()
+            .filter_map(|key| match key {
+                Key::Char(c) => Some(*c),
+                Key::Enter => Some('\n'),
+                Key::Tab => Some('\t'),
+                _ => None,
+            })
+            .collect(),
+    };
+    let read = |invisible: Option<char>| {
+        raw.chars()
+            .filter_map(|c| match c {
+                '\n' | '\r' => Some(c),
+                c if is_invisible(c) => invisible,
+                c if c.is_whitespace() => Some(' '),
+                c => Some(c),
+            })
+            .collect()
+    };
+    [read(None), read(Some(' '))]
+}
+
 /// The text an input types, as rules see it: a prompt's text, or what
 /// keys type (named keys other than Enter and Tab type nothing), without
 /// the characters a terminal does not draw (Unicode's default-ignorable
@@ -328,6 +367,13 @@ mod tests {
             "g\u{fe0f}it push --force",
             "git \u{3164}push --force",
             "git \u{e0020}push --force",
+            // An invisible character, or another blank, as the space.
+            "git\u{3164}push",
+            "git\u{e0020}push",
+            "git\u{a0}push",
+            "git\u{3000}push",
+            "git\u{2009}push",
+            "git\u{115f}push",
         ] {
             assert_eq!(rules.check(&prompt(text)), Err("deny-1".into()), "{text:?}");
         }
@@ -459,6 +505,13 @@ mod tests {
         let rules = rules(&["deploy"], &["^run the tests$", "^explain "], false)?;
         assert_eq!(rules.check(&prompt("run the tests")), Ok(()));
         assert_eq!(rules.check(&prompt("explain main.rs")), Ok(()));
+        // Other blanks read as spaces; an invisible one must pass both
+        // ways, so it fails closed.
+        assert_eq!(rules.check(&prompt("run\u{a0}the tests")), Ok(()));
+        assert_eq!(
+            rules.check(&prompt("run the\u{3164}tests")),
+            Err(ALLOW_LIST.into())
+        );
         assert_eq!(rules.check(&prompt("edit main.rs")), Err(ALLOW_LIST.into()));
         // Every line must be on the list, not only the first.
         assert_eq!(

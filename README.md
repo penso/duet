@@ -242,7 +242,7 @@ Each guest can have rights of its own, and you can bound what guests send:
   guest's `request_mode` gives the mode to that guest only.
 - `/tma limits prompts 20 chars 4000 per-minute 6` sets the budgets every
   guest gets, each counted apart: prompts, prompt characters in all, and
-  requests a minute (a prompt with line breaks counts once per line). A
+  requests a minute. A
   guest that reconnects starts a fresh budget, so lock the share once your
   guests are in.
 - `/tma rules deny "git push|rm -rf" questions-only` refuses guest input
