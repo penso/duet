@@ -109,6 +109,24 @@ pub(super) struct Session {
     host_link: Option<String>,
 }
 
+/// An end-to-end share's session, served here, with what `offer` caps:
+/// at most `offer.admit` guests ever join, as a relay does with `admit`.
+pub(super) fn local_session(
+    mode: Mode,
+    ttl: Duration,
+    size: TermSize,
+    label: &str,
+    view: View,
+    offer: Offer,
+    record: bool,
+) -> tma_relay::local::Opened {
+    let opened = open_local(mode, ttl, size, label, view, record);
+    if let Some(count) = offer.admit {
+        opened.session.admit_at_most(count);
+    }
+    opened
+}
+
 /// Open the session itself; see [`open`].
 pub(super) async fn open_session(
     via: &Via,
@@ -130,10 +148,7 @@ pub(super) async fn open_session(
         },
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
-            let opened = open_local(mode, ttl, size, label, view, record);
-            if let Some(count) = offer.admit {
-                opened.session.admit_at_most(count);
-            }
+            let opened = local_session(mode, ttl, size, label, view, offer, record);
             let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
             let conn = Conn::Local {
                 session: opened.session,

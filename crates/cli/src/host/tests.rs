@@ -9,6 +9,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::{opening::*, *};
 use crate::recording::Store;
 
+mod admit;
 mod recording;
 
 #[test]
