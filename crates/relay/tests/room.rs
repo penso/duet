@@ -27,6 +27,7 @@ async fn open(mode: Mode) -> Result<(Host, String), Error> {
         label: "claude".into(),
         view: Default::default(),
         host_page: false,
+        reviewers: false,
     };
     send(&mut host, &open).await?;
     let Some(Ok(Message::Text(reply))) = host.next().await else {

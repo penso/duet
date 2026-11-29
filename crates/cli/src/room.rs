@@ -338,6 +338,7 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         }
     }
 

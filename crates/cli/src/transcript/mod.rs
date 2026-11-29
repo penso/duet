@@ -13,7 +13,7 @@ use std::{path::PathBuf, time::Duration};
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, Rendered};
 
 /// How often the transcript is read for new records.
 const POLL: Duration = Duration::from_millis(700);
@@ -35,13 +35,13 @@ pub(crate) trait Format: Send + 'static {
 /// A transcript being followed.
 pub(crate) struct Following {
     pub(crate) path: PathBuf,
-    pub(crate) conversation: watch::Receiver<String>,
+    pub(crate) conversation: watch::Receiver<Rendered>,
 }
 
 /// Follow the transcript `format` finds, or `None` when there is none.
 pub(crate) fn follow(mut format: impl Format, agent: &str) -> Option<Following> {
     let path = format.locate()?;
-    let (updates, conversation) = watch::channel(String::new());
+    let (updates, conversation) = watch::channel(Rendered::default());
     let agent = agent.to_owned();
     let first = path.clone();
     std::thread::spawn(move || run(format, &agent, first, &updates));
@@ -49,7 +49,7 @@ pub(crate) fn follow(mut format: impl Format, agent: &str) -> Option<Following> 
 }
 
 /// Read new records until nobody listens any more.
-fn run(mut format: impl Format, agent: &str, mut path: PathBuf, updates: &watch::Sender<String>) {
+fn run(mut format: impl Format, agent: &str, mut path: PathBuf, updates: &watch::Sender<Rendered>) {
     let mut tail = tail::Tail::open(&path);
     let mut conversation = Conversation::new(agent);
     let mut polls = 0_u32;
@@ -66,7 +66,7 @@ fn run(mut format: impl Format, agent: &str, mut path: PathBuf, updates: &watch:
         for record in tail.read() {
             format.apply(&record, &mut conversation);
         }
-        let text = conversation.render();
+        let text = conversation.rendered();
         updates.send_if_modified(|current| {
             let changed = *current != text;
             if changed {

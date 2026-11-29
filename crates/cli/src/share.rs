@@ -28,6 +28,8 @@ pub(crate) struct ShareArgs {
     pub(crate) via: host::Via,
     pub(crate) mode: Mode,
     pub(crate) ttl: Duration,
+    /// Also print a reviewer link.
+    pub(crate) reviewer: bool,
     pub(crate) agent: Vec<OsString>,
 }
 
@@ -48,12 +50,27 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let interactive = std::io::stdin().is_terminal();
     let size = terminal_size();
 
-    let link = host::open(&args.via, args.mode, args.ttl, size, &label, View::Screen).await?;
+    let offer = host::Offer {
+        reviewers: args.reviewer,
+    };
+    let link = host::open(
+        &args.via,
+        args.mode,
+        args.ttl,
+        size,
+        &label,
+        View::Screen,
+        offer,
+    )
+    .await?;
     let join_link = link.join_link.clone();
     eprint!(
         "{}",
         invite::banner(&label, args.mode, args.ttl, &join_link)
     );
+    if let Some(review_link) = &link.review_link {
+        eprint!("{}", invite::reviewer_banner(&label, review_link));
+    }
     if let Some(host_link) = &link.host_link {
         eprint!("{}", invite::host_page(host_link));
     }

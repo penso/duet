@@ -176,8 +176,12 @@ const ABOUT: &str = "The room is a chat among everyone in this share: the host a
 /// room for every guest to read.
 pub(crate) fn post(session: &SharedSession, guest: &Guest, text: &str) -> Value {
     let mut guard = lock(session);
-    if guard.mode.decide(&Action::RoomPost) == Decision::Deny {
-        return error("Not allowed in the host's current mode.".into());
+    if guard.mode.decide_as(guest.role, &Action::RoomPost) == Decision::Deny {
+        return error(
+            "Not allowed: a reviewer posts review notes for the host (post_review), not to the \
+             room."
+                .into(),
+        );
     }
     let guard = &mut *guard;
     guard.room.keep_only(|id| guard.guests.contains(id));
@@ -252,6 +256,7 @@ mod tests {
             id: id.into(),
             name: "Alex".into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         })
     }
 
@@ -350,7 +355,10 @@ mod tests {
             crate::token::TokenHash::of("t"),
             to_host,
         );
-        let guest = session.guests.join("codex").map(|(guest, _)| guest);
+        let guest = session
+            .guests
+            .join("codex", tma_protocol::guest::Role::Guest)
+            .map(|(guest, _)| guest);
         let guest = guest.unwrap_or_else(|_| unreachable!("a new session takes a guest"));
         (
             std::sync::Arc::new(std::sync::Mutex::new(session)),
@@ -412,7 +420,10 @@ mod tests {
             guard.room.set_muted(&guest.id, true);
             // Evicted while idle: no kick told the room.
             guard.guests.remove(&guest.id);
-            let other = guard.guests.join("claude").map(|(other, _)| other);
+            let other = guard
+                .guests
+                .join("claude", tma_protocol::guest::Role::Guest)
+                .map(|(other, _)| other);
             let other = other.unwrap_or_else(|_| unreachable!("room for a second guest"));
             drop(guard);
             assert!(!is_error(&post(&session, &other, "hey")));
