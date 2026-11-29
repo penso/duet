@@ -20,7 +20,6 @@ use tokio::sync::watch;
 
 use crate::{
     conversation::{Conversation, Item, MAX_ITEMS, Rendered, Status, ToolStatus},
-    sink::frame_guest_prompt,
     transcript::tool_title,
 };
 
@@ -203,12 +202,13 @@ impl Opencode {
         }
     }
 
-    /// Queue `text` as a prompt, run after the current turn.
+    /// Queue `text`, already framed as a guest's (`framing::block`), as a
+    /// prompt run after the current turn.
     pub(crate) async fn prompt(&self, text: &str) -> anyhow::Result<()> {
         self.http
             .post(format!("{}/api/session/{}/prompt", self.url, self.session))
             .basic_auth(USER, Some(self.password.expose_secret()))
-            .json(&json!({ "text": frame_guest_prompt(text), "delivery": "queue" }))
+            .json(&json!({ "text": text, "delivery": "queue" }))
             .send()
             .await?
             .error_for_status()

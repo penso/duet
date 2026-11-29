@@ -50,8 +50,22 @@ const MAX_ITEMS = 80;
 /** How long conversation updates settle before they are sent. */
 const SETTLE_MS = 250;
 
-/** How tma frames a guest's prompt (`sink::frame_guest_prompt`). */
-const GUEST_FRAME = "[A guest of this shared session sent this through tma.";
+/** How tma frames a guest's prompt (`framing::block`): an opening tag naming
+ * the guest, a note, a blank line, the text, and the closing tag. */
+const GUEST_OPEN = '<tma-guest-prompt from="';
+const GUEST_CLOSE = "\n</tma-guest-prompt>";
+
+/** The guest and text of a prompt tma framed, or undefined for anyone else's. */
+function guestPrompt(text: string): { name: string; text: string } | undefined {
+	if (!text.startsWith(GUEST_OPEN) || !text.endsWith(GUEST_CLOSE)) return undefined;
+	const nameEnd = text.indexOf('">', GUEST_OPEN.length);
+	const bodyStart = text.indexOf("\n\n");
+	if (nameEnd < 0 || bodyStart < 0) return undefined;
+	return {
+		name: text.slice(GUEST_OPEN.length, nameEnd).replace(/^guest /, ""),
+		text: text.slice(bodyStart + 2, text.length - GUEST_CLOSE.length),
+	};
+}
 
 const MODES = ["read-only", "ask", "auto", "bypass"];
 const COMMANDS = ["share", "status", "stop", "guests", "kick", "lock", "unlock", "audit", "reviews", "forward"];
@@ -209,9 +223,9 @@ function snapshot(ctx: ExtensionContext): Json[] {
 		const message = entry.message;
 		if (message?.role === "user") {
 			const text = contentText(message.content);
-			if (text.startsWith(GUEST_FRAME)) {
-				const body = text.slice(text.indexOf("]") + 1).trim();
-				items.push({ type: "guest", name: "via tma", text: body });
+			const guest = guestPrompt(text);
+			if (guest) {
+				items.push({ type: "guest", name: `${guest.name} via tma`, text: guest.text });
 			} else {
 				items.push({ type: "person", text });
 			}
