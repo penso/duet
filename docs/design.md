@@ -606,7 +606,10 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   `master`) and the merge base, the commits not on it (100 at most), and two
   patches: `committed` (base to head, left out when pushed) and
   `uncommitted` (head to the working tree, plus untracked files that are not
-  ignored, 200 at most). Both together are at most 256 KiB, and the whole
+  ignored, 200 at most). Both together are at most 256 KiB, the rendered
+  block at most `MAX_BLOCK_BYTES` (hex-carried lines and long commit
+  subjects grow it past the patches; `parse` reads files up to 4 MiB,
+  room for a whole saved result around it), and the whole
   package at most 1 MiB less 16 KiB as JSON (`MAX_WIRE_BYTES`: control
   characters take six bytes there, and an oversized frame would end the
   share), else the handoff is refused before the person is asked: never
@@ -646,7 +649,9 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   `<tma-untrusted source="handoff">`, and the git block as
   `<tma-untrusted source="handoff git state">`
   (see [Into guest agents](#into-guest-agents)), with every line of the note and conversation that could start
-  a block quoted (`> tma handoff 1`, `handoff::quoted`), and `parse`
+  a block quoted (`> tma handoff 1`, `handoff::quoted`, which defuses
+  first, so a hidden character cannot hide such a line until the frame
+  strips it), and `parse`
   refuses header values with control or invisible characters, since
   `apply` prints them. The first take sends `RelayMessage::HandoffTaken`; the take is
   in the audit log like any call, and the relay logs the offer. Relays and
@@ -681,7 +686,10 @@ it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`).
   `.git`. Every git command tma runs has `core.hooksPath=/dev/null`: a
   repository whose hooks are tracked files would otherwise run what the
   patch wrote there on checkout or commit. On any failure it resets, checks
-  out the previous branch, and deletes the new one.
+  out the previous branch, and deletes the new one. What it prints is
+  tma's, except the withheld names, which come framed as
+  `<tma-untrusted source="handoff withheld">`, since the guest agent reads
+  its output.
 
 ## Sheprd chats
 

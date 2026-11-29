@@ -442,3 +442,74 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
     let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
+
+/// A relay that opens shares and lists no guests, and answers a handoff
+/// as `answer` says: `None` as a relay that predates handoffs (it ignores
+/// the message), or `HandoffOffered { kept }`.
+async fn fake_relay(answer: Option<bool>) -> Result<String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                while let Some(Ok(message)) = socket.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let message: Value = serde_json::from_str(&text).unwrap_or_default();
+                    let reply = match message["type"].as_str() {
+                        Some("open") => json!({
+                            "type": "opened",
+                            "session_id": "s1",
+                            "join_path": "/j/s1/token",
+                        }),
+                        Some("list_guests") => json!({ "type": "guests", "guests": [] }),
+                        Some("handoff") => match answer {
+                            Some(kept) => json!({ "type": "handoff_offered", "kept": kept }),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    if socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Ok(url)
+}
+
+/// The agent hears "handed off" only once the relay says it kept the
+/// offer: never from a relay that predates handoffs, or one that refused.
+#[tokio::test]
+async fn a_handoff_the_relay_did_not_keep_is_reported_as_not_made() -> Result {
+    for (answer, said) in [
+        (None, "predates handoffs"),
+        (Some(false), "refused the package"),
+        (Some(true), "Handed off"),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("tma-handoff-ack-{}-{answer:?}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let relay = fake_relay(answer).await?;
+        let mut host = Host::start(&relay, &dir).await?;
+        let (text, is_error) = host.call("share", json!({ "mode": "auto" })).await?;
+        assert!(!is_error, "{text}");
+        host.answer = json!({ "action": "accept", "content": { "allow": true } });
+        let (offered, is_error) = host.call("share_handoff", json!({})).await?;
+        assert_eq!(is_error, answer != Some(true), "{answer:?}: {offered}");
+        assert!(offered.contains(said), "{answer:?}: {offered}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    Ok(())
+}

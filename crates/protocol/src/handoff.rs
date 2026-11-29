@@ -39,9 +39,14 @@ pub const MAX_COMMITS: usize = 100;
 /// Most files a package names as withheld.
 pub const MAX_WITHHELD: usize = 100;
 
-/// Largest text block [`GitState::parse`] reads: patch lines carried in
-/// hex take twice their size.
-pub const MAX_TEXT_BYTES: usize = 2 * MAX_PATCH_BYTES + 64 * 1024;
+/// Largest block [`GitState::render`] writes, checked on the host: patch
+/// lines carried in hex take twice their size, and headers take the rest.
+pub const MAX_BLOCK_BYTES: usize = 2 * MAX_PATCH_BYTES + 64 * 1024;
+
+/// Largest file [`GitState::parse`] reads: room for a whole saved
+/// `take_handoff` result around the block (instructions, the context with
+/// the conversation, their frames).
+pub const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Largest package as JSON, what travels: control characters take six
 /// bytes there, so the raw limits alone could pass a frame the relay drops.
@@ -122,6 +127,8 @@ pub enum HandoffError {
     TooManyCommits(usize),
     #[error("too many withheld files")]
     TooManyWithheld,
+    #[error("the git block is {0} bytes, over the {MAX_BLOCK_BYTES} a handoff carries")]
+    BlockTooLarge(usize),
     #[error("not a tma handoff: {0}")]
     Malformed(String),
     #[error("the `{0}` patch does not match its checksum: it was changed or cut")]
@@ -169,6 +176,12 @@ impl GitState {
         }
         if self.withheld.len() > MAX_WITHHELD {
             return Err(HandoffError::TooManyWithheld);
+        }
+        // Long commit subjects or paths, and hex-carried lines, grow the
+        // block past its patches.
+        let block = self.render().len();
+        if block > MAX_BLOCK_BYTES {
+            return Err(HandoffError::BlockTooLarge(block));
         }
         for (name, patch) in self.patches() {
             if !patch.is_empty() && !patch.ends_with('\n') {
@@ -375,8 +388,12 @@ fn is_magic(line: &str) -> bool {
 /// start a block quoted (`> ` in front), so [`GitState::parse`] never takes
 /// a block planted in it for the host's.
 #[must_use]
+///
+/// Defused first, as a frame would: a hidden character inside such a line
+/// must not hide it here, then vanish in the frame.
 pub fn quoted(text: &str) -> String {
-    text.split('\n')
+    crate::injection::defuse(text)
+        .split('\n')
         .map(|line| {
             if is_magic(line) {
                 format!("> {line}")
@@ -647,6 +664,16 @@ mod tests {
         assert!(matches!(forged.check(), Err(HandoffError::Malformed(_))));
         forged.uncommitted = "tma handoff 1\n".into();
         assert!(matches!(forged.check(), Err(HandoffError::Malformed(_))));
+        // Under the patch limit, but hex-carried lines and a long subject
+        // make a block apply would refuse: refused here instead.
+        let mut long = git();
+        long.committed = String::new();
+        long.uncommitted = "+<\n".repeat(MAX_PATCH_BYTES / 3);
+        long.commits[0].subject = "s".repeat(70_000);
+        assert!(matches!(long.check(), Err(HandoffError::BlockTooLarge(_))));
+        long.commits[0].subject = "short".into();
+        assert_eq!(long.check(), Ok(()));
+        assert!(GitState::parse(&long.render()).is_ok());
     }
 
     #[test]
@@ -711,6 +738,7 @@ mod tests {
         // Mid-line, or after a line end lost, it starts nothing either.
         assert!(GitState::parse(&format!("see {real}")).is_err());
         assert_eq!(quoted("a\ntma handoff 1\r\nb"), "a\n> tma handoff 1\r\nb");
+        assert_eq!(quoted("tma handoff\u{200b} 1"), "> tma handoff 1");
         Ok(())
     }
 
