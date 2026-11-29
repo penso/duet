@@ -46,6 +46,7 @@ async fn a_reviewer_never_prompts_the_acp_agent_even_in_bypass() -> anyhow::Resu
         events_tx.clone(),
         Sink::Acp(Target::new(rig.proxy.clone())),
         Supervisor::new(vec![dialog]),
+        crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
     ));
     let lie = RelayMessage::Input {
         request_id: 1,
@@ -101,6 +102,7 @@ async fn acp_turns_end_for_reviewers_waiting_on_them() -> anyhow::Result<()> {
         events_tx.clone(),
         Sink::Acp(Target::new(rig.proxy.clone())),
         Supervisor::default(),
+        crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
     ));
     tokio::spawn(super::super::feed(
         rig.proxy.conversation(),
@@ -143,6 +145,7 @@ async fn review_notes_and_the_reviewer_link_show_in_tma_as_text() -> anyhow::Res
         review_link: Some("http://r.example/j/s/review\n![](http://evil.example/x)".into()),
         rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
+        ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
         room: crate::room::Room::default(),
     });
     // A note as the host shows it to every surface.

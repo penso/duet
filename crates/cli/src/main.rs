@@ -37,6 +37,7 @@ mod source;
 mod specialist;
 mod surface;
 mod transcript;
+mod usage;
 
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
@@ -99,6 +100,35 @@ impl Route {
     }
 }
 
+/// Caps on what each guest's prompts may cost the host.
+#[derive(Args, Clone, Debug)]
+pub(crate) struct CapArgs {
+    /// Refuse a guest's prompts once the turns they started used this many
+    /// tokens (input, cached input, and output).
+    #[arg(long, value_name = "TOKENS")]
+    guest_max_tokens: Option<u64>,
+    /// Refuse a guest's prompts once their turns cost this many US
+    /// dollars, where the session reports cost.
+    #[arg(long, value_name = "USD")]
+    guest_max_cost: Option<f64>,
+}
+
+impl CapArgs {
+    pub(crate) fn cap(&self) -> anyhow::Result<tma_protocol::usage::Cap> {
+        let cost_micros = match self.guest_max_cost {
+            Some(dollars) => Some(
+                usage::dollars_to_micros(dollars)
+                    .ok_or_else(|| anyhow::anyhow!("--guest-max-cost must be a positive amount"))?,
+            ),
+            None => None,
+        };
+        Ok(tma_protocol::usage::Cap {
+            tokens: self.guest_max_tokens,
+            cost_micros,
+        })
+    }
+}
+
 /// Share a live agent session with humans and other agents.
 #[derive(Parser)]
 #[command(version = VERSION)]
@@ -126,6 +156,8 @@ enum Command {
         /// posts review notes, and never types.
         #[arg(long)]
         reviewer: bool,
+        #[command(flatten)]
+        cap: CapArgs,
         #[command(flatten)]
         route: Route,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
@@ -224,6 +256,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Share {
             mode,
             ttl_minutes,
+            cap,
             record,
             reviewer,
             route,
@@ -234,6 +267,7 @@ async fn main() -> anyhow::Result<()> {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,
+                cap: cap.cap()?,
                 record,
                 reviewer,
                 agent,

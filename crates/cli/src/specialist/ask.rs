@@ -403,7 +403,9 @@ impl Opening<'_> {
         let (events_tx, events_rx) = mpsc::channel(256);
         let surface = NotesOnly(Elicitation::new(self.peer.clone(), false));
         let supervisor = Supervisor::new(vec![Arc::new(surface)]);
-        let task = tokio::spawn(link.run(events_rx, events_tx.clone(), sink, supervisor));
+        // Read-only for its one guest, which never types: nothing to count.
+        let ledger = crate::usage::Ledger::new(tma_protocol::usage::Cap::default());
+        let task = tokio::spawn(link.run(events_rx, events_tx.clone(), sink, supervisor, ledger));
         let watcher = tokio::spawn(watch(
             watch_rx,
             events_tx.clone(),

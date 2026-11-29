@@ -221,6 +221,7 @@ async fn run_link(link: Link, events: Vec<Event>) -> anyhow::Result<()> {
         events_tx.clone(),
         Sink::Pty(pty),
         Supervisor::new(Vec::new()),
+        Ledger::new(Cap::default()),
     )
     .await
 }
@@ -284,6 +285,7 @@ async fn reviews_and_their_forwards_are_recorded() -> anyhow::Result<()> {
         events_tx.clone(),
         sink,
         Supervisor::new(vec![surface]),
+        Ledger::new(Cap::default()),
     ));
     let review = RelayMessage::Review {
         review: tma_protocol::review::Review {
@@ -371,6 +373,7 @@ async fn room_posts_and_the_hosts_room_actions_are_recorded() -> anyhow::Result<
         events_tx.clone(),
         Sink::Pty(typed),
         Supervisor::new(vec![surface]),
+        Ledger::new(Cap::default()),
     ));
     let client = reqwest::Client::new();
     let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",

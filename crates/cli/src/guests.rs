@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     host::{Event, escaped},
     sheprd::{GuestAck, SheprdChat},
+    usage::Ledger,
 };
 
 /// How long the host tools wait for the relay's guest list.
@@ -136,6 +137,15 @@ pub(crate) fn row(status: &GuestStatus) -> String {
     )
 }
 
+/// What one guest's prompts cost so far, to follow its row: `; 2 prompts,
+/// 12.4k tokens ...`, or `; no prompts yet`.
+pub(crate) fn usage_note(ledger: &Ledger, id: &str) -> String {
+    let usage = ledger
+        .describe(id)
+        .unwrap_or_else(|| "no prompts yet".into());
+    format!("; {usage}")
+}
+
 fn ago(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
@@ -166,7 +176,7 @@ pub(crate) fn find<'a>(guests: &'a [GuestStatus], query: &str) -> Result<&'a Gue
             describe_list(guests)
         )),
         _ => Err(format!(
-            "Several guests are named `{}`: kick one by id.\n{}",
+            "Several guests are named `{}`: name one by id.\n{}",
             escaped(query),
             describe_list(guests)
         )),
@@ -286,5 +296,16 @@ mod tests {
         assert!(text.contains("not verified"), "{text}");
         assert!(text.contains("- Alex (codex, id g1): joined 1m ago, last seen 4s ago"));
         assert_eq!(describe_list(&[]), "No guests are connected.");
+        let ledger = Ledger::new(tma_protocol::usage::Cap::default());
+        ledger.delivered(
+            Some(&status("g1", "Alex").guest),
+            "hi",
+            crate::usage::Form::Typed,
+        );
+        assert_eq!(
+            usage_note(&ledger, "g1"),
+            "; 1 prompt, tokens unknown, cost unknown"
+        );
+        assert_eq!(usage_note(&ledger, "g2"), "; no prompts yet");
     }
 }

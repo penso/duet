@@ -10,6 +10,7 @@ use crate::{
     guest::{Guest, GuestStatus},
     review::Review,
     room::RoomMessage,
+    usage::GuestUsage,
 };
 
 /// Path of the host WebSocket on a relay.
@@ -117,6 +118,13 @@ pub enum HostMessage {
     /// keep their access.
     Lock {
         locked: bool,
+    },
+    /// What one guest's prompts have cost so far, by [`Guest::id`], for
+    /// the guest's own `session_info`. Sent before a refusal it explains.
+    /// Relays that predate it ignore it.
+    Usage {
+        guest: String,
+        usage: GuestUsage,
     },
     /// Post to the room as the host. The relay answers
     /// [`RelayMessage::Room`] with the message as kept.
@@ -452,6 +460,21 @@ mod tests {
         let json = serde_json::to_string(&inbox)?;
         assert!(json.contains(r#""delivery":"inbox""#), "{json}");
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, inbox);
+        Ok(())
+    }
+
+    #[test]
+    fn usage_reports_are_tagged_json() -> Result<(), serde_json::Error> {
+        let usage = HostMessage::Usage {
+            guest: "g2".into(),
+            usage: GuestUsage {
+                prompts: 1,
+                ..GuestUsage::default()
+            },
+        };
+        let json = serde_json::to_string(&usage)?;
+        assert!(json.contains(r#""type":"usage""#), "{json}");
+        assert_eq!(serde_json::from_str::<HostMessage>(&json)?, usage);
         Ok(())
     }
 

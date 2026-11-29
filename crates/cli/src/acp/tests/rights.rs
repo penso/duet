@@ -62,6 +62,7 @@ async fn tma_guests_shows_each_guests_rights() -> anyhow::Result<()> {
         rights,
         room: crate::room::Room::default(),
         events,
+        ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
     });
     tokio::spawn(async move {
         while let Some(event) = link.recv().await {

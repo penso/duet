@@ -82,6 +82,38 @@ impl Sink {
         }
     }
 
+    /// A prompt from `who` exactly as [`Self::deliver`] writes it, framed
+    /// for this path: `usage` matches the turn it starts against these
+    /// very words. Empty for keys and interrupts.
+    pub(crate) fn written(&self, input: &Input, who: &str) -> String {
+        let Input::Prompt { text } = input else {
+            return String::new();
+        };
+        match self {
+            Self::Pty(_) | Self::Pane(_) => framing::line(who, text),
+            Self::Sheprd(_)
+            | Self::Channel(_)
+            | Self::Opencode(_)
+            | Self::Client(_)
+            | Self::Acp(_)
+            | Self::Inbox(_) => framing::block(who, text),
+        }
+    }
+
+    /// How a prompt delivered here shows in the source, for `usage`.
+    pub(crate) fn form(&self) -> crate::usage::Form {
+        use crate::usage::Form;
+        match self {
+            Self::Pty(_) | Self::Pane(_) => Form::Typed,
+            Self::Sheprd(_) | Self::Channel(_) | Self::Opencode(_) | Self::Client(_) => {
+                Form::Framed
+            },
+            // An ACP agent reports no usage tma reads: its prompts are
+            // counted, their turns are not looked for.
+            Self::Acp(_) | Self::Inbox(_) => Form::Untracked,
+        }
+    }
+
     /// Where delivered input went, for the guest's answer.
     pub(crate) fn delivery(&self) -> Delivery {
         match self {
@@ -118,8 +150,8 @@ impl Sink {
     /// ([`framing`]): whole on paths that carry a message, one line where
     /// they are typed. Keys and interrupts go as they are.
     pub(crate) async fn deliver(&self, input: &Input, who: &str) -> anyhow::Result<()> {
-        if let Input::Prompt { text } = input {
-            let framed = framing::block(who, text);
+        if let Input::Prompt { .. } = input {
+            let framed = self.written(input, who);
             match self {
                 Self::Sheprd(chat) => return chat.prompt(&framed).await,
                 Self::Channel(channel) => return channel.prompt(&framed).await,
@@ -148,8 +180,8 @@ impl Sink {
             (Self::Pty(_) | Self::Pane(_), _) => {},
         }
         match input {
-            Input::Prompt { text } => {
-                self.text(&framing::line(who, text)).await?;
+            Input::Prompt { .. } => {
+                self.text(&self.written(input, who)).await?;
                 tokio::time::sleep(SUBMIT_DELAY).await;
                 self.keys(&[Key::Enter]).await
             },
