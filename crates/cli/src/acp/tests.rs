@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod reviewers;
+mod rights;
 mod route;
 
 const WAIT: Duration = Duration::from_secs(5);

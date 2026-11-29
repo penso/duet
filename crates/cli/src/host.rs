@@ -29,6 +29,7 @@ use crate::{
     page::Page,
     recording::{Entry, Recorder, events},
     reviews::{self, ReviewLog},
+    rights::Rights,
     room::Room,
     sink::Sink,
     surface::{Asked, Request, Supervisor, Surface},
@@ -110,6 +111,21 @@ pub(crate) enum Event {
     LeaseEnd {
         restore: Mode,
     },
+    /// Give one guest, by id, a mode of its own for `lasting` (or until
+    /// changed), or put it back on the share's with `None`. `who` names
+    /// it for the person, safe to print.
+    GuestMode {
+        guest: String,
+        who: String,
+        mode: Option<Mode>,
+        lasting: Option<Duration>,
+    },
+    /// A guest's own mode ran out, unless `lease` was replaced since.
+    GuestLeaseEnd {
+        guest: String,
+        who: String,
+        lease: u64,
+    },
     Done {
         request_id: u64,
         outcome: Outcome,
@@ -181,7 +197,8 @@ pub(crate) struct Link {
     pub(crate) audit: AuditLog,
     /// The chat among the host and its guests.
     pub(crate) room: Room,
-    mode: Mode,
+    /// The share's mode and each guest's own rights, budgets, and rules.
+    pub(crate) rights: Rights,
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
@@ -311,10 +328,19 @@ impl Link {
     }
 
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
-        self.mode = mode;
+        let lowered = mode < self.rights.share_mode();
+        self.rights.set_share_mode(mode);
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         self.note(format!("guests are now in mode {mode}"), supervisor)
             .await;
+        // Lowering the share's mode lowers every guest above it too.
+        if lowered {
+            for guest in self.rights.cap(mode) {
+                self.conn
+                    .send(&HostMessage::GuestMode { guest, mode: None })
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -377,10 +403,14 @@ impl Link {
                 self.record(Entry::Resize(size), supervisor).await;
                 self.conn.send(&HostMessage::Resize { size }).await?;
             },
-            Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
+            Event::CycleMode => {
+                let next = self.rights.share_mode().next();
+                self.set_mode(next, supervisor).await?;
+            },
             Event::SetMode(mode) => {
-                if mode == Mode::Bypass && self.mode != Mode::Bypass {
-                    let restore = self.mode;
+                let current = self.rights.share_mode();
+                if mode == Mode::Bypass && current != Mode::Bypass {
+                    let restore = current;
                     let events_tx = events_tx.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(BYPASS_LEASE).await;
@@ -390,9 +420,21 @@ impl Link {
                 self.set_mode(mode, supervisor).await?;
             },
             Event::LeaseEnd { restore } => {
-                if self.mode == Mode::Bypass {
+                if self.rights.share_mode() == Mode::Bypass {
                     self.set_mode(restore, supervisor).await?;
                 }
+            },
+            Event::GuestMode {
+                guest,
+                who,
+                mode,
+                lasting,
+            } => {
+                self.guest_mode(guest, who, mode, lasting, events_tx, supervisor)
+                    .await?
+            },
+            Event::GuestLeaseEnd { guest, who, lease } => {
+                self.guest_lease_end(guest, &who, lease, supervisor).await?;
             },
             Event::Done {
                 request_id,
@@ -405,6 +447,7 @@ impl Link {
                         request_id,
                         outcome,
                         delivery,
+                        refusal: None,
                     })
                     .await?;
             },
@@ -413,6 +456,7 @@ impl Link {
                 self.conn.send(&HostMessage::ListGuests).await?;
             },
             Event::Kick(guest) => {
+                self.rights.forget(&guest);
                 let text = format!("the host removed guest {}", printable(&guest, 40));
                 self.record(Entry::Event(&text), supervisor).await;
                 self.kicked.insert(guest.clone());
@@ -420,6 +464,7 @@ impl Link {
             },
             Event::Lock(locked) => {
                 self.conn.send(&HostMessage::Lock { locked }).await?;
+                self.rights.set_locked(locked);
                 let note = if locked {
                     "the share is closed to new guests"
                 } else {
@@ -473,12 +518,28 @@ impl Link {
                         .done(request_id, Outcome::Unsupported, supervisor)
                         .await;
                 }
+                let now = std::time::Instant::now();
+                if let Err(over) = self.rights.request(guest.as_ref(), now) {
+                    return self
+                        .over_rate(request_id, guest.as_ref(), over, supervisor)
+                        .await;
+                }
                 let action = Action::SendInput {
                     input: input.clone(),
                 };
-                let decision = self.mode.decide_as(role_of(guest.as_ref()), &action);
+                let decision = self
+                    .rights
+                    .mode_of(guest.as_ref(), now)
+                    .decide_as(role_of(guest.as_ref()), &action);
                 if decision == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed, supervisor).await;
+                }
+                // The host's own rules and budgets, before anything is
+                // shown or asked: refused here, the person is only told.
+                if let Err(refusal) = self.rights.check(guest.as_ref(), &input) {
+                    return self
+                        .refused(request_id, guest.as_ref(), refusal, supervisor)
+                        .await;
                 }
                 let route = Route {
                     sink: sink.clone(),
@@ -498,11 +559,18 @@ impl Link {
                     guests::who(guest.as_ref())
                 );
                 self.record(Entry::Event(&asks), supervisor).await;
+                let now = std::time::Instant::now();
+                if let Err(over) = self.rights.request(guest.as_ref(), now) {
+                    return self
+                        .over_rate(request_id, guest.as_ref(), over, supervisor)
+                        .await;
+                }
+                let current = self.rights.mode_of(guest.as_ref(), now);
                 let asked = Action::RequestMode { mode };
-                if self.mode.decide_as(role_of(guest.as_ref()), &asked) == Decision::Deny {
+                if current.decide_as(role_of(guest.as_ref()), &asked) == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed, supervisor).await;
                 }
-                if mode <= self.mode {
+                if mode <= current {
                     return self.done(request_id, Outcome::Done, supervisor).await;
                 }
                 let answer = supervisor.ask(&Asked {
@@ -514,7 +582,18 @@ impl Link {
                 tokio::spawn(async move {
                     match unless_kicked(answer.await, &kicked, guest.as_ref()) {
                         Answer::Once => {
-                            let _ = events_tx.send(Event::SetMode(mode)).await;
+                            // A yes gives the mode to the guest who asked,
+                            // not to every guest; bypass is time-boxed.
+                            let grant = match guest {
+                                Some(guest) => Event::GuestMode {
+                                    who: guests::who(Some(&guest)),
+                                    guest: guest.id,
+                                    mode: Some(mode),
+                                    lasting: (mode == Mode::Bypass).then_some(BYPASS_LEASE),
+                                },
+                                None => Event::SetMode(mode),
+                            };
+                            let _ = events_tx.send(grant).await;
                             let _ = events_tx
                                 .send(Event::Done {
                                     request_id,
@@ -536,6 +615,14 @@ impl Link {
                 // Only a share that asked for reviewers takes their notes.
                 if self.review_link.is_none() {
                     tracing::debug!("review note on a share without reviewers, dropped");
+                } else if let Err(over) = self
+                    .rights
+                    .request(guest.as_ref(), std::time::Instant::now())
+                {
+                    // A reviewer's notes count against its requests a
+                    // minute, so it cannot flood the person with them.
+                    self.review_over_rate(guest.as_ref(), &over, supervisor)
+                        .await;
                 } else if let Some(line) = self.reviews.push(guest.as_ref(), review) {
                     // Shown to the person, so part of the audit trail; it
                     // queues like any guest's, so notes never hide each
@@ -550,6 +637,9 @@ impl Link {
                     GuestChange::Renamed => "renamed itself",
                     GuestChange::Left => "left",
                 };
+                if change == GuestChange::Left {
+                    self.rights.forget(&guest.id);
+                }
                 self.guest_note(format!("{who} {what}"), supervisor).await;
             },
             RelayMessage::Guests { guests } => {
@@ -593,8 +683,17 @@ impl Link {
                 let took = format!("{} took the handoff", guests::who(Some(&guest)));
                 self.note(took, supervisor).await;
                 match self.after_handoff.take() {
-                    Some(Then::ReadOnly) if self.mode != Mode::ReadOnly => {
-                        self.set_mode(Mode::ReadOnly, supervisor).await?;
+                    Some(Then::ReadOnly) => {
+                        if self.rights.share_mode() != Mode::ReadOnly {
+                            self.set_mode(Mode::ReadOnly, supervisor).await?;
+                        }
+                        // Every guest, those with a mode of their own too
+                        // (#23), even when the share's was read-only already.
+                        for guest in self.rights.cap(Mode::ReadOnly) {
+                            self.conn
+                                .send(&HostMessage::GuestMode { guest, mode: None })
+                                .await?;
+                        }
                     },
                     Some(Then::Stop) => {
                         let _ = events_tx.try_send(Event::Stop);
@@ -668,6 +767,7 @@ impl Link {
                 request_id,
                 outcome,
                 delivery: Delivery::Session,
+                refusal: None,
             })
             .await
     }
@@ -868,5 +968,6 @@ pub(crate) fn escaped(text: &str) -> String {
     out
 }
 
+mod limits;
 #[cfg(test)]
 pub(crate) mod tests;

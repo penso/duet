@@ -406,6 +406,35 @@ removes one guest while the share goes on, and `/tma lock` closes the link
 to new guests. In a Sheprd chat, guest prompts go through Sheprd's own
 guest approval, on desktop and phone, instead of tma's approve pane.
 
+Each guest can have rights of its own, and you can bound what guests send:
+
+- `/tma guest-mode Alex auto 10` gives one guest a mode for ten minutes,
+  then it goes back to the share's mode (`default` puts it back now; with
+  no guest, it sets the share's mode, which new guests get; lowering it
+  lowers every guest above it too). Granting a
+  guest's `request_mode` gives the mode to that guest only.
+- `/tma limits prompts 20 chars 4000 per-minute 6` sets the budgets every
+  guest gets, each counted apart: prompts, prompt characters in all, and
+  requests a minute. A
+  guest that reconnects starts a fresh budget, so lock the share once your
+  guests are in; your agent cannot open it again without your yes.
+- `/tma rules deny "git push|rm -rf" questions-only` refuses guest input
+  that matches a deny pattern (case-insensitive regular expressions, on
+  the whole input and on each line), that is not a question, or, with
+  `allow` patterns, that has a line matching none of them.
+  Questions only is a heuristic: a question can still ask for an edit
+  ("why don't you delete src?"), so in auto mode it does not stop edits by
+  itself; pair it with ask mode or deny rules.
+
+Limits and rules are checked on your machine before anything is shown to
+you: the guest is told which budget or rule refused it, and you get a note.
+`/tma guests` shows each guest's mode and what is left of its budget. Your
+agent sets these through tma's tools, and a guest may have asked it to, so
+anything that gives guests more (a higher mode, or a time-boxed one that
+ends on a higher share mode, a raised limit, a dropped rule) is asked of
+you in tma's own question first; taking rights away
+never asks.
+
 ### The room
 
 Every share has a room: a chat among everyone in it, the host and every
@@ -544,7 +573,8 @@ tma exposes a live terminal, so it is built to fail closed:
   untrusted guest's and that you supervise; guest agents get everything
   they read inside `<tma-untrusted>` blocks. Text inside either that tries
   to close the block or imitate tma's framing is defused. See the threat
-  model in [docs/design.md](docs/design.md#threat-model-prompt-injection).
+  model in [docs/design.md](docs/design.md#threat-model-prompt-injection). Your agent
+  cannot give guests more rights without your yes.
 - **The web pages show guest text as text.** They run under a strict
   Content Security Policy (no inline script or style) and put relay data in
   the page as text only.
@@ -585,6 +615,7 @@ and opencode as guests:
 - [x] Structured sharing of any ACP session (`tma acp`, Zed and others)
 - [x] Named guests: list, kick one, lock the link to newcomers
 - [x] Handoffs: a guest's agent takes over the task, git state included
+- [x] Per-guest modes (time-boxed), budgets, and rules on guest prompts
 - [x] Recording and replay: `--record`, `tma replay`, `tma recordings`
 - [x] A room: several guests and the host chat in one share
 - [x] Reviewer guests: a second model reviews every turn, never types

@@ -12,6 +12,7 @@ use crate::{
     guests,
     host::{self, Event},
     invite,
+    rights::{self, Rights},
     room::{self, Room},
 };
 
@@ -37,6 +38,8 @@ pub(crate) enum Share {
         /// The reviewer link (#19), when asked for: shown with its paste
         /// block, for the person to hand to a reviewer agent.
         review_link: Option<String>,
+        /// Each guest's rights, for `/tma guests`.
+        rights: Rights,
         events: mpsc::Sender<Event>,
         /// The host's copy of the share's room.
         room: Room,
@@ -50,10 +53,15 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
     let verb = words.next().unwrap_or("");
     let rest: Vec<&str> = words.collect();
     let open = proxy.with_share(|share| match share {
-        Share::Open { events, room, .. } => Some((events.clone(), room.clone())),
+        Share::Open {
+            events,
+            rights,
+            room,
+            ..
+        } => Some((events.clone(), rights.clone(), room.clone())),
         _ => None,
     });
-    let Some((events, room)) = open.filter(|_| !verb.is_empty() && verb != "status") else {
+    let Some((events, rights, room)) = open.filter(|_| !verb.is_empty() && verb != "status") else {
         return status(proxy);
     };
     let reply = match (verb, rest.as_slice()) {
@@ -67,7 +75,10 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
         },
         ("guests", []) => guests::list(&events)
             .await
-            .map(|list| guests::describe_list(&list)),
+            // Rule patterns and guest names are untrusted (a guest may have
+            // asked the host agent for a rule): fenced, so a client that
+            // renders Markdown shows them as written, never as links.
+            .map(|list| fence(&rights::tools::describe_list(&list, &rights))),
         ("kick", [name]) => guests::kick(&events, name).await,
         ("lock", []) => guests::lock(&events, true)
             .await
@@ -84,6 +95,12 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
     };
     let text = reply.unwrap_or_else(|error| error);
     format!("**tma** {text}")
+}
+
+/// `text` in a `~~~text` fence. Every line of it is escaped already
+/// (`host::escaped`, cleaned names), so none can close the fence.
+fn fence(text: &str) -> String {
+    format!("\n\n~~~text\n{text}\n~~~")
 }
 
 /// `/tma room ...`: the room's host tools, for the person. A text of just

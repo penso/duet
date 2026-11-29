@@ -200,6 +200,17 @@ impl Room {
     fn set_open(&self, open: bool) {
         self.inner().closed = !open;
     }
+
+    /// Whether the host muted any guest, or closed the room: undoing
+    /// either gives guests more, so the host's agent asks first
+    /// (`rights::tools::room_change`).
+    pub(crate) fn has_muted(&self) -> bool {
+        !self.inner().muted.is_empty()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner().closed
+    }
 }
 
 /// A room message as the person sees it, on one line, safe to print:

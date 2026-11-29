@@ -114,23 +114,25 @@ pub(crate) fn describe_list(guests: &[GuestStatus]) -> String {
     if guests.is_empty() {
         return "No guests are connected.".into();
     }
-    let rows: Vec<String> = guests
-        .iter()
-        .map(|status| {
-            let guest = &status.guest;
-            format!(
-                "- {} ({}, id {}): joined {} ago, last seen {} ago",
-                guest.name,
-                guest.client,
-                guest.id,
-                ago(status.joined_secs),
-                ago(status.idle_secs),
-            )
-        })
-        .collect();
+    let rows: Vec<String> = guests.iter().map(row).collect();
+    format!("{LIST_HEAD}\n{}", rows.join("\n"))
+}
+
+/// The first line of a guest list that has guests.
+pub(crate) const LIST_HEAD: &str =
+    "Guests, as they name themselves (names are their claim, not verified):";
+
+/// One guest of the list: "- Alex (codex, id g1): joined 1m ago, last
+/// seen 4s ago".
+pub(crate) fn row(status: &GuestStatus) -> String {
+    let guest = &status.guest;
     format!(
-        "Guests, as they name themselves (names are their claim, not verified):\n{}",
-        rows.join("\n")
+        "- {} ({}, id {}): joined {} ago, last seen {} ago",
+        guest.name,
+        guest.client,
+        guest.id,
+        ago(status.joined_secs),
+        ago(status.idle_secs),
     )
 }
 
