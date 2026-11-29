@@ -160,7 +160,7 @@ async fn older_sheprd_falls_back_to_tma_approval() -> anyhow::Result<()> {
 /// A surface that only asks, like a harness dialog, answering `answer`.
 struct AskOnly(Answer, std::sync::Mutex<Vec<String>>);
 
-impl crate::surface::Surface for AskOnly {
+impl Surface for AskOnly {
     fn reach(&self) -> Reach {
         Reach {
             shows: false,
@@ -181,7 +181,7 @@ impl crate::surface::Surface for AskOnly {
 
 /// A route delivering to an inbox, with these surfaces.
 fn inbox_route(
-    surfaces: Vec<std::sync::Arc<dyn crate::surface::Surface>>,
+    surfaces: Vec<Arc<dyn Surface>>,
 ) -> (Route, crate::inbox::Inbox, mpsc::Receiver<Event>) {
     let inbox = crate::inbox::Inbox::default();
     let (events, reported) = mpsc::channel(4);
@@ -316,7 +316,7 @@ async fn a_surface_that_cannot_show_asks_even_in_auto() {
         (Answer::Deny, Outcome::Denied, 0),
         (Answer::Unavailable, Outcome::NoSupervisor, 0),
     ] {
-        let surface = std::sync::Arc::new(AskOnly(answer, std::sync::Mutex::default()));
+        let surface = Arc::new(AskOnly(answer, std::sync::Mutex::default()));
         let (route, inbox, mut reported) = inbox_route(vec![surface.clone()]);
         let input = prompt("run the tests");
         route
@@ -408,7 +408,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         }) => Some((outcome, delivery)),
         _ => None,
     };
-    let yes = || std::sync::Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
+    let yes = || Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
     let input = prompt("run the tests");
 
     let (route, _inbox, mut reported) = inbox_route(vec![yes()]);
@@ -436,7 +436,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         Some((Outcome::Done, Delivery::Session))
     );
 
-    let no = std::sync::Arc::new(AskOnly(Answer::Deny, std::sync::Mutex::default()));
+    let no = Arc::new(AskOnly(Answer::Deny, std::sync::Mutex::default()));
     let (route, _inbox, mut reported) = inbox_route(vec![no]);
     route
         .run(3, decision(Mode::Ask, &input), Some(alex()), input)
@@ -495,6 +495,7 @@ async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
             session_id: "s".into(),
             join_path: "/join/s/t".into(),
             review_path: Some("/join/s/r".into()),
+            host_path: None,
         };
         let opened = Message::Text(serde_json::to_string(&opened)?.into());
         socket.send(opened).await?;
@@ -502,7 +503,10 @@ async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
     });
     let size = TermSize { cols: 40, rows: 5 };
     let offer = Offer { reviewers: true };
-    let via = Via::Relay(relay);
+    let via = Via::Relay {
+        url: relay,
+        host_page: false,
+    };
     let link = open(
         &via,
         Mode::Bypass,

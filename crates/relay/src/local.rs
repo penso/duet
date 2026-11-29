@@ -374,6 +374,7 @@ mod tests {
             label: String::new(),
             view: View::Screen,
             reviewers: false,
+            host_page: false,
         }));
     }
 

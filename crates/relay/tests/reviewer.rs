@@ -51,6 +51,18 @@ async fn open(
     view: View,
     reviewers: bool,
 ) -> Result<(Host, String, Option<String>), Error> {
+    let (host, link, review_link, _) = open_with_page(addr, mode, view, reviewers, false).await?;
+    Ok((host, link, review_link))
+}
+
+/// Like [`open`], also asking for a host page; returns its link too.
+async fn open_with_page(
+    addr: &str,
+    mode: Mode,
+    view: View,
+    reviewers: bool,
+    host_page: bool,
+) -> Result<(Host, String, Option<String>, Option<String>), Error> {
     let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
     let open = HostMessage::Open {
         mode,
@@ -59,18 +71,25 @@ async fn open(
         label: "claude".into(),
         view,
         reviewers,
+        host_page,
     };
     send(&mut host, &open).await?;
     let RelayMessage::Opened {
         join_path,
         review_path,
+        host_path,
         ..
     } = next(&mut host).await?
     else {
         return Err("not opened".into());
     };
     let link = |path: &str| format!("http://{addr}{path}");
-    Ok((host, link(&join_path), review_path.as_deref().map(link)))
+    Ok((
+        host,
+        link(&join_path),
+        review_path.as_deref().map(link),
+        host_path.as_deref().map(link),
+    ))
 }
 
 struct Guest {
@@ -289,5 +308,85 @@ async fn every_role_is_told_reads_are_untrusted() -> Result<(), Error> {
             "{instructions}"
         );
     }
+    Ok(())
+}
+
+const BROWSER: &str = "text/html,application/xhtml+xml";
+
+/// A browser on the reviewer link (#17's web viewer) joins as a reviewer,
+/// in the reviewers' slots, and its page carries the reviewer's prompt.
+#[tokio::test]
+async fn browsers_on_the_reviewer_link_join_as_reviewers() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (mut host, link, review_link) = open(&addr, Mode::Ask, View::Screen, true).await?;
+    let review_link = review_link.ok_or("no reviewer link")?;
+    let http = reqwest::Client::new();
+    let page = http
+        .get(&review_link)
+        .header("accept", BROWSER)
+        .send()
+        .await?;
+    assert!(page.text().await?.contains("You are a reviewer"));
+    let mut viewers = Vec::new();
+    for _ in 0..4 {
+        let events = http.get(format!("{review_link}/events")).send().await?;
+        viewers.push(events.error_for_status()?);
+    }
+    let fifth = http.get(format!("{review_link}/events")).send().await?;
+    assert_eq!(fifth.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    for _ in 0..16 {
+        Guest::join(&link).await?;
+    }
+    send(&mut host, &HostMessage::ListGuests).await?;
+    let RelayMessage::Guests { guests } = next(&mut host).await? else {
+        return Err("no guest list".into());
+    };
+    let viewing: Vec<Role> = guests
+        .iter()
+        .filter(|status| status.guest.client == "web viewer")
+        .map(|status| status.guest.role)
+        .collect();
+    assert_eq!(viewing, [Role::Reviewer; 4]);
+    drop(viewers);
+    Ok(())
+}
+
+/// The reviewer link opens nothing of the host page (#17): only the host
+/// token does. The page lists a reviewer as one.
+#[tokio::test]
+async fn the_reviewer_link_never_opens_the_host_page() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (_host, _, review_link, host_link) =
+        open_with_page(&addr, Mode::Ask, View::Screen, true, true).await?;
+    let (review_link, host_link) = (
+        review_link.ok_or("no reviewer")?,
+        host_link.ok_or("no page")?,
+    );
+    let http = reqwest::Client::new();
+    let as_host = review_link.replace("/j/", "/h/");
+    for path in ["", "/events"] {
+        let response = http.get(format!("{as_host}{path}")).send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
+    for path in ["/answer", "/command", "/revoke", "/seen"] {
+        let body = json!({ "id": 1, "allow": true, "command": "set_mode", "mode": "bypass" });
+        let response = http
+            .post(format!("{as_host}{path}"))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
+    let _reviewer = Guest::join(&review_link).await?;
+    let mut events = http
+        .get(format!("{host_link}/events"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let chunk = tokio::time::timeout(Duration::from_secs(5), events.chunk())
+        .await??
+        .ok_or("no event")?;
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains(r#""role":"reviewer""#), "{text}");
     Ok(())
 }

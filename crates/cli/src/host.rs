@@ -6,7 +6,7 @@
 //! the agent unless the person saw it first, on the overlay, the
 //! `tma approve` pane, or their harness's own dialog (`surface`).
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -15,8 +15,8 @@ use tma_protocol::{
     guest::{Guest, GuestStatus, Role},
     visibility::{self, Gate},
     wire::{
-        Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, RelayMessage,
-        TermSize, View,
+        Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, PageCommand,
+        RelayMessage, TermSize, View,
     },
 };
 use tokio::{
@@ -33,9 +33,10 @@ use crate::{
     conn::Conn,
     e2e,
     guests::{self, Kicked},
+    page::Page,
     reviews::{self, ReviewLog},
     sink::Sink,
-    surface::{Asked, Request, Supervisor},
+    surface::{Asked, Request, Supervisor, Surface},
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -116,8 +117,10 @@ pub(crate) enum Event {
 /// Where a share's guests reach it.
 #[derive(Clone, Debug)]
 pub(crate) enum Via {
-    /// A tma relay at this URL, which sees the session in plain text.
-    Relay(String),
+    /// A tma relay, which sees the session in plain text. With
+    /// `host_page`, it also serves the person's private host page, and so
+    /// can answer guest requests in their place.
+    Relay { url: String, host_page: bool },
     /// Sheprd's relays, end to end encrypted: these endpoints, or Sheprd's
     /// own list when there are none.
     Sheprd(Vec<String>),
@@ -131,6 +134,11 @@ pub(crate) struct Link {
     pub(crate) review_link: Option<String>,
     /// What reviewers said.
     pub(crate) reviews: ReviewLog,
+    /// The private host page's link, from relays that serve one. A secret
+    /// for the host only: never in the paste block, never logged.
+    pub(crate) host_link: Option<String>,
+    /// The host page, and what it sends the relay.
+    page: Option<(Page, mpsc::Receiver<HostMessage>)>,
     /// What guests did, as the relay reports it.
     pub(crate) audit: AuditLog,
     mode: Mode,
@@ -167,8 +175,8 @@ pub(crate) async fn open(
     view: View,
     offer: Offer,
 ) -> anyhow::Result<Link> {
-    let relay = match via {
-        Via::Relay(relay) => relay.trim_end_matches('/'),
+    let (relay, host_page) = match via {
+        Via::Relay { url, host_page } => (url.trim_end_matches('/'), *host_page),
         Via::Sheprd(_) if offer.reviewers => {
             bail!(
                 "reviewer links need a tma relay for now: an end-to-end share has one secret, \
@@ -188,6 +196,8 @@ pub(crate) async fn open(
                 join_link: invite.to_string(),
                 review_link: None,
                 reviews: ReviewLog::default(),
+                host_link: None,
+                page: None,
                 mode,
                 lists: VecDeque::new(),
                 kicked: Kicked::default(),
@@ -204,15 +214,17 @@ pub(crate) async fn open(
         label: label.to_owned(),
         view,
         reviewers: offer.reviewers,
+        host_page,
     };
     send(&mut socket, &open).await?;
-    let (join_path, review_path) = match socket.next().await {
+    let (join_path, review_path, host_path) = match socket.next().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str(&text)? {
             RelayMessage::Opened {
                 join_path,
                 review_path,
+                host_path,
                 ..
-            } => (join_path, review_path),
+            } => (join_path, review_path, host_path),
             RelayMessage::Error { message } => bail!("relay refused the session: {message}"),
             other => bail!("unexpected first message from relay: {other:?}"),
         },
@@ -226,6 +238,8 @@ pub(crate) async fn open(
         join_link: format!("{relay}{join_path}"),
         review_link: review_path.map(|path| format!("{relay}{path}")),
         reviews: ReviewLog::default(),
+        host_link: host_path.as_ref().map(|path| format!("{relay}{path}")),
+        page: host_path.map(|_| Page::new()),
         audit: AuditLog::default(),
         mode,
         lists: VecDeque::new(),
@@ -319,6 +333,14 @@ async fn send(socket: &mut Socket, message: &HostMessage) -> anyhow::Result<()> 
 }
 
 impl Link {
+    /// The host page as a surface, when the relay serves one: the
+    /// supervisor's companion, asked alongside the other surfaces.
+    pub(crate) fn page_surface(&self) -> Option<Arc<dyn Surface>> {
+        self.page
+            .as_ref()
+            .map(|(page, _)| Arc::new(page.clone()) as Arc<dyn Surface>)
+    }
+
     /// Serve the session until `Event::Stop`, the relay closes, or a revoke.
     pub(crate) async fn run(
         mut self,
@@ -335,6 +357,7 @@ impl Link {
                         break;
                     }
                 },
+                Some(message) = page_out(&mut self.page) => self.conn.send(&message).await?,
                 incoming = self.conn.recv() => match incoming {
                     Some(message) => {
                         self.on_relay(message, &events_tx, &sink, &supervisor).await?;
@@ -539,7 +562,44 @@ impl Link {
             RelayMessage::Error { message } => {
                 supervisor.note(format!("relay says: {}", printable(&message, 200)));
             },
-            RelayMessage::Opened { .. } => {},
+            RelayMessage::PagePresence { open } => {
+                if let Some((page, _)) = &self.page {
+                    page.set_open(open);
+                }
+            },
+            RelayMessage::PageAnswer { id, allow } => {
+                if let Some((page, _)) = &self.page {
+                    page.answered(id, allow);
+                }
+            },
+            RelayMessage::PageSeen { id } => {
+                if let Some((page, _)) = &self.page {
+                    page.seen(id);
+                }
+            },
+            RelayMessage::PageCommand { command } if self.page.is_some() => {
+                let event = match command {
+                    // Bypass lets guest input through unasked: only a
+                    // surface on this machine may grant it, never a link
+                    // that could leak.
+                    PageCommand::SetMode { mode: Mode::Bypass } => {
+                        supervisor.note(BYPASS_NOT_FROM_PAGE);
+                        return Ok(());
+                    },
+                    PageCommand::SetMode { mode } => Event::SetMode(mode),
+                    PageCommand::Kick { guest } => {
+                        supervisor.note(format!(
+                            "guest {} removed from the host page",
+                            printable(&guest, 32)
+                        ));
+                        Event::Kick(guest)
+                    },
+                    PageCommand::Lock { locked } => Event::Lock(locked),
+                };
+                // Stop is not among them, so the share goes on.
+                self.on_event(event, events_tx, sink, supervisor).await?;
+            },
+            RelayMessage::PageCommand { .. } | RelayMessage::Opened { .. } => {},
         }
         Ok(())
     }
@@ -564,6 +624,18 @@ fn turn_ended(before: Option<bool>, now: Option<bool>) -> bool {
 /// What a guest joined as; a relay that predates roles has only guests.
 fn role_of(guest: Option<&Guest>) -> Role {
     guest.map_or(Role::Guest, |guest| guest.role)
+}
+
+/// Why the host page's request for bypass did nothing.
+const BYPASS_NOT_FROM_PAGE: &str =
+    "the host page cannot choose bypass: choose it in your terminal (Ctrl-] m or the approve pane)";
+
+/// The next message the host page sends the relay; never, without a page.
+async fn page_out(page: &mut Option<(Page, mpsc::Receiver<HostMessage>)>) -> Option<HostMessage> {
+    match page {
+        Some((_, out)) => out.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A yes to a guest kicked while the question waited becomes a no: the

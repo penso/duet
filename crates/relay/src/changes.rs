@@ -84,6 +84,8 @@ impl Seqs {
 
 pub(crate) struct Changes {
     tx: watch::Sender<Seqs>,
+    /// The same sequence for web pages, which are not counted as waiters.
+    feed: watch::Sender<u64>,
 }
 
 /// Too many guests are already waiting on this session.
@@ -102,6 +104,7 @@ impl Default for Changes {
     fn default() -> Self {
         Self {
             tx: watch::Sender::new(Seqs::default()),
+            feed: watch::Sender::new(0),
         }
     }
 }
@@ -115,6 +118,18 @@ impl Changes {
                 seqs.turns += 1;
             }
         });
+        self.feed.send_replace(self.seq());
+    }
+
+    /// A receiver that wakes on every change, for web pages; they are
+    /// bounded by the guest list, not by [`MAX_WAITERS`].
+    pub(crate) fn feed(&self) -> watch::Receiver<u64> {
+        self.feed.subscribe()
+    }
+
+    /// Whether the session ended: nothing will change again.
+    pub(crate) fn ended(&self) -> bool {
+        self.tx.borrow().ended()
     }
 
     /// Turns ended so far.
@@ -244,6 +259,18 @@ impl Waiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One sequence: a turn's end advances #17's web feed like any change,
+    /// and waiters and pages agree on the number.
+    #[test]
+    fn turns_and_the_web_feed_share_one_sequence() {
+        let changes = Changes::default();
+        let feed = changes.feed();
+        changes.bump(Change::Conversation);
+        changes.bump(Change::TurnEnded);
+        assert_eq!(*feed.borrow(), 2);
+        assert_eq!(changes.seq(), 2);
+    }
 
     #[tokio::test]
     async fn returns_at_once_when_behind() {
