@@ -311,3 +311,25 @@ async fn a_reviewer_cannot_flood_the_person_with_notes() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Every way the share is locked or opened (the agent's tool, ACP's
+/// `/tma lock`, the host page) goes through `Event::Lock`, which keeps
+/// the rights' view of it, so unlocking can ask (`rights::tools::unlock`).
+#[tokio::test]
+async fn the_link_keeps_whether_the_share_is_locked() -> anyhow::Result<()> {
+    let (mut link, _sent) = fake_link(Mode::ReadOnly).await?;
+    link.page = Some(Page::new());
+    let supervisor = Supervisor::default();
+    let (events_tx, _events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    assert!(!link.rights.locked());
+    link.on_event(Event::Lock(true), &events_tx, &sink, &supervisor)
+        .await?;
+    assert!(link.rights.locked());
+    let open = RelayMessage::PageCommand {
+        command: PageCommand::Lock { locked: false },
+    };
+    link.on_relay(open, &events_tx, &sink, &supervisor).await?;
+    assert!(!link.rights.locked(), "the page opened it");
+    Ok(())
+}

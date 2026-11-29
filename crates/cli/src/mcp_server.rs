@@ -408,6 +408,9 @@ async fn call(
                 return ok("Not shared.".into());
             };
             let locked = params["arguments"]["locked"].as_bool().unwrap_or(true);
+            if let Err(message) = rights::tools::unlock(&share.rights(), locked).await {
+                return error_result(message);
+            }
             if let Err(message) = guests::lock(&share.events, locked).await {
                 return error_result(message);
             }

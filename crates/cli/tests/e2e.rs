@@ -510,6 +510,19 @@ async fn guests_get_their_own_rights_budgets_and_rules() -> Result {
     let (over, is_error) = serve_until_done(&mut host, send("again")).await?;
     assert!(is_error, "{over}");
     assert!(over.contains("all 1 prompts"), "{over}");
+    // Locked, the guest cannot rejoin for a fresh budget: the agent's
+    // unlock asks first, and a no keeps it locked.
+    host.call("share_lock", json!({ "locked": true })).await?;
+    host.answer = json!({ "action": "decline" });
+    let (unlocked, is_error) = host.call("share_lock", json!({ "locked": false })).await?;
+    assert!(is_error, "unlocked without a yes: {unlocked}");
+    let asked = host.asked.back().cloned().unwrap_or_default();
+    let asked = asked.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        asked.contains("open the share to new guests again"),
+        "{asked}"
+    );
+    assert!(Guest::join(&link).await.is_err(), "rejoined a locked share");
 
     let (guests, _) = host.call("share_guests", json!({})).await?;
     assert!(

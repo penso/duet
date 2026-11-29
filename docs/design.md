@@ -702,7 +702,12 @@ and so do new ids once 64 guests are counted (ids come from the untrusted
 relay); a guest that leaves or is kicked is forgotten.
 Budgets are per connection: a guest that reconnects joins as a new guest,
 with a new id and a fresh budget (the host is told it joined). To keep
-someone to a budget, lock the share once they are in (`share_lock`).
+someone to a budget, lock the share once they are in (`share_lock`). Opening a
+locked share again gives guests more (a fresh budget on rejoining, a
+kicked guest back), so when the host's agent calls `share_lock` with
+`locked: false` the person is asked first (`rights::tools::unlock`); with
+nobody to ask, it stays locked. The link keeps whether the share is locked
+(`Event::Lock`, from the agent, ACP's `/tma lock`, or the host page).
 
 ### Rules
 

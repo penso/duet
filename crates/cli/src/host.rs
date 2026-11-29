@@ -563,6 +563,7 @@ impl Link {
             },
             Event::Lock(locked) => {
                 self.conn.send(&HostMessage::Lock { locked }).await?;
+                self.rights.set_locked(locked);
                 let note = if locked {
                     "the share is closed to new guests"
                 } else {

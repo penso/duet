@@ -55,6 +55,8 @@ struct State {
     usage: HashMap<String, Usage>,
     rules: Rules,
     next_lease: u64,
+    /// Whether the share is closed to new guests, as the link last set it.
+    locked: bool,
 }
 
 /// A share's guest rights. Cheap to clone: every clone is the same.
@@ -208,6 +210,18 @@ impl Rights {
 
     pub(crate) fn set_budget(&self, budget: Budget) {
         self.lock().budget = budget;
+    }
+
+    /// Whether the share is closed to new guests. Unlocking gives guests
+    /// more (a guest that rejoins starts a fresh budget, and a kicked one
+    /// can come back), so the host's agent asks first.
+    pub(crate) fn locked(&self) -> bool {
+        self.lock().locked
+    }
+
+    /// The link closed the share to new guests, or opened it again.
+    pub(crate) fn set_locked(&self, locked: bool) {
+        self.lock().locked = locked;
     }
 
     pub(crate) fn rules(&self) -> Rules {

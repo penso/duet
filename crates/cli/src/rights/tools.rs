@@ -241,6 +241,25 @@ pub(crate) fn describe_list(guests: &[GuestStatus], rights: &Rights) -> String {
     )
 }
 
+/// `share_lock { locked: false }` from the host's agent: opening a locked
+/// share lets anyone with the link in, so a guest that used up its budget
+/// rejoins with a fresh one, and a kicked guest can come back. A guest's
+/// prompt may have asked the agent to, so the person is asked first; with
+/// nobody to ask, it stays locked. Locking never asks.
+pub(crate) async fn unlock(share: &Share<'_>, locked: bool) -> Result<(), String> {
+    if locked || !share.rights.locked() {
+        return Ok(());
+    }
+    confirm(
+        share,
+        "open the share to new guests again: anyone with the link can join, a guest that \
+         rejoins starts a fresh budget, and a kicked guest can come back"
+            .into(),
+        false,
+    )
+    .await
+}
+
 /// The room tools (#21) that give guests more, called by the host's agent:
 /// unmuting a guest the person muted, or opening a closed room. A guest's
 /// prompt may have asked the agent to, so the person is asked first; with
@@ -669,6 +688,26 @@ mod tests {
         }
         assert!(room.has_muted() && room.is_closed(), "nothing changed");
         Ok(())
+    }
+
+    /// Opening a locked share gives guests more (a fresh budget on
+    /// rejoining, a kicked guest back): with nobody to ask, it stays
+    /// locked. Locking, and opening a share that is open, never ask.
+    #[tokio::test]
+    async fn the_agent_cannot_unlock_the_share_unasked() {
+        let supervisor = Supervisor::default();
+        let rights = Rights::new(Mode::ReadOnly);
+        let (events, _seen) = fake_share(vec![alex()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        assert_eq!(unlock(&share, false).await, Ok(()), "open already");
+        rights.set_locked(true);
+        assert_eq!(unlock(&share, true).await, Ok(()), "locking never asks");
+        let opened = unlock(&share, false).await;
+        assert!(opened.is_err_and(|e| e.contains("needs the user's yes")));
     }
 
     #[test]

@@ -359,7 +359,7 @@ Each guest can have rights of its own, and you can bound what guests send:
   guest gets, each counted apart: prompts, prompt characters in all, and
   requests a minute. A
   guest that reconnects starts a fresh budget, so lock the share once your
-  guests are in.
+  guests are in; your agent cannot open it again without your yes.
 - `/tma rules deny "git push|rm -rf" questions-only` refuses guest input
   that matches a deny pattern (case-insensitive regular expressions, on
   the whole input and on each line), that is not a question, or, with
