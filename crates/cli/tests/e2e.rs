@@ -750,9 +750,21 @@ async fn a_reviewer_posts_notes_the_host_sees() -> Result {
     assert!(!is_error, "{sent}");
     let (inbox, _) = host.call("share_inbox", json!({})).await?;
     assert!(
-        inbox.contains("Review note from reviewer e2e-guest (g1)"),
+        inbox.contains("Review note #1 from reviewer e2e-guest (g1)"),
         "{inbox}"
     );
+    // A note as long as the relay takes is still forwarded whole.
+    let summary = "The parser drops the last line when input ends without a newline, and the \
+                   empty-input test checks only the error text, not that nothing was parsed. Add \
+                   a test for both.";
+    let note = json!({ "summary": summary, "severity": "blocker", "refs": ["src/parse.rs:40"] });
+    reviewer.ok("post_review", note).await?;
+    let (sent, is_error) = host
+        .call("share_forward_review", json!({ "id": 2 }))
+        .await?;
+    assert!(!is_error, "{sent}");
+    let (inbox, _) = host.call("share_inbox", json!({})).await?;
+    assert!(inbox.contains("(refs: src/parse.rs:40)"), "{inbox}");
     Ok(())
 }
 

@@ -11,17 +11,19 @@ use serde::{Deserialize, Serialize};
 /// block, and in the MCP instructions: one place, so they never disagree.
 pub const REVIEWER_PROMPT: &str = "You are a reviewer: after each turn of the host's agent, \
 read the conversation (or screen), and the code's diff when you can see it, and call post_review only when something \
-matters: a bug, a risk, a wrong assumption, a missed step. Use severity info, warn, or \
-blocker, and refs for the files, lines, or commits you mean. To follow along, call \
+matters: a bug, a risk, a wrong assumption, a missed step, in a sentence or two (200 \
+characters at most, refs included). Use severity info, warn, or blocker, and refs for the files, lines, or commits you mean. To follow along, call \
 wait_for_change with turn set to true and the seq you last read: it answers when a turn \
 ends. Stay quiet when all is well; you cannot type into the session.";
 
-/// Longest summary kept, in characters.
-pub const MAX_SUMMARY_CHARS: usize = 1_000;
+/// Longest note, in characters: its summary and refs together. Small
+/// enough that a whole note fits on the host's bar and in the question
+/// that asks the person whether to forward it, so no note is ever shown
+/// or forwarded in part.
+pub const MAX_NOTE_CHARS: usize = 200;
 
-/// References kept per note, and the longest one, in characters.
-pub const MAX_REFS: usize = 8;
-pub const MAX_REF_CHARS: usize = 200;
+/// References kept per note.
+pub const MAX_REFS: usize = 4;
 
 /// How much a note matters, as its reviewer sees it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,30 +59,70 @@ pub struct Review {
 }
 
 impl Review {
-    /// The note within its limits: the summary and each reference cut,
-    /// references past [`MAX_REFS`] and empty ones dropped. Characters are
-    /// kept as sent; whoever shows the note escapes them.
+    /// Characters the note takes: its summary and refs together.
+    #[must_use]
+    pub fn chars(&self) -> usize {
+        let refs: usize = self.refs.iter().map(|r| r.chars().count()).sum();
+        self.summary.chars().count() + refs
+    }
+
+    /// Whether the note, trimmed, is within [`MAX_NOTE_CHARS`] and
+    /// [`MAX_REFS`]: the relay refuses one that is not, so notes stay whole.
+    #[must_use]
+    pub fn fits(&self) -> bool {
+        let trimmed = self.clone().trimmed();
+        trimmed.refs.len() <= MAX_REFS && trimmed.chars() <= MAX_NOTE_CHARS
+    }
+
+    /// The note within its limits, for whoever cannot refuse it (the host,
+    /// which does not trust the relay): trimmed, empty refs dropped, the
+    /// summary cut to [`MAX_NOTE_CHARS`] with a mark, and refs kept only
+    /// while they fit beside it. Characters are kept as sent; whoever shows
+    /// the note escapes them.
     #[must_use]
     pub fn bounded(self) -> Self {
+        let trimmed = self.trimmed();
+        let summary = cut(&trimmed.summary, MAX_NOTE_CHARS);
+        let mut room = MAX_NOTE_CHARS.saturating_sub(summary.chars().count());
+        let refs = trimmed
+            .refs
+            .into_iter()
+            .take(MAX_REFS)
+            .take_while(|reference| {
+                let chars = reference.chars().count();
+                let fits = chars <= room;
+                room = room.saturating_sub(chars);
+                fits
+            })
+            .collect();
         Self {
-            summary: cut(self.summary.trim(), MAX_SUMMARY_CHARS),
+            summary,
+            severity: trimmed.severity,
+            refs,
+        }
+    }
+
+    fn trimmed(self) -> Self {
+        Self {
+            summary: self.summary.trim().to_owned(),
             severity: self.severity,
             refs: self
                 .refs
                 .iter()
-                .map(|reference| cut(reference.trim(), MAX_REF_CHARS))
+                .map(|reference| reference.trim().to_owned())
                 .filter(|reference| !reference.is_empty())
-                .take(MAX_REFS)
                 .collect(),
         }
     }
 }
 
+/// `text` cut to `max_chars`, the last one a mark when it was cut.
 fn cut(text: &str, max_chars: usize) -> String {
-    let mut out: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
-        out.push('…');
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
     }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
     out
 }
 
@@ -89,26 +131,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notes_are_bounded() {
+    fn notes_are_bounded_whole() {
         let review = Review {
-            summary: format!("  {}  ", "a".repeat(MAX_SUMMARY_CHARS + 50)),
+            summary: format!("  {}  ", "a".repeat(MAX_NOTE_CHARS + 50)),
             severity: Severity::Blocker,
-            refs: std::iter::once(" ".to_owned())
-                .chain((0..20).map(|i| format!("src/{i}.rs:{}", "9".repeat(300))))
-                .collect(),
-        }
-        .bounded();
-        assert_eq!(review.summary.chars().count(), MAX_SUMMARY_CHARS + 1);
+            refs: vec!["src/a.rs:1".into()],
+        };
+        assert!(!review.fits());
+        let review = review.bounded();
+        assert_eq!(review.chars(), MAX_NOTE_CHARS);
         assert!(review.summary.ends_with('…'));
-        assert_eq!(review.refs.len(), MAX_REFS);
-        assert!(review.refs[0].starts_with("src/0.rs"), "{:?}", review.refs);
-        assert!(
-            review
-                .refs
-                .iter()
-                .all(|r| r.chars().count() <= MAX_REF_CHARS + 1)
-        );
+        assert!(review.refs.is_empty(), "no room left for refs");
         assert_eq!(review.severity, Severity::Blocker);
+
+        let review = Review {
+            summary: "  The parser drops the last line.  ".into(),
+            severity: Severity::Warn,
+            refs: std::iter::once(" ".to_owned())
+                .chain((0..10).map(|i| format!("src/{i}.rs:40")))
+                .collect(),
+        };
+        assert!(!review.fits(), "too many refs");
+        let bounded = review.bounded();
+        assert_eq!(bounded.summary, "The parser drops the last line.");
+        assert_eq!(bounded.refs.len(), MAX_REFS);
+        assert!(bounded.fits());
+        assert_eq!(bounded.clone().bounded(), bounded, "bounding is stable");
     }
 
     #[test]

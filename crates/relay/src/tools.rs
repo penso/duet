@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tma_protocol::{
     Action, Decision, Input, Key, Mode,
     guest::{Guest, Role},
-    review::{MAX_REFS, Review, Severity},
+    review::{MAX_NOTE_CHARS, MAX_REFS, Review, Severity},
     wire::{Delivery, GuestChange, Outcome, RelayMessage, View},
 };
 
@@ -208,7 +208,7 @@ fn all_tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string", "description": "What matters and why, briefly." },
+                    "summary": { "type": "string", "description": "What matters and why, in a sentence or two: with refs, 200 characters at most." },
                     "severity": { "type": "string", "enum": ["info", "warn", "blocker"], "description": "Default info." },
                     "refs": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_REFS, "description": "Files, lines, commits, or turns the note is about." },
                 },
@@ -360,8 +360,16 @@ fn post_review(
         summary,
         severity,
         refs,
+    };
+    // Refused, never cut: the host shows and forwards notes whole.
+    if !review.fits() {
+        return error(format!(
+            "Too long: this note takes {} characters with its refs, and at most {MAX_NOTE_CHARS} \
+             and {MAX_REFS} refs fit. Say it shorter, or post it as two notes.",
+            review.chars()
+        ));
     }
-    .bounded();
+    let review = review.bounded();
     let note = RelayMessage::Review {
         review,
         guest: Some(guest.clone()),

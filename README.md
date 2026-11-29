@@ -153,7 +153,9 @@ untrusted text, escaped and bounded, and never reach your agent unless you
 forward one: `/tma reviews` lists them for your agent by number, severity,
 and reviewer only, never their text, and `/tma forward 1` shows you the
 whole note first, in every mode, then sends it into the session as a
-prompt marked as a reviewer's only on a yes. At most 4 reviewers connect at
+prompt marked as a reviewer's only on a yes. A note is a sentence or two:
+200 characters with its refs, so it always shows, and forwards, whole; the
+relay asks a reviewer for a shorter one rather than cut it. At most 4 reviewers connect at
 once, apart from the guests' slots, so a reviewer link can never crowd out
 the guests you invited. Reviewer links need a tma relay; `--via sheprd`
 shares have none yet.

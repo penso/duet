@@ -107,7 +107,7 @@ pub(crate) enum Event {
     /// Deliver a review note the host chose to forward, once the person
     /// says yes: always asked.
     Forward {
-        asked: Asked,
+        forwarding: reviews::Forwarding,
         reply: oneshot::Sender<(Outcome, Delivery)>,
     },
     Stop,
@@ -375,12 +375,12 @@ impl Link {
                 self.idle = idle.or(self.idle);
             },
             Event::TurnEnded => self.conn.send(&HostMessage::TurnEnded).await?,
-            Event::Forward { asked, reply } => {
+            Event::Forward { forwarding, reply } => {
                 let (sink, supervisor) = (sink.clone(), supervisor.clone());
                 let events_tx = events_tx.clone();
                 tokio::spawn(async move {
                     let (outcome, delivery, answer) =
-                        reviews::forward(&sink, &supervisor, &asked).await;
+                        reviews::forward(&sink, &supervisor, &forwarding).await;
                     let _ = reply.send((outcome, delivery));
                     if answer == Answer::Revoke {
                         let _ = events_tx.send(Event::Stop).await;

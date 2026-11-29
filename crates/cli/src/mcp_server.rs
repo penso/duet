@@ -407,13 +407,13 @@ fn reviewer_block(share: &Active) -> String {
 /// Ask the person whether to send review note `id` into the session, and
 /// deliver it on a yes. The agent asks; only the person decides.
 async fn forward_review(share: &Active, id: u64) -> Value {
-    let Some(asked) = share.reviews.forwarding(id) else {
+    let Some(forwarding) = share.reviews.forwarding(id) else {
         return error_result(format!("No review note #{id}: see share_reviews."));
     };
     let (reply, answer) = tokio::sync::oneshot::channel();
     if share
         .events
-        .send(Event::Forward { asked, reply })
+        .send(Event::Forward { forwarding, reply })
         .await
         .is_err()
     {

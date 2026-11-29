@@ -182,6 +182,12 @@ async fn reviewers_read_and_review_but_never_type() -> Result<(), Error> {
     assert_eq!(review.summary, "The test is missing.");
     assert_eq!(review.refs, ["src/lib.rs:10"]);
 
+    // Too long a note is refused whole, never cut: the host forwards whole.
+    let long = json!({ "summary": "a".repeat(195), "refs": ["src/lib.rs:10"] });
+    let refused = reviewer.call("post_review", long).await?;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(text(&refused).contains("Too long"), "{refused}");
+
     // A plain guest has no review tool and keeps its input tools.
     let guest = Guest::join(&link).await?;
     let tools = guest.tools().await?;
