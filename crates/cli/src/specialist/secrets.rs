@@ -60,7 +60,7 @@ pub(crate) fn secret_path(path: &Path) -> Option<&'static str> {
 
 /// Token prefixes, what they are, and how many token characters must
 /// follow for a match.
-const TOKENS: [(&str, &str, usize); 16] = [
+const TOKENS: [(&str, &str, usize); 18] = [
     ("AKIA", "an AWS access key", 16),
     ("ASIA", "an AWS access key", 16),
     ("ghp_", "a GitHub token", 30),
@@ -72,6 +72,8 @@ const TOKENS: [(&str, &str, usize); 16] = [
     ("glpat-", "a GitLab token", 20),
     ("sk-ant-", "an Anthropic API key", 30),
     ("sk-proj-", "an OpenAI API key", 30),
+    ("sk-svcacct-", "an OpenAI API key", 30),
+    ("sk-admin-", "an OpenAI API key", 30),
     ("xoxb-", "a Slack token", 20),
     ("xoxp-", "a Slack token", 20),
     ("AIza", "a Google API key", 35),
@@ -84,20 +86,45 @@ pub(crate) fn find_secret(text: &str) -> Option<&'static str> {
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
         return Some("a private key");
     }
-    TOKENS.iter().find_map(|(prefix, what, length)| {
-        text.match_indices(prefix)
-            .any(|(at, _)| {
-                let starts_word = text[..at]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric());
-                let run = text[at + prefix.len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                    .count();
-                starts_word && run >= *length
+    TOKENS
+        .iter()
+        .find_map(|(prefix, what, length)| {
+            follows(text, prefix, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
             })
+            .any(|run| run >= *length)
             .then_some(*what)
+        })
+        .or_else(|| {
+            // A legacy OpenAI key: `sk-` and 48 letters and digits, nothing
+            // else, so kebab-case names starting `sk-` are not taken for one.
+            follows(text, "sk-", |c| c.is_ascii_alphanumeric())
+                .any(|run| run >= LEGACY_OPENAI)
+                .then_some("an OpenAI API key")
+        })
+}
+
+/// Characters of a legacy OpenAI key after `sk-`.
+const LEGACY_OPENAI: usize = 48;
+
+/// For each `prefix` starting a word in `text`, how many characters
+/// matching `token` follow it.
+fn follows<'a>(
+    text: &'a str,
+    prefix: &'a str,
+    token: impl Fn(char) -> bool + 'a,
+) -> impl Iterator<Item = usize> + 'a {
+    text.match_indices(prefix).filter_map(move |(at, _)| {
+        let starts_word = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        starts_word.then(|| {
+            text[at + prefix.len()..]
+                .chars()
+                .take_while(|&c| token(c))
+                .count()
+        })
     })
 }
 
@@ -142,6 +169,14 @@ mod tests {
         assert_eq!(find_secret(&github), Some("a GitHub token"));
         let anthropic = format!("ANTHROPIC_API_KEY=sk-ant-api03-{}", "x".repeat(40));
         assert_eq!(find_secret(&anthropic), Some("an Anthropic API key"));
+        for openai in [
+            format!("OPENAI_API_KEY=sk-{}", "Ab3".repeat(16)),
+            format!("OPENAI_API_KEY=sk-svcacct-{}", "Ab3_".repeat(20)),
+            format!("OPENAI_ADMIN_KEY=sk-admin-{}", "Ab3_".repeat(20)),
+            format!("OPENAI_API_KEY=sk-proj-{}", "Ab3_".repeat(20)),
+        ] {
+            assert_eq!(find_secret(&openai), Some("an OpenAI API key"), "{openai}");
+        }
         let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk=\n";
         assert_eq!(find_secret(key), Some("a private key"));
         for fine in [
@@ -150,6 +185,8 @@ mod tests {
             "the token is stored hashed",
             "-----BEGIN PUBLIC KEY-----",
             "sk-ant- is the prefix",
+            "the sk-learn-style-name-for-a-very-long-kebab-case-identifier-here",
+            "sk-short",
         ] {
             assert_eq!(find_secret(fine), None, "{fine}");
         }

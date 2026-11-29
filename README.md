@@ -267,7 +267,12 @@ it can read, never type, and cannot ask for more. A command specialist
 gets the question on stdin, `{mcp_config}` in its arguments (an MCP
 config for `tma join --mcp` on that share; the link itself stays off
 command lines, in `TMA_SPECIALIST_LINK` and the config's `env`), starts
-in an empty private directory, and answers with its output. A shared-session
+in an empty private directory with only an allow-list of your
+environment (`PATH`, `HOME`, locale, proxies, and model provider keys
+such as `ANTHROPIC_*` and `OPENAI_*`; never your terminal's or chat's
+sockets and tokens; set anything else in the command itself, as
+`["env", "NAME=value", "claude", ...]`), and answers with its output. When the ask ends,
+everything the command started is killed and its directory removed. A shared-session
 specialist gets a short prompt (its own supervisor approves it) pointing to
 a second read-only share holding the question, and answers with
 `send_message` on your share. That prompt sits in its shared session, so

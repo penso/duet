@@ -18,18 +18,83 @@ use crate::join::{Target, channel::Channel};
 /// Most of a command's output kept as its answer.
 pub(crate) const MAX_OUTPUT: usize = 32 * 1024;
 
-/// Variables that lead to the host's own terminal or chat: a specialist
-/// started here never gets them.
-const HOST_VARS: [&str; 8] = [
-    "TMUX",
-    "TMUX_PANE",
-    "HERDR_PANE_ID",
-    "HC_TERMINAL_ID",
-    "SHEPRD_CHAT_ENDPOINT",
-    "ZELLIJ",
-    "ZELLIJ_SESSION_NAME",
-    "CLAUDE_CODE_SESSION_ID",
+/// The only variables a specialist started here gets from the host's
+/// environment, besides its own `TMA_SPECIALIST_*`: what a program needs
+/// to run as the person, and the credentials of the model providers an
+/// agent CLI uses. Everything else, such as the host's terminal and chat
+/// sockets and their tokens (`TMUX`, `HERDR_*`, `ZELLIJ*`, `SHEPRD_*`,
+/// `CLAUDE_CODE_MESSAGING_*`), stays behind.
+const PASSED: [&str; 22] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CODEX_HOME",
+    "GEMINI_API_KEY",
 ];
+
+/// Prefixes of passed variables: locale, base directories, and provider
+/// credentials and settings.
+const PASSED_PREFIXES: [&str; 7] = [
+    "LC_",
+    "XDG_",
+    "ANTHROPIC_",
+    "OPENAI_",
+    "AWS_",
+    "CLOUD_ML_",
+    "GOOGLE_",
+];
+
+fn passed(name: &str) -> bool {
+    PASSED.contains(&name)
+        || PASSED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// A private directory, removed when dropped: after the answer, and when
+/// the ask is cancelled mid-way.
+struct PrivateDir(std::path::PathBuf);
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A command's process group, killed when dropped, so nothing it started
+/// outlives the ask: not at the answer, the timeout, or a cancel.
+struct Group(Option<rustix::process::Pid>);
+
+impl Group {
+    fn kill(&self) {
+        if let Some(group) = self.0 {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
@@ -52,12 +117,10 @@ pub(crate) async fn command(
     timeout: Duration,
 ) -> Ended {
     let dir = match crate::approve::private_dir() {
-        Ok(dir) => dir,
+        Ok(dir) => PrivateDir(dir),
         Err(error) => return Ended::Failed(format!("{error:#}")),
     };
-    let ended = run_command(command, briefing, link, &dir, notes, timeout).await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    ended
+    run_command(command, briefing, link, &dir.0, notes, timeout).await
 }
 
 async fn run_command(
@@ -82,6 +145,8 @@ async fn run_command(
     };
     let mut child = tokio::process::Command::new(program);
     child
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(passed)))
         .args(rest)
         .current_dir(dir)
         .env("TMA_SPECIALIST_LINK", link)
@@ -89,14 +154,19 @@ async fn run_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // Its own process group, so all of it can be ended at once.
+        .process_group(0)
         .kill_on_drop(true);
-    for var in HOST_VARS {
-        child.env_remove(var);
-    }
     let mut child = match child.spawn() {
         Ok(child) => child,
         Err(error) => return Ended::Failed(format!("could not start `{program}`: {error}")),
     };
+    let group = Group(
+        child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw),
+    );
     if let Some(mut stdin) = child.stdin.take() {
         let briefing = briefing.to_owned();
         tokio::spawn(async move {
@@ -106,11 +176,22 @@ async fn run_command(
     let Some(mut stdout) = child.stdout.take() else {
         return Ended::Failed("no output from the specialist".into());
     };
-    // Dropping `child` (the timeout, or a note first) kills it.
+    // Dropping `child` and `group` (the end of the ask, however it
+    // ends) kills it and everything it started.
+    let group = &group;
     let finished = async move {
-        let (output, cut) = read_bounded(&mut stdout).await;
-        let status = child.wait().await;
-        (output, cut, status)
+        let reading = read_bounded(&mut stdout);
+        tokio::pin!(reading);
+        tokio::select! {
+            (output, cut) = &mut reading => (output, cut, child.wait().await),
+            status = child.wait() => {
+                // Its answer is complete once it exits: whatever it left
+                // behind holding the pipe is ended, so reading ends too.
+                group.kill();
+                let (output, cut) = reading.await;
+                (output, cut, status)
+            },
+        }
     };
     tokio::select! {
         (output, cut, status) = finished => {
@@ -260,8 +341,7 @@ mod tests {
         let ended = command(
             &sh(
                 "read -r line; echo \"got: $line\"; echo \"link: $TMA_SPECIALIST_LINK {link}\"; \
-                 test -f \"$TMA_SPECIALIST_MCP_CONFIG\" && echo config; test -z \"$TMUX_PANE\" \
-                 && echo clean; pwd",
+                 test -f \"$TMA_SPECIALIST_MCP_CONFIG\" && echo config; pwd",
             ),
             "why?\n",
             "https://r/j/a/b",
@@ -277,7 +357,7 @@ mod tests {
             text.starts_with("got: why?\nlink: https://r/j/a/b"),
             "{text}"
         );
-        assert!(text.contains("config\nclean\n"), "{text}");
+        assert!(text.contains("config\n"), "{text}");
         assert!(
             text.contains("tma-"),
             "runs in its own private directory: {text}"
@@ -375,5 +455,125 @@ mod tests {
         };
         assert!(cut);
         assert_eq!(text.len(), MAX_OUTPUT);
+    }
+
+    #[tokio::test]
+    async fn only_passed_variables_reach_the_command() {
+        let (_note, first_note) = mpsc::channel(1);
+        let ended = command(
+            &sh("env | cut -d= -f1"),
+            "",
+            "l",
+            first_note,
+            Duration::from_secs(10),
+        )
+        .await;
+        let Ended::Answered { text, .. } = ended else {
+            panic!("{ended:?}");
+        };
+        let shell = ["PWD", "SHLVL", "_", "OLDPWD"];
+        let leaked: Vec<&str> = text
+            .lines()
+            .filter(|name| !passed(name) && !name.starts_with("TMA_SPECIALIST_"))
+            .filter(|name| !shell.contains(name))
+            .collect();
+        assert!(leaked.is_empty(), "the specialist got: {leaked:?}");
+        assert!(text.lines().any(|name| name == "PATH"), "{text}");
+        for host in [
+            "HERDR_SOCKET_PATH",
+            "HC_TERMINAL_ID",
+            "TMUX",
+            "ZELLIJ",
+            "SHEPRD_CHAT_ENDPOINT",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_SESSION_ID",
+        ] {
+            assert!(!passed(host), "{host}");
+        }
+    }
+
+    /// Whether a live process (not a zombie waiting to be reaped) runs
+    /// `command`.
+    fn running(command: &str) -> bool {
+        std::process::Command::new("ps")
+            .args(["-A", "-o", "stat=,command="])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default()
+            .lines()
+            .any(|line| {
+                let (stat, rest) = line.trim_start().split_once(' ').unwrap_or_default();
+                !stat.starts_with('Z') && rest.trim() == command
+            })
+    }
+
+    async fn gone(command: &str) -> bool {
+        for _ in 0..50 {
+            if !running(command) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn nothing_the_command_started_outlives_the_ask() {
+        let (_note, first_note) = mpsc::channel(1);
+        let ended = command(
+            &sh("sleep 4711 & sleep 4712; echo late"),
+            "",
+            "l",
+            first_note,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(ended, Ended::TimedOut);
+        assert!(
+            gone("sleep 4711").await && gone("sleep 4712").await,
+            "the command's children outlived it"
+        );
+
+        // Nor after an answer that leaves a child behind.
+        let (_note, first_note) = mpsc::channel(1);
+        let ended = command(
+            &sh("sleep 4713 & echo done"),
+            "",
+            "l",
+            first_note,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(matches!(ended, Ended::Answered { .. }), "{ended:?}");
+        assert!(gone("sleep 4713").await, "a child outlived the answer");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_ask_leaves_nothing_behind() {
+        let out = std::env::temp_dir().join(format!("tma-reach-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let script = format!(
+            "echo \"$TMA_SPECIALIST_MCP_CONFIG\" > '{}'; sleep 4714",
+            out.display()
+        );
+        let (_note, first_note) = mpsc::channel(1);
+        let asking = tokio::spawn(async move {
+            command(&sh(&script), "", "l", first_note, Duration::from_secs(30)).await
+        });
+        let mut config = String::new();
+        for _ in 0..100 {
+            config = std::fs::read_to_string(&out).unwrap_or_default();
+            if !config.trim().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let config = Path::new(config.trim()).to_owned();
+        assert!(config.exists(), "the config was written: {config:?}");
+        asking.abort();
+        let _ = asking.await;
+        assert!(!config.exists(), "left behind at {config:?}");
+        assert!(gone("sleep 4714").await, "the command outlived the cancel");
+        let _ = std::fs::remove_file(&out);
     }
 }

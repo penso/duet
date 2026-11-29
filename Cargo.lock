@@ -3460,6 +3460,7 @@ dependencies = [
  "portable-pty",
  "quinn",
  "reqwest",
+ "rustix",
  "rustls",
  "secrecy",
  "serde",

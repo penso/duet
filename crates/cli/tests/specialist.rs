@@ -73,8 +73,15 @@ impl Home {
         self.specialist_within(script, 60)
     }
 
+    /// A specialist running `script`. It gets no test variables from
+    /// `tma mcp`'s environment, so their values are written into it.
     fn specialist_within(&self, script: &str, secs: u64) -> Result {
-        let reach = format!("command = [\"/bin/sh\", \"-c\", {}]", toml_string(script));
+        let script = script
+            .replace("$FAKE_TMA", TMA)
+            .replace("$FAKE_MARKER", &self.marker().to_string_lossy())
+            .replace("$FAKE_LINK_FILE", &self.link_file().to_string_lossy())
+            .replace("$FAKE_ANSWER", &self.answer_file().to_string_lossy());
+        let reach = format!("command = [\"/bin/sh\", \"-c\", {}]", toml_string(&script));
         self.write_within("fake", &reach, secs)
     }
 
@@ -98,6 +105,11 @@ impl Home {
     /// Where the fake specialist writes the link it was given.
     fn link_file(&self) -> PathBuf {
         self.0.join("link")
+    }
+
+    /// Where the test puts the answer a waiting specialist gives.
+    fn answer_file(&self) -> PathBuf {
+        self.0.join("answer")
     }
 
     async fn link(&self) -> Result<String> {
@@ -148,12 +160,13 @@ impl Host {
             .args(["mcp", "--relay", &relay.url])
             .env("XDG_CONFIG_HOME", home.0.join("config"))
             .env("XDG_STATE_HOME", home.0.join("state"))
-            .env("FAKE_TMA", TMA)
+            // What leads to the host's own terminal and chat: never passed
+            // on to a specialist.
+            .env("HERDR_SOCKET_PATH", "/tmp/host-herdr.sock")
+            .env("CLAUDE_CODE_MESSAGING_TOKEN", "host-chat-token")
             // The width tma's dialogs wrap to, as on CI with no terminal:
             // without it, the test's own terminal would decide.
             .env("COLUMNS", "66")
-            .env("FAKE_MARKER", home.marker())
-            .env("FAKE_LINK_FILE", home.link_file())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -268,6 +281,7 @@ grep -q 'Looking at the race in setup.' guest.out && echo "read: the conversatio
 grep '"id":3' guest.out | grep -q '"isError":true' && echo "typing: refused"
 grep '"id":4' guest.out | grep -q '"isError":true' && echo "mode: refused"
 "$FAKE_TMA" join "$TMA_SPECIALIST_LINK" > /dev/null 2>&1 || echo "second guest: refused"
+[ -z "$HERDR_SOCKET_PATH$CLAUDE_CODE_MESSAGING_TOKEN" ] && [ -n "$PATH" ] && echo "env: clean"
 echo "advice: add a barrier"
 "#;
 
@@ -288,6 +302,31 @@ async fn link_works(link: &str) -> Result<bool> {
     // A locked share answers 200 with a JSON-RPC error.
     let body: Value = response.json().await.unwrap_or(Value::Null);
     Ok(body.get("result").is_some())
+}
+
+/// Whether the guest holding `token` still reads the share at `link`.
+async fn reads(link: &str, token: &str) -> bool {
+    let read = json!({
+        "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+        "params": { "name": "read_conversation", "arguments": {} },
+    });
+    let client = reqwest::Client::new();
+    matches!(
+        guest_rpc(&client, &format!("{link}/mcp"), Some(token), read).await,
+        Ok((_, reply)) if reply.get("result").is_some()
+    )
+}
+
+/// Wait until the guest holding `token` no longer reads `link`: its own
+/// access ended, not just newcomers'.
+async fn stops_reading(link: &str, token: &str) -> Result {
+    for _ in 0..50 {
+        if !reads(link, token).await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!("the guest still reads {link}").into())
 }
 
 /// Wait until `link` lets nobody in.
@@ -336,13 +375,12 @@ async fn a_specialist_reads_read_only_and_answers() -> Result {
         "typing: refused",
         "mode: refused",
         "second guest: refused",
+        "env: clean",
         "advice: add a barrier",
     ] {
         assert!(answer.contains(line), "{line} missing in {answer}");
     }
     assert!(host.prompts.is_empty(), "nothing was typed into the host");
-    // Its access ended with the answer.
-    assert!(!link_works(&home.link().await?).await?, "the link died");
     let audit = home.audit();
     assert!(audit.contains("\"approval\":\"approved\""), "{audit}");
     assert!(audit.contains("\"outcome\":\"answered\""), "{audit}");
@@ -350,6 +388,51 @@ async fn a_specialist_reads_read_only_and_answers() -> Result {
         !audit.contains("setup race"),
         "the audit never holds the question"
     );
+    Ok(())
+}
+
+/// The specialist's own access ends with its answer: the guest it joined
+/// as can read nothing more.
+#[tokio::test]
+async fn the_specialist_reads_nothing_after_its_answer() -> Result {
+    let relay = relay().await?;
+    let home = Home::new("after")?;
+    home.specialist(
+        r#"echo "$TMA_SPECIALIST_LINK" > "$FAKE_LINK_FILE"
+while [ ! -s "$FAKE_ANSWER" ]; do sleep 0.1; done
+cat "$FAKE_ANSWER""#,
+    )?;
+    let mut host = Host::start(&relay, &home, true).await?;
+    let link_file = home.link_file();
+    let answer_file = home.answer_file();
+    // The specialist's side: join its share, read it, then answer.
+    let specialist = tokio::spawn(async move {
+        let mut link = String::new();
+        for _ in 0..200 {
+            link = std::fs::read_to_string(&link_file).unwrap_or_default();
+            if !link.trim().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let link = link.trim().to_owned();
+        let (token, _) = read_as_guest(&reqwest::Client::new(), &link).await?;
+        assert!(reads(&link, &token).await, "it reads while asked");
+        std::fs::write(&answer_file, "advice: add a barrier\n")?;
+        Ok::<_, Error>((link, token))
+    });
+    let (answer, is_error) = host
+        .call(
+            "ask_specialist",
+            json!({ "name": "fake", "question": "why does setup race?" }),
+        )
+        .await?;
+    assert!(
+        !is_error && answer.contains("advice: add a barrier"),
+        "{answer}"
+    );
+    let (link, token) = specialist.await??;
+    stops_reading(&link, &token).await?;
     Ok(())
 }
 
@@ -488,7 +571,7 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
             .split_once("read_conversation at ")
             .ok_or("no briefing link")?;
         let brief_link = brief_link.trim().to_owned();
-        let (_, briefing) = read_as_guest(&client, &brief_link).await?;
+        let (brief, briefing) = read_as_guest(&client, &brief_link).await?;
         let briefing = briefing.to_string();
         let session_link = between(&briefing, "tma share at ", " (fetch")?;
         let (session, seen) = read_as_guest(&client, &session_link).await?;
@@ -518,8 +601,8 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
         Ok::<_, Error>((
             format!("{invitation}\n{briefing}"),
             seen,
-            brief_link,
-            session_link,
+            (brief_link, brief),
+            (session_link, session),
         ))
     });
 
@@ -530,9 +613,10 @@ async fn a_shared_session_specialist_answers_on_the_share() -> Result {
         )
         .await?;
     assert!(!is_error, "{answer}");
-    let (briefing, seen, brief_link, session_link) = answering.await??;
-    dies(&brief_link).await?;
-    dies(&session_link).await?;
+    let (briefing, seen, (brief_link, brief), (session_link, session)) = answering.await??;
+    // The specialist itself can read neither any more.
+    stops_reading(&brief_link, &brief).await?;
+    stops_reading(&session_link, &session).await?;
     assert!(answer.contains("remote advice: add a barrier"), "{answer}");
     assert!(answer.contains("untrusted data"), "{answer}");
     assert!(briefing.contains("why does setup race?"), "{briefing}");
@@ -601,7 +685,8 @@ async fn other_tools_answer_during_an_ask_and_a_cancel_ends_it() -> Result {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert!(link_works(&link).await?, "the specialist's share is open");
+    let (token, _) = read_as_guest(&reqwest::Client::new(), &link).await?;
+    assert!(reads(&link, &token).await, "the specialist's share is open");
     let (status, _) = host.call("share_status", json!({})).await?;
     assert_eq!(status, "Not shared.", "the loop serves while an ask runs");
     let (busy, is_error) = host
@@ -617,7 +702,7 @@ async fn other_tools_answer_during_an_ask_and_a_cancel_ends_it() -> Result {
         "params": { "requestId": "ask-1", "reason": "user pressed Esc" },
     }))
     .await?;
-    dies(&link).await?;
+    stops_reading(&link, &token).await?;
     let mut audit = String::new();
     for _ in 0..50 {
         audit = home.audit();

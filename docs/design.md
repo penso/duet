@@ -573,7 +573,8 @@ sequenceDiagram
 1. **Checks before asking**: the specialist exists; the question is
    1 to 2,000 characters with no credential `specialist::secrets`
    recognises (private keys and well-known token shapes: AWS, GitHub,
-   GitLab, Anthropic, OpenAI, Slack, Google, npm, Stripe). `include_code`
+   GitLab, Anthropic, OpenAI project, service-account, admin, and legacy
+   keys, Slack, Google, npm, Stripe). `include_code`
    takes at most 8 paths, relative to the agent's directory, each inside
    the git work tree after resolving symlinks, tracked (`git ls-files
    --error-unmatch`), not matched by ignore rules (`git check-ignore
@@ -599,7 +600,9 @@ sequenceDiagram
    It is opened with `admit: 1` (`HostMessage::Open`; `admit_at_most` for
    end-to-end shares): the relay admits one guest and closes the share in
    the same step, so nobody can slip in between the specialist's join and
-   a lock. Leaving does not give the place back, nor does unlocking.
+   a lock. Leaving does not give the place back, nor does unlocking. A
+   share with no admission left is closed like a locked one, so its
+   invite page answers 403 instead of inviting.
    Relays that predate the field ignore it, so `Link::watch` still locks
    the share when it hears of the first join; it also hands over guest
    notes whole. Its TTL is the timeout
@@ -610,12 +613,21 @@ sequenceDiagram
      `0600` MCP config naming `tma join --mcp` with the link in its `env`
      (`TMA_JOIN_LINK`), the link and config path in `TMA_SPECIALIST_LINK`
      and `TMA_SPECIALIST_MCP_CONFIG`: the link is never on a command line,
-     which other users of the machine can read. It starts without the host's terminal and chat
-     variables (`TMUX*`, Herdr, Zellij, `SHEPRD_CHAT_ENDPOINT`). Its
+     which other users of the machine can read. Its environment is an
+     allow-list (`reach::PASSED`): what a program needs to run as the
+     person (`PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `XDG_*`, `TMPDIR`,
+     proxies, ...) and model provider settings (`ANTHROPIC_*`,
+     `OPENAI_*`, `AWS_*`, `GOOGLE_*`, ...). Everything else stays behind,
+     so it never gets the host's terminal and chat sockets or their tokens
+     (`TMUX*`, `HERDR_*`, `ZELLIJ*`, `SHEPRD_*`,
+     `CLAUDE_CODE_MESSAGING_*`). It runs in its own process group. Its
      stdout (first 32 KiB, the rest read and dropped) is the answer when
      it exits successfully; a `send_message` on the share answers first
-     and ends it. It runs as the person: its own permissions decide what
-     else it reaches.
+     and ends it. When the ask ends, however it ends (answer, exit,
+     timeout, cancel), the whole group is killed, so nothing it started
+     outlives its access, and the private directory with its config is
+     removed. It runs as the person: its own permissions decide what else
+     it reaches.
    - **link**: tma joins the specialist's session as a guest and sends one
      prompt, short enough for that session's supervisor to review whole
      (`host::REVIEW_LIMIT`, and four rows of 60 columns in the narrowest
@@ -652,7 +664,8 @@ is the person's call. Only the question and files are checked.
 (`specialist::Asks`, one at a time; a second is refused) and keeps serving
 other calls, `share_stop` included. `notifications/cancelled` for its
 request aborts it with no reply, as MCP asks: dropping a share stops it
-(or cuts its connection), and dropping the command kills it. A harness
+(or cuts its connection), and dropping the command kills its process
+group and removes its directory. A harness
 with a shorter tool timeout than the specialist's (Codex's
 `tool_timeout_sec`) should cancel; one that gives up silently leaves the
 ask running until its own timeout.
