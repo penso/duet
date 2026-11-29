@@ -55,6 +55,8 @@ struct Active {
     mode: Mode,
     ttl: Duration,
     link: String,
+    /// The recording file, when recording.
+    recording: Option<std::path::PathBuf>,
     review_link: Option<String>,
     reviews: ReviewLog,
     /// An owner-only file holding the private host page's link. The link
@@ -66,7 +68,18 @@ struct Active {
     supervisor: Supervisor,
     room: Room,
     events: mpsc::Sender<Event>,
+    closer: host::Closer,
     task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl Active {
+    /// End the share, and give the link time to close it and finish its
+    /// recording: returning first would drop the link mid-write.
+    async fn stop(self) {
+        self.closer.within(crate::share::CLOSE);
+        let _ = self.events.send(Event::Stop).await;
+        let _ = tokio::time::timeout(crate::share::CLOSE, self.task).await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -83,6 +96,7 @@ struct CreateArgs {
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
+    record: Option<bool>,
     /// Also a reviewer link.
     #[serde(default)]
     reviewer: bool,
@@ -145,7 +159,7 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
         peer.reply(id, result).await;
     }
     if let Some(active) = active {
-        let _ = active.events.send(Event::Stop).await;
+        active.stop().await;
     }
     Ok(())
 }
@@ -233,11 +247,12 @@ async fn call(
             match create(relay, peer, feed, args).await {
                 Ok(share) => {
                     let text = format!(
-                        "{}{}\nShared: {}.\n{}\nGive the user {} to send.{}{}",
+                        "{}{}\nShared: {}.\n{}{}\nGive the user {} to send.{}{}",
                         invite::banner(&share.label, share.mode, share.ttl, &share.link),
                         reviewer_block(&share),
                         share.about,
                         share.approvals,
+                        recording_note(share.recording.as_deref()),
                         if share.review_link.is_some() {
                             "both blocks: the first for guests, the second for a reviewer agent; \
                              reviewers' notes show to the user and wait in share_reviews,"
@@ -265,7 +280,7 @@ async fn call(
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}) at {}{}\nHow it works: {}.{}",
+                "Shared as {} ({}) at {}{}\nHow it works: {}.{}{}",
                 share.label,
                 share.mode,
                 share.link,
@@ -275,6 +290,7 @@ async fn call(
                     .map(|link| format!("\nReviewer link: {link}"))
                     .unwrap_or_default(),
                 share.about,
+                recording_note(share.recording.as_deref()),
                 host_link_note(share),
             ),
             None => "Not shared.".into(),
@@ -402,7 +418,7 @@ async fn call(
         },
         "share_stop" => match active.take() {
             Some(share) => {
-                let _ = share.events.send(Event::Stop).await;
+                share.stop().await;
                 ok("Sharing stopped; the link no longer works.".into())
             },
             None => ok("Not shared.".into()),
@@ -510,6 +526,16 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
     }
 }
 
+/// Tells the agent and the user where a share is recorded.
+fn recording_note(recording: Option<&std::path::Path>) -> String {
+    recording.map_or_else(String::new, |path| {
+        format!(
+            "\nRecording to {} (guests are told). Play it with `tma replay`.",
+            path.display()
+        )
+    })
+}
+
 async fn create(
     relay: &Route,
     peer: &Peer,
@@ -531,7 +557,7 @@ async fn create(
     let offer = host::Offer {
         reviewers: args.reviewer,
     };
-    let link = host::open(
+    let mut link = host::open(
         &via,
         mode,
         ttl,
@@ -539,9 +565,14 @@ async fn create(
         &source.label,
         source.view,
         offer,
+        args.record
+            .unwrap_or(false)
+            .then(crate::recording::Store::open)
+            .transpose()?,
     )
     .await?;
     let join_link = link.join_link.clone();
+    let recording = link.recording.clone();
     let review_link = link.review_link.clone();
     let reviews = link.reviews.clone();
     let host_link_file = match &link.host_link {
@@ -605,6 +636,7 @@ async fn create(
     };
     source.start_feed(events_tx.clone());
     let supervisor = supervisor(surfaces, link.page_surface(), source.takes_input);
+    let closer = link.closer();
     let task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),
@@ -621,6 +653,7 @@ async fn create(
         mode,
         ttl,
         link: join_link,
+        recording,
         review_link,
         reviews,
         host_link_file,
@@ -628,6 +661,7 @@ async fn create(
         supervisor,
         room,
         events: events_tx,
+        closer,
         task,
     })
 }
@@ -749,6 +783,13 @@ mod tests {
         let args: CreateArgs = serde_json::from_value(json!({ "reviewer": true }))?;
         assert!(args.reviewer);
         assert!(serde_json::from_value::<CreateArgs>(json!({ "via": "carrier pigeon" })).is_err());
+        let recorded: CreateArgs = serde_json::from_value(json!({ "record": true }))?;
+        assert_eq!(recorded.record, Some(true));
+        assert!(recording_note(None).is_empty());
+        assert!(
+            recording_note(Some(std::path::Path::new("/r/x.cast")))
+                .contains("Recording to /r/x.cast")
+        );
         Ok(())
     }
 

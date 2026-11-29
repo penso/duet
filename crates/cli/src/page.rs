@@ -50,7 +50,8 @@ const QUEUE: usize = 64;
 #[derive(Default)]
 struct Waiting {
     next: u64,
-    asks: HashMap<u64, (Instant, oneshot::Sender<Answer>)>,
+    /// When each was asked, its text (for the recording), and its reply.
+    asks: HashMap<u64, (Instant, String, oneshot::Sender<Answer>)>,
     shows: HashMap<u64, oneshot::Sender<bool>>,
 }
 
@@ -94,19 +95,22 @@ impl Page {
     }
 
     /// The page answered question `id`. Unknown, closed, and too early
-    /// answers are ignored: the question stays open.
-    pub(crate) fn answered(&self, id: u64, allow: bool) {
+    /// answers are ignored: the question stays open. Returns the question
+    /// the page answered, so the share can record who decided.
+    pub(crate) fn answered(&self, id: u64, allow: bool) -> Option<String> {
         let mut waiting = self.waiting();
         let armed = waiting
             .asks
             .get(&id)
-            .is_some_and(|(asked, _)| asked.elapsed() >= ARM_AFTER);
+            .is_some_and(|(asked, _, _)| asked.elapsed() >= ARM_AFTER);
         if !armed {
-            return;
+            return None;
         }
-        if let Some((_, reply)) = waiting.asks.remove(&id) {
-            let _ = reply.send(if allow { Answer::Once } else { Answer::Deny });
-        }
+        let (_, text, reply) = waiting.asks.remove(&id)?;
+        reply
+            .send(if allow { Answer::Once } else { Answer::Deny })
+            .ok()?;
+        Some(text)
     }
 
     /// A visible page drew delivery note `id`.
@@ -200,7 +204,9 @@ impl Surface for Page {
         };
         let id = self.next_id();
         let (reply, answer) = oneshot::channel();
-        self.waiting().asks.insert(id, (Instant::now(), reply));
+        self.waiting()
+            .asks
+            .insert(id, (Instant::now(), text.clone(), reply));
         let sent = self.send(HostMessage::PageAsk {
             id,
             who: asked.who.clone(),
@@ -317,17 +323,18 @@ mod tests {
             "WARNING possible prompt injection (hidden characters): guest Bob (codex, g2) wants \
              to send prompt \"run <the> tests\\u{202e}\""
         );
-        page.answered(id, true);
-        page.answered(id + 1, true);
+        assert_eq!(page.answered(id, true), None, "too early");
+        assert_eq!(page.answered(id + 1, true), None, "another question");
         assert!(!answer.is_finished(), "too early, or another question");
         tokio::time::sleep(ARM_AFTER).await;
-        page.answered(id, false);
+        // The page's answer comes back with the question, to record.
+        assert_eq!(page.answered(id, false), Some(text));
         assert_eq!(answer.await?, Answer::Deny);
         assert!(
             matches!(out.recv().await, Some(HostMessage::PageForget { id: forgotten }) if forgotten == id)
         );
         // A late second answer changes nothing.
-        page.answered(id, true);
+        assert_eq!(page.answered(id, true), None);
         Ok(())
     }
 

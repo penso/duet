@@ -67,7 +67,9 @@
 
   function renderSession(session) {
     $('mode').textContent = MODES[session.mode] || '';
-    $('expires').textContent = left(session.expires_secs);
+    // A replay (`tma replay --serve`) never expires.
+    $('expires').textContent =
+      session.expires_secs === undefined ? '' : left(session.expires_secs);
     const conversation = $('conversation');
     const screen = $('screen');
     if (session.screen) {
@@ -268,7 +270,7 @@
     setStatus('Connecting…');
     source = new EventSource(`${base}/events`);
     source.addEventListener('state', (event) => {
-      setStatus('Live');
+      setStatus(role === 'replay' ? 'Replay' : 'Live');
       backoff = 1000;
       try {
         render(JSON.parse(event.data));

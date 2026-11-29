@@ -60,6 +60,8 @@ pub(crate) struct Session {
     /// The reviewer link's token, when the host asked for one.
     pub(crate) review_token: Option<TokenHash>,
     pub(crate) view: View,
+    /// The host said it records the session; guests are told.
+    pub(crate) recorded: bool,
     pub(crate) screen: vt100::Parser,
     /// The conversation text of a [`View::Conversation`] session.
     pub(crate) conversation: String,
@@ -102,6 +104,7 @@ impl Session {
             guest_token,
             review_token: None,
             view,
+            recorded: false,
             conversation: String::new(),
             changes: Changes::default(),
             guests: Guests::default(),

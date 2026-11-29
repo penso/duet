@@ -6,7 +6,7 @@
  * pi has no MCP elicitation, so this extension runs `tma mcp` as its own
  * child and is its MCP client:
  *
- * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer]`,
+ * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] [--record]`,
  *   `/tma status|stop|guests|kick <guest>|lock|unlock|audit|reviews|forward <n>|handoff`,
  *   `/tma room [text | mute <guest> | unmute <guest> | close | open]`, and the same
  *   tools for the model (`share` asks you first);
@@ -376,7 +376,7 @@ export default function (pi: ExtensionAPI) {
 		// Always ask: `shared` is only this extension's view, and a share can
 		// end without it knowing (the link expired, the relay closed it).
 		if (name === "share" && fromModel) {
-			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}${args.reviewer ? ", with a reviewer link" : ""}`;
+			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}${args.reviewer ? ", with a reviewer link" : ""}${args.record ? ", recorded on this machine" : ""}`;
 			const allowed = await ask(
 				ctx,
 				"tma: share this session?",
@@ -406,6 +406,7 @@ export default function (pi: ExtensionAPI) {
 					if (MODES.includes(word)) share.mode = word;
 					else if (/^\d+$/.test(word)) share.ttl_minutes = Number(word);
 					else if (word === "relay" || word === "sheprd") share.via = word;
+					else if (word === "--record" || word === "record") share.record = true;
 					else if (word === "reviewer") share.reviewer = true;
 					else return `unknown share option \`${word}\``;
 				}
@@ -454,7 +455,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] | status | stop | guests | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n> | handoff [guest] [note]";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [reviewer] [--record] | status | stop | guests | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n> | handoff [guest] [note]";
 
 	pi.registerCommand("tma", {
 		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit, room, reviews, handoff",
