@@ -413,6 +413,7 @@ mod tests {
             text.contains("hi from the host") && !text.contains("hello room"),
             "{read}"
         );
+        assert!(text.contains("<tma-untrusted source=\"room\">"), "{read}");
     }
 
     #[tokio::test]

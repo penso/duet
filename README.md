@@ -243,7 +243,10 @@ without touching your agent. Guests use `room_post` and `room_read` (and
 your agent, `/tma room` reads it, `/tma room <text>` posts as the host,
 `/tma room mute <name>` (or `unmute`) stops one guest posting, and
 `/tma room close` (or `open`) closes it to guests' posts; everyone can
-still read. Room messages are never typed into your agent: a guest who
+still read. Guests and your agent read
+the room as untrusted data (a `<tma-untrusted>` block), and a message
+that looks like a prompt injection is shown with a `WARNING`, as guest
+prompts are. Room messages are never typed into your agent: a guest who
 wants your agent to do something uses `send_prompt`, which you approve
 as always. Each guest may post a few messages at a time (a burst of 5,
 then one every 4 s), up to 280 characters and 8 lines of plain text (a

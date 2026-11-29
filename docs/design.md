@@ -590,7 +590,15 @@ room (`crates/relay/src/room.rs`), and the host keeps its own copy
   Unmuting and opening apply at once, since they only let more through.
 - **Reading**: `share_room_read { since? }` pages like `room_read`: the
   oldest 50 after `since`, with `next_since` and `more`; without `since`,
-  the latest 50.
+  the latest 50. Both return a JSON header (open, muted, paging), `---`,
+  then the messages as JSON in `<tma-untrusted source="room">`
+  (`untrusted_block`, see [Threat model](#threat-model-prompt-injection)),
+  so a post cannot close the block or forge a frame.
+- **Injection flags**: the host scans every guest's room message with
+  `injection::scan`, as it does guest prompts. A flagged one is still kept
+  and shown: its note starts `WARNING possible prompt injection (...):`
+  on every surface, and `share_room_read` gives it a `warning`. The host's
+  own posts are not scanned.
 - **Visibility**: room messages are never input. They are not delivered
   to the host's agent as prompts, not put in the inbox, and not sent on
   Claude Code's channel. The host's agent sees them only when it calls
