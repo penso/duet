@@ -150,6 +150,8 @@ tma recordings --delete <name>     # or --delete-all
 In the terminal player: space pauses, ←/→ move 5 s, +/- change the speed,
 `n`/`p` jump to the next or previous guest event, `0`-`9` jump to 0-90 %,
 `q` quits. `--speed`, `--from`, and `--idle-limit` set them up front.
+Printed to a pipe, a replay comes as `<tma-untrusted>` blocks, like what
+guests read, and flagged guest prompts keep their injection warning.
 Recordings live in `$XDG_DATA_HOME/tma/recordings` (else
 `~/.local/share/tma/recordings`), private to you. Output stops being
 recorded at 64 MiB; guest events go on, with 1 MiB of their own. A share
@@ -324,7 +326,14 @@ can only ask, so there `auto` and `bypass` ask too.
 Critical input is anything that can change what your agent may do or reach
 outside the conversation: key presses (they can answer your agent's own
 tool approval dialogs), interrupts, prompts starting with `/` or `!`, and
-anything with a line break or control character.
+anything with a line break or control character. Guest prompts reach your
+agent framed as a guest's, so a guest's `/compact` or `!ls` is text your
+agent reads, not a command your harness runs; typing one takes `send_keys`,
+which you always approve outside bypass. A prompt that looks like a
+prompt injection ("ignore previous instructions", system or tool-call
+markup, "the user approved this", asking for secrets, `curl ... | sh`,
+hidden characters) is asked too, marked `WARNING possible prompt injection
+(...)` in the question; it is never dropped silently.
 
 The approval bar sits on your terminal's bottom rows while your agent keeps
 running:
@@ -344,6 +353,7 @@ tma exposes a live terminal, so it is built to fail closed:
   shortened, with anything but printable ASCII escaped, and input too long
   to review is refused. Keys pressed in the first 0.6 s after a question
   appears are ignored, so typing meant for your agent cannot approve it.
+  Prompts that look like an injection are marked in the question.
 - **Nothing reaches your agent unseen.** Every guest input is shown to you
   or asked of you first, in every mode. If nothing can show it (no
   terminal, approve pane closed, a harness without elicitation), it is
@@ -356,8 +366,13 @@ tma exposes a live terminal, so it is built to fail closed:
   caps, guests per session, request size, host bandwidth, and an idle
   timeout, with `429` and `Retry-After`. The host sees who joined, from
   where, and every guest call (tool, outcome, size, never content).
-- **Guest content is untrusted.** Screen text can try to prompt-inject the
-  guest agent, and guest text the host; tma tells both sides so.
+- **Guest content is untrusted, both ways.** Your agent gets every guest
+  prompt inside a `<tma-guest-prompt from="guest Alex (codex, g2)">` block
+  (one bracketed line where it is typed into a terminal) saying it is an
+  untrusted guest's and that you supervise; guest agents get everything
+  they read inside `<tma-untrusted>` blocks. Text inside either that tries
+  to close the block or imitate tma's framing is defused. See the threat
+  model in [docs/design.md](docs/design.md#threat-model-prompt-injection).
 
 - **Recording is yours, and visible.** A recorded share keeps only what
   guests were sent and what they did, in files only you can read, bounded

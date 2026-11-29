@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::bail;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use tma_protocol::injection;
 
 use super::{
     Kind, Store, serve,
@@ -62,7 +63,9 @@ pub(crate) async fn replay(args: ReplayArgs) -> anyhow::Result<()> {
     if let Some(at) = args.at.or((!interactive).then(|| timeline.duration())) {
         let mut head = Playhead::new(&timeline);
         head.seek(&timeline, at);
-        print!("{}", snapshot(&timeline, &head));
+        // Printed for a program (an agent, likely): as untrusted data.
+        let framed = !std::io::stdout().is_terminal();
+        print!("{}", snapshot(&timeline, &head, framed));
         return Ok(());
     }
     let speed = args.speed.clamp(MIN_SPEED, MAX_SPEED);
@@ -70,22 +73,31 @@ pub(crate) async fn replay(args: ReplayArgs) -> anyhow::Result<()> {
 }
 
 /// The state at the playhead as plain text, then the guest events so far.
-pub(crate) fn snapshot(timeline: &Timeline, head: &Playhead) -> String {
-    let mut out = match timeline.kind {
-        Kind::Screen => clean(&head.screen().contents()),
-        Kind::Conversation => clean(head.conversation()),
+/// `framed`, each comes as an untrusted-data block, as guests read a
+/// share: a recording holds what others wrote, never instructions to
+/// whoever reads it.
+pub(crate) fn snapshot(timeline: &Timeline, head: &Playhead, framed: bool) -> String {
+    let (source, text) = match timeline.kind {
+        Kind::Screen => ("screen", clean(&head.screen().contents())),
+        Kind::Conversation => ("conversation", clean(head.conversation())),
     };
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    let events: Vec<String> = timeline
+    let block = |source: &str, text: String| match framed {
+        true => format!(
+            "{}\n",
+            injection::untrusted_block(source, text.trim_end_matches('\n'))
+        ),
+        false if text.ends_with('\n') => text,
+        false => text + "\n",
+    };
+    let mut out = block(source, text);
+    let events: String = timeline
         .events()
         .take_while(|(t, _)| *t <= head.at())
         .map(|(t, text)| format!("  {}  {}\n", clock(t), clean(text)))
         .collect();
     if !events.is_empty() {
         out.push_str(&format!("--- events up to {} ---\n", clock(head.at())));
-        out.extend(events);
+        out.push_str(&block("events", events));
     }
     out
 }
