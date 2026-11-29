@@ -63,6 +63,18 @@ pub(crate) async fn next_line(
     Some(String::from_utf8(line).map_err(|error| error.into_bytes()))
 }
 
+/// Takes a request off the waiting list when dropped.
+struct Forget {
+    waiting: Waiting,
+    key: String,
+}
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        lock(&self.waiting).remove(&self.key);
+    }
+}
+
 impl Side {
     /// A side writing newline-delimited messages to `out` until it closes.
     pub(crate) fn new(out: impl AsyncWrite + Unpin + Send + 'static, prefix: &str) -> Self {
@@ -130,13 +142,15 @@ impl Side {
         let key = id_key(&id);
         let (tx, rx) = oneshot::channel();
         lock(&self.waiting).insert(key.clone(), tx);
+        // Taken off the waiting list however this ends, dropped included
+        // (another surface answered first).
+        let _waiting = Forget {
+            waiting: self.waiting.clone(),
+            key,
+        };
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(error) = self.send_line(message.to_string()).await {
-            lock(&self.waiting).remove(&key);
-            return Err(error);
-        }
+        self.send_line(message.to_string()).await?;
         let answer = tokio::time::timeout(timeout, rx).await;
-        lock(&self.waiting).remove(&key);
         let response = match answer {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => bail!("the peer closed"),
@@ -146,6 +160,12 @@ impl Side {
             bail!("the peer refused: {error}");
         }
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// How many of tma's requests wait for an answer.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        lock(&self.waiting).len()
     }
 
     /// Refuse a request: tma does not pass it along.

@@ -413,6 +413,11 @@ impl Target {
         }
     }
 
+    /// Whether the pinned session is still the shared one, unswitched.
+    pub(crate) fn current(&self) -> bool {
+        self.pin.as_ref().is_some_and(|pin| self.proxy.current(pin))
+    }
+
     /// Run a guest request's route with this target's pin known to the
     /// client's dialog ([`Proxy::request_pin`]).
     pub(crate) fn scoped(

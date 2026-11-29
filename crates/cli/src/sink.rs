@@ -46,6 +46,15 @@ impl Sink {
         }
     }
 
+    /// Whether a request bound by [`Self::for_request`] can still be
+    /// delivered: not to an ACP session the person has switched away from.
+    pub(crate) fn current(&self) -> bool {
+        match self {
+            Self::Acp(target) => target.current(),
+            _ => true,
+        }
+    }
+
     /// Run one guest request's route: an ACP target makes its pin known
     /// to the client's dialog, which asks in that session.
     pub(crate) fn scoped(

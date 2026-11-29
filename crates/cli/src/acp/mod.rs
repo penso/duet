@@ -163,7 +163,8 @@ async fn serve(
     .await?;
     let join_link = link.join_link.clone();
     let banner = invite::banner(label, args.mode, args.ttl, &join_link);
-    // The agent's stderr is the client's log: no link there, it is a secret.
+    // The agent's stderr is the client's log: no link there, neither the
+    // join link nor the host page's (#17), both secrets.
     eprintln!(
         "tma: sharing `{label}` ({}); type /tma in your client for the link",
         args.mode
@@ -200,10 +201,15 @@ async fn serve(
         surfaces.push(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)));
         about.push_str(", or in the tma approve pane below");
     }
+    let page = link.page_surface();
+    if page.is_some() {
+        about.push_str(", and on your private host page while it is open");
+    }
     about.push('.');
     proxy.set_share(command::Share::Open {
         banner,
         about,
+        host_link: link.host_link.clone(),
         events: events_tx.clone(),
     });
     tokio::spawn(feed(proxy.conversation(), events_tx.clone()));
@@ -211,9 +217,16 @@ async fn serve(
         events_rx,
         events_tx,
         Sink::Acp(Target::new(proxy.clone())),
-        Supervisor::new(surfaces),
+        supervisor(surfaces, page),
     )
     .await
+}
+
+/// The surfaces, and the host page asked alongside the first that can ask
+/// (#17), as `tma share` does: whichever answers first counts. The page
+/// never grants bypass (`Page::can_ask`).
+fn supervisor(surfaces: Vec<Arc<dyn Surface>>, page: Option<Arc<dyn Surface>>) -> Supervisor {
+    Supervisor::new(surfaces).with_companion(page)
 }
 
 async fn feed(mut updates: watch::Receiver<String>, events: mpsc::Sender<Event>) {

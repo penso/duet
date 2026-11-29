@@ -46,6 +46,7 @@ const REFUSE: &str = "tma-refuse";
 /// answers by itself.
 const ATTEMPTS: usize = 2;
 
+#[derive(Clone)]
 pub(crate) struct ClientDialog {
     proxy: Proxy,
     timeout: Duration,
@@ -90,7 +91,12 @@ impl Surface for ClientDialog {
         let (proxy, timeout, human_delay) = (self.proxy.clone(), self.timeout, self.human_delay);
         // The session the guest request is bound to (see `Target`); the
         // shared one now for a question outside a route.
-        let pin = Proxy::request_pin().or_else(|| proxy.pin());
+        // (only a mode request is asked outside a route: it is not
+        // delivered anywhere, so the shared session will do).
+        let pin = Proxy::request_pin().or_else(|| match asked.request {
+            Request::Mode(_) => proxy.pin(),
+            Request::Input(_) => None,
+        });
         let automatic = self.automatic.clone();
         // Clients may render tool call titles as Markdown.
         let message = asked.message().map(|m| command::markdown_escaped(&m));
@@ -141,7 +147,7 @@ impl Surface for ClientDialog {
                         "answered too fast to be yours, refused",
                     ),
                 };
-                mark(&proxy, &session, &card, &message, status, outcome).await;
+                card.mark(status, outcome).await;
                 if counts {
                     return answer;
                 }
@@ -155,15 +161,15 @@ impl Surface for ClientDialog {
     }
 }
 
-/// Show the question as a card and ask it; the answer and the card's id,
-/// or nothing when it could not be asked.
+/// Show the question as a card and ask it; the answer and the card, or
+/// nothing when it could not be asked.
 async fn ask_once(
     proxy: &Proxy,
     session: &str,
     message: &str,
     allow: &str,
     timeout: Duration,
-) -> Option<(Answer, String)> {
+) -> Option<(Answer, Card)> {
     let client = proxy.client();
     let id = client.next_id();
     let call_id = id.as_str().unwrap_or("tma").to_owned();
@@ -196,6 +202,14 @@ async fn ask_once(
         .notify(CLIENT_METHOD_NAMES.session_update, shown)
         .await
         .ok()?;
+    // Marked whatever happens next, dropped included.
+    let card = Card {
+        proxy: proxy.clone(),
+        session: session.to_owned(),
+        id: call_id,
+        message: message.to_owned(),
+        marked: false,
+    };
     let method = CLIENT_METHOD_NAMES.session_request_permission;
     let reply = client.request(id, method, request, timeout).await;
     let answer = match reply {
@@ -205,27 +219,58 @@ async fn ask_once(
             Answer::Unavailable
         },
     };
-    Some((answer, call_id))
+    Some((answer, card))
 }
 
-/// Mark the question's card with what came of it.
-async fn mark(
-    proxy: &Proxy,
-    session: &str,
-    card: &str,
-    message: &str,
-    status: ToolCallStatus,
-    outcome: &str,
-) {
-    let fields = ToolCallUpdateFields::new()
-        .status(status)
-        .title(format!("{message} ({outcome})"));
-    let done = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(card.to_owned(), fields));
-    if let Some(done) = update(session, done) {
-        let _ = proxy
-            .client()
-            .notify(CLIENT_METHOD_NAMES.session_update, done)
-            .await;
+/// A question's card in the client, marked with what came of it.
+struct Card {
+    proxy: Proxy,
+    session: String,
+    id: String,
+    message: String,
+    marked: bool,
+}
+
+/// How a card reads when its question was withdrawn: another surface (the
+/// host page) answered first, or the share ended.
+const WITHDRAWN: &str = "answered elsewhere: this card no longer counts";
+
+impl Card {
+    async fn mark(mut self, status: ToolCallStatus, outcome: &str) {
+        self.marked = true;
+        self.update(status, outcome).await;
+    }
+
+    fn update(&self, status: ToolCallStatus, outcome: &str) -> impl Future<Output = ()> + 'static {
+        let fields = ToolCallUpdateFields::new()
+            .status(status)
+            .title(format!("{} ({outcome})", self.message));
+        let done = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(self.id.clone(), fields));
+        let done = update(&self.session, done);
+        let proxy = self.proxy.clone();
+        async move {
+            if let Some(done) = done {
+                let _ = proxy
+                    .client()
+                    .notify(CLIENT_METHOD_NAMES.session_update, done)
+                    .await;
+            }
+        }
+    }
+}
+
+/// A question dropped unanswered (the host page answered first) leaves no
+/// card waiting in the client: ACP v1 cannot withdraw the request, so the
+/// card says its answer no longer counts.
+impl Drop for Card {
+    fn drop(&mut self) {
+        if self.marked {
+            return;
+        }
+        let done = self.update(ToolCallStatus::Failed, WITHDRAWN);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(done);
+        }
     }
 }
 

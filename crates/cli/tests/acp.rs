@@ -262,6 +262,16 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     }
     let link = link.ok_or("/tma never gave the link")?;
     let mcp = format!("{link}/mcp");
+    // The private host page (#17), for the person alone: in `/tma`, which
+    // neither the agent nor guests see, and never on stderr.
+    let said = client.tma(41, "/tma").await?;
+    let host_page = said
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(&format!("{url}/h/")))
+        .ok_or_else(|| format!("no host page in /tma: {said}"))?
+        .to_owned();
+    assert_eq!(reqwest::get(&host_page).await?.status(), 200);
 
     let token = join(&mcp).await?;
     let text = read_until(&mcp, &token, "answered the person").await?;
@@ -322,5 +332,9 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     drop(client);
     let status = tokio::time::timeout(WAIT, acp.wait()).await??;
     assert!(status.success(), "{status}");
+    // The client's log never held either link.
+    while let Some(line) = stderr.recv().await {
+        assert!(!line.contains(&url), "a link on stderr: {line}");
+    }
     Ok(())
 }

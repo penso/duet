@@ -10,6 +10,7 @@ use super::proxy::Proxy;
 use crate::{
     guests,
     host::{self, Event},
+    invite,
 };
 
 /// How much of an error the share could not start with is shown.
@@ -24,6 +25,10 @@ pub(crate) enum Share {
     Open {
         banner: String,
         about: String,
+        /// The person's private host page (#17), from relays that serve
+        /// one. Shown only here: `/tma` answers go to the client alone,
+        /// never to the agent or to guests.
+        host_link: Option<String>,
         events: mpsc::Sender<Event>,
     },
     Failed(String),
@@ -75,8 +80,19 @@ fn status(proxy: &Proxy) -> String {
         Share::Starting => "**tma** The share is starting.".to_owned(),
         // A code block, so clients that render Markdown show the paste
         // block as written.
-        Share::Open { banner, about, .. } => {
-            format!("**tma**\n\n```text\n{}\n```\n\n{about}", banner.trim())
+        Share::Open {
+            banner,
+            about,
+            host_link,
+            ..
+        } => {
+            let mut text = format!("**tma**\n\n```text\n{}\n```\n\n{about}", banner.trim());
+            if let Some(link) = host_link {
+                // From the relay: one printable line, fenced.
+                let page = invite::host_page(&host::printable(link, ERROR_CHARS));
+                text.push_str(&format!("\n\n~~~text\n{}\n~~~", page.trim()));
+            }
+            text
         },
         // The relay's words are untrusted: fenced, on one line.
         Share::Failed(error) => format!(

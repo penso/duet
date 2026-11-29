@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>tma host: {{label}}</title>
+<link rel="stylesheet" href="/static/tma.css">
+<script src="/static/tma.js" defer></script>
+</head>
+<body data-role="host">
+<header class="bar">
+  <h1><span class="brand">tma</span> <span class="label">{{label}}</span> <span class="chip host">host</span></h1>
+  <p class="meta">
+    <span id="status" role="status" aria-live="polite">Connecting…</span>
+    <span id="mode" class="chip"></span>
+    <span id="expires"></span>
+  </p>
+</header>
+<main>
+  <section class="panel" aria-labelledby="questions-title">
+    <h2 id="questions-title">Guest requests</h2>
+    <p id="no-questions" class="empty">No guest is waiting.</p>
+    <ul id="questions" class="questions" aria-live="assertive"></ul>
+  </section>
+
+  <section class="panel" aria-labelledby="mode-title">
+    <h2 id="mode-title">Guests' mode</h2>
+    <div class="modes" role="group" aria-labelledby="mode-title">
+      <button type="button" data-mode="read-only">Read-only</button>
+      <button type="button" data-mode="ask">Ask</button>
+      <button type="button" data-mode="auto">Auto</button>
+    </div>
+    <p class="hint">Ask: you approve every input. Auto: you approve critical input. Bypass can only be chosen in your terminal.</p>
+  </section>
+
+  <section class="panel" aria-labelledby="guests-title">
+    <h2 id="guests-title">Guests</h2>
+    <p id="no-guests" class="empty">Nobody joined yet.</p>
+    <ul id="guests" class="guests"></ul>
+    <button type="button" id="lock" class="wide">Close to new guests</button>
+  </section>
+
+  <section class="panel" aria-labelledby="activity-title">
+    <h2 id="activity-title">Activity</h2>
+    <ul id="notes" class="notes"></ul>
+  </section>
+
+  <details class="panel">
+    <summary>Watch the session</summary>
+    <div id="screen" class="screen" role="log" aria-label="Shared terminal" tabindex="0"></div>
+    <pre id="conversation" class="conversation" aria-label="Shared conversation" tabindex="0" hidden></pre>
+  </details>
+
+  <section class="panel danger" aria-labelledby="link-title">
+    <h2 id="link-title">This link</h2>
+    <p class="hint">Private: whoever has it can answer guests for you. It ends with the share.</p>
+    <button type="button" id="revoke" class="wide">Revoke this link</button>
+  </section>
+</main>
+</body>
+</html>
