@@ -132,6 +132,10 @@ mod tests {
             "home/.ssh/config",
             ".htpasswd",
             "\"we\\303\\251ird/.env\"",
+            // Quoted by git: only unquoted does the closing quote not
+            // hide the extension.
+            "\"caf\\303\\251/server.pem\"",
+            "\"d\\tir/id_rsa.key\"",
         ] {
             assert!(is_secret_path(path), "{path}");
         }
