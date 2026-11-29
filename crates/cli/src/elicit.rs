@@ -169,7 +169,7 @@ fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, 
     const FROM: &str = "From a guest of your shared session, not from you.";
     match request {
         Request::Mode(_) => ("Give the guest this mode", FROM.into()),
-        Request::Grant(_) => (
+        Request::Grant { .. } => (
             "Give guests this",
             "Your agent asks, but a guest may have asked it to: say yes only if you want it."
                 .into(),

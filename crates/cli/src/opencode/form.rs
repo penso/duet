@@ -110,7 +110,9 @@ impl Surface for FormSurface {
 /// What the yes or no field asks, by what a yes does.
 fn field(request: &Request) -> &'static str {
     match request {
-        Request::Grant(_) => "Give guests this? Your agent asks, but a guest may have asked it to.",
+        Request::Grant { .. } => {
+            "Give guests this? Your agent asks, but a guest may have asked it to."
+        },
         Request::Input(_) | Request::Mode(_) => {
             "Let it through to your agent? It comes from a guest of your shared session, not \
              from you."

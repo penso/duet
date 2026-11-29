@@ -87,7 +87,9 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
             (Some(mode), None) => format!("give {who} mode {mode}"),
             (None, _) => format!("put {who} back on the share's mode, {share_mode}"),
         };
-        confirm(share, change).await?;
+        // Bypass now, or on a bypass share when the time box ends.
+        let bypass = mode.unwrap_or(share_mode) == Mode::Bypass || after == Mode::Bypass;
+        confirm(share, change, bypass).await?;
     }
     send(
         share,
@@ -141,6 +143,7 @@ async fn share_mode(share: &Share<'_>, mode: Mode) -> Result<String, String> {
         confirm(
             share,
             format!("raise the share's mode, for new guests and guests without their own, from {current} to {mode}"),
+            mode == Mode::Bypass,
         )
         .await?;
     }
@@ -163,6 +166,7 @@ pub(crate) async fn limits(share: &Share<'_>, budget: Budget) -> Result<String, 
         confirm(
             share,
             format!("loosen guest budgets: {}", loosening.join(", ")),
+            false,
         )
         .await?;
     }
@@ -183,6 +187,7 @@ pub(crate) async fn rules(share: &Share<'_>, spec: &RulesSpec) -> Result<String,
         confirm(
             share,
             format!("loosen guest rules: {}", loosening.join(", ")),
+            false,
         )
         .await?;
     }
@@ -223,11 +228,12 @@ pub(crate) fn describe_list(guests: &[GuestStatus], rights: &Rights) -> String {
     )
 }
 
-/// Ask the person to allow a change that gives guests more.
-async fn confirm(share: &Share<'_>, change: String) -> Result<(), String> {
+/// Ask the person to allow a change that gives guests more; `bypass`
+/// when it gives a guest bypass, which the host page never may.
+async fn confirm(share: &Share<'_>, change: String, bypass: bool) -> Result<(), String> {
     let asked = Asked {
         who: "your agent".into(),
-        request: Request::Grant(change),
+        request: Request::Grant { change, bypass },
     };
     match share.supervisor.ask(&asked).await {
         Answer::Once => Ok(()),
@@ -481,6 +487,64 @@ mod tests {
             );
         }
         assert!(seen.try_recv().is_err());
+    }
+
+    /// The host page (#17) never may give bypass, so a change that gives
+    /// a guest bypass, now or when its time box ends on a bypass share, is
+    /// never asked there; other changes are.
+    #[tokio::test]
+    async fn the_host_page_is_never_asked_to_give_bypass() -> anyhow::Result<()> {
+        let (page, mut out) = crate::page::Page::new();
+        page.set_open(true);
+        let supervisor = Supervisor::new(vec![std::sync::Arc::new(page)]);
+        let rights = Rights::new(Mode::ReadOnly);
+        let (events, mut seen) = fake_share(vec![alex()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        let refused = [
+            args(Some("g1"), "bypass", Some(5)),
+            args(None, "bypass", None),
+        ];
+        for call in refused {
+            let done = guest_mode(&share, call).await;
+            assert!(done.is_err_and(|e| e.contains("needs the user's yes")));
+        }
+        assert!(out.try_recv().is_err(), "the page was asked for bypass");
+        assert!(seen.try_recv().is_err(), "and nothing changed");
+        // On a bypass share, a short lower lease ends on bypass: never
+        // from the page either.
+        rights.set_share_mode(Mode::Bypass);
+        rights.grant("g1", Mode::ReadOnly, None, Instant::now());
+        let ends_on_bypass = guest_mode(&share, args(Some("g1"), "ask", Some(1))).await;
+        assert!(ends_on_bypass.is_err());
+        assert!(out.try_recv().is_err(), "the page was asked for bypass");
+        // Anything else is asked on the page.
+        rights.set_share_mode(Mode::ReadOnly);
+        let asking = tokio::spawn({
+            let supervisor = supervisor.clone();
+            async move {
+                let asked = Asked {
+                    who: "your agent".into(),
+                    request: Request::Grant {
+                        change: "give guest Alex (codex, g1) mode auto".into(),
+                        bypass: false,
+                    },
+                };
+                supervisor.ask(&asked).await
+            }
+        });
+        assert!(
+            matches!(
+                out.recv().await,
+                Some(tma_protocol::wire::HostMessage::PageAsk { .. })
+            ),
+            "other grants are asked on the page"
+        );
+        asking.abort();
+        Ok(())
     }
 
     #[test]

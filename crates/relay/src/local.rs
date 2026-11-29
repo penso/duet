@@ -373,6 +373,7 @@ mod tests {
             size: SIZE,
             label: String::new(),
             view: View::Screen,
+            host_page: false,
         }));
     }
 

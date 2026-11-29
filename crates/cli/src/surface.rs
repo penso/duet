@@ -15,6 +15,8 @@
 //! - `elicit::Elicitation`, the harness's own dialog through MCP
 //!   `elicitation/create`: asks; its notes go out as `notifications/message`,
 //!   which clients may only log, so it does not count as showing;
+//! - `page::Page`, the private host page the relay serves: shows and asks
+//!   while open and in front of someone, and is asked first then;
 //! - Sheprd chats ask the person themselves for every guest prompt, as part
 //!   of delivering it (`guests::to_sheprd`), so they are a sink, not a
 //!   surface here.
@@ -58,8 +60,13 @@ pub(crate) enum Request {
     /// The host's own agent wants to give guests more: a mode, a looser
     /// budget or rule. Safe to print, already whole: "give guest Alex
     /// (codex, g2) mode auto for 10 min". The agent may have been asked by
-    /// a guest, so the person decides.
-    Grant(String),
+    /// a guest, so the person decides. `bypass` when the change gives a
+    /// guest bypass, now or when a time box ends: only a surface on this
+    /// machine may allow that ([`Asked::gives_bypass`]).
+    Grant {
+        change: String,
+        bypass: bool,
+    },
 }
 
 /// A question for the person: who asks (already safe to print) and what.
@@ -77,7 +84,7 @@ impl Asked {
         let line = match &self.request {
             Request::Input(input) => describe(&self.who, input)?,
             Request::Mode(mode) => format!("{} asks for mode {mode}", self.who),
-            Request::Grant(change) => {
+            Request::Grant { change, .. } => {
                 let question = format!("{} wants to {change}", self.who);
                 if question.len() > REVIEW_LIMIT {
                     return None;
@@ -99,9 +106,19 @@ impl Asked {
             },
             Request::Input(input) => format!("{} via tma wants to {}", self.who, what(input)),
             Request::Mode(mode) => format!("{} via tma asks for mode {mode}", self.who),
-            Request::Grant(change) => format!("{} wants tma to {change}", self.who),
+            Request::Grant { change, .. } => format!("{} wants tma to {change}", self.who),
         };
         Some(self.warned(message))
+    }
+
+    /// Whether a yes gives bypass, which turns supervision off: a mode
+    /// request for it, or the host agent's change that gives it.
+    pub(crate) fn gives_bypass(&self) -> bool {
+        match &self.request {
+            Request::Mode(mode) => *mode == Mode::Bypass,
+            Request::Grant { bypass, .. } => *bypass,
+            Request::Input(_) => false,
+        }
     }
 
     /// The note shown before input the mode allows is delivered.
@@ -112,7 +129,7 @@ impl Asked {
                 let note = format!("delivering for {}: {}", self.who, what(input));
                 Some(self.warned(note))
             },
-            Request::Mode(_) | Request::Grant(_) => None,
+            Request::Mode(_) | Request::Grant { .. } => None,
         }
     }
 
@@ -122,7 +139,7 @@ impl Asked {
     pub(crate) fn warning(&self) -> Option<String> {
         match &self.request {
             Request::Input(input) => injection::warning(&input.injection_flags()),
-            Request::Mode(_) | Request::Grant(_) => None,
+            Request::Mode(_) | Request::Grant { .. } => None,
         }
     }
 
@@ -160,17 +177,33 @@ pub(crate) trait Surface: Send + Sync {
 #[derive(Clone, Default)]
 pub(crate) struct Supervisor {
     surfaces: Vec<Arc<dyn Surface>>,
+    /// A surface asked alongside the others, not instead of them: the host
+    /// page, which the person may have left open on another device.
+    companion: Option<Arc<dyn Surface>>,
 }
 
 impl Supervisor {
     pub(crate) fn new(surfaces: Vec<Arc<dyn Surface>>) -> Self {
-        Self { surfaces }
+        Self {
+            surfaces,
+            companion: None,
+        }
+    }
+
+    /// Also ask `companion` whenever it can ask: the first real answer
+    /// wins, and the other question is withdrawn.
+    pub(crate) fn with_companion(mut self, companion: Option<Arc<dyn Surface>>) -> Self {
+        self.companion = companion;
+        self
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Arc<dyn Surface>> {
+        self.surfaces.iter().chain(self.companion.iter())
     }
 
     /// What the surfaces can do together, now.
     pub(crate) fn reach(&self) -> Reach {
-        self.surfaces
-            .iter()
+        self.all()
             .map(|surface| surface.reach())
             .fold(Reach::default(), |all, one| Reach {
                 shows: all.shows || one.shows,
@@ -181,7 +214,7 @@ impl Supervisor {
     /// A note for every surface: joins, leaves, mode changes.
     pub(crate) fn note(&self, text: impl Into<String>) {
         let text = text.into();
-        for surface in &self.surfaces {
+        for surface in self.all() {
             surface.show(&text);
         }
     }
@@ -190,20 +223,48 @@ impl Supervisor {
     /// showed it whole.
     pub(crate) async fn show(&self, text: &str) -> bool {
         let mut shown = false;
-        for surface in self.surfaces.iter().filter(|s| s.reach().shows) {
+        for surface in self.all().filter(|s| s.reach().shows) {
             shown |= surface.show_input(text).await;
         }
         shown
     }
 
-    /// Ask on the first surface that can ask this question whole;
-    /// `Unavailable` if none can. The question is sent before this returns,
-    /// so questions keep their order.
+    /// Ask on the first surface that can ask this question whole, and on
+    /// the companion too when it can; `Unavailable` if none can. The first
+    /// answer that is not `Unavailable` wins, and dropping the other
+    /// question withdraws it. Questions are sent before this returns, so
+    /// they keep their order.
     pub(crate) fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
-        match self.surfaces.iter().find(|s| s.can_ask(asked)) {
-            Some(surface) => surface.ask(asked),
-            None => Box::pin(async { Answer::Unavailable }),
+        let first = self
+            .surfaces
+            .iter()
+            .find(|s| s.can_ask(asked))
+            .map(|s| s.ask(asked));
+        let companion = self
+            .companion
+            .as_ref()
+            .filter(|s| s.can_ask(asked))
+            .map(|s| s.ask(asked));
+        match (first, companion) {
+            (Some(one), Some(other)) => Box::pin(first_answer(one, other)),
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => Box::pin(async { Answer::Unavailable }),
         }
+    }
+}
+
+/// The first of two answers from someone; the loser is dropped.
+async fn first_answer(
+    one: BoxFuture<'static, Answer>,
+    other: BoxFuture<'static, Answer>,
+) -> Answer {
+    use futures_util::future::{Either, select};
+    let (answer, rest) = match select(one, other).await {
+        Either::Left((answer, rest)) | Either::Right((answer, rest)) => (answer, rest),
+    };
+    match answer {
+        Answer::Unavailable => rest.await,
+        answer => answer,
     }
 }
 
@@ -384,7 +445,10 @@ pub(crate) mod tests {
     fn grants_name_the_agent_and_the_change_whole() {
         let asked = Asked {
             who: "your agent".into(),
-            request: Request::Grant("give guest Bob (codex, g2) mode auto for 10 min".into()),
+            request: Request::Grant {
+                change: "give guest Bob (codex, g2) mode auto for 10 min".into(),
+                bypass: false,
+            },
         };
         assert_eq!(
             asked.line().as_deref(),
@@ -397,7 +461,10 @@ pub(crate) mod tests {
         assert_eq!(asked.delivering(), None, "a grant is always asked");
         let long = Asked {
             who: "your agent".into(),
-            request: Request::Grant("x".repeat(REVIEW_LIMIT)),
+            request: Request::Grant {
+                change: "x".repeat(REVIEW_LIMIT),
+                bypass: false,
+            },
         };
         assert_eq!(long.line(), None, "too long to review is never cut");
         assert_eq!(long.message(), None);

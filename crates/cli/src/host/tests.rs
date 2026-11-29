@@ -160,7 +160,7 @@ async fn older_sheprd_falls_back_to_tma_approval() -> anyhow::Result<()> {
 /// A surface that only asks, like a harness dialog, answering `answer`.
 struct AskOnly(Answer, std::sync::Mutex<Vec<String>>);
 
-impl crate::surface::Surface for AskOnly {
+impl Surface for AskOnly {
     fn reach(&self) -> Reach {
         Reach {
             shows: false,
@@ -181,7 +181,7 @@ impl crate::surface::Surface for AskOnly {
 
 /// A route delivering to an inbox, with these surfaces.
 fn inbox_route(
-    surfaces: Vec<std::sync::Arc<dyn crate::surface::Surface>>,
+    surfaces: Vec<Arc<dyn Surface>>,
 ) -> (Route, crate::inbox::Inbox, mpsc::Receiver<Event>) {
     let inbox = crate::inbox::Inbox::default();
     let (events, reported) = mpsc::channel(4);
@@ -316,7 +316,7 @@ async fn a_surface_that_cannot_show_asks_even_in_auto() {
         (Answer::Deny, Outcome::Denied, 0),
         (Answer::Unavailable, Outcome::NoSupervisor, 0),
     ] {
-        let surface = std::sync::Arc::new(AskOnly(answer, std::sync::Mutex::default()));
+        let surface = Arc::new(AskOnly(answer, std::sync::Mutex::default()));
         let (route, inbox, mut reported) = inbox_route(vec![surface.clone()]);
         let input = prompt("run the tests");
         route
@@ -408,7 +408,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         }) => Some((outcome, delivery)),
         _ => None,
     };
-    let yes = || std::sync::Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
+    let yes = || Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
     let input = prompt("run the tests");
 
     let (route, _inbox, mut reported) = inbox_route(vec![yes()]);
@@ -436,7 +436,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         Some((Outcome::Done, Delivery::Session))
     );
 
-    let no = std::sync::Arc::new(AskOnly(Answer::Deny, std::sync::Mutex::default()));
+    let no = Arc::new(AskOnly(Answer::Deny, std::sync::Mutex::default()));
     let (route, _inbox, mut reported) = inbox_route(vec![no]);
     route
         .run(3, decision(Mode::Ask, &input), Some(alex()), input)
@@ -470,6 +470,8 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
     let link = Link {
         conn: Conn::Relay(Box::new(socket)),
         join_link: String::new(),
+        host_link: None,
+        page: None,
         audit: AuditLog::default(),
         rights: Rights::new(mode),
         lists: VecDeque::new(),
@@ -510,7 +512,7 @@ async fn sent_so_far(
 #[tokio::test]
 async fn a_yes_raises_only_the_guest_who_asked_and_bypass_ends() -> anyhow::Result<()> {
     let (mut link, mut sent) = fake_link(Mode::Ask).await?;
-    let yes = std::sync::Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
+    let yes = Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
     let supervisor = Supervisor::new(vec![yes]);
     let (events_tx, mut events) = mpsc::channel(8);
     let sink = Sink::Inbox(crate::inbox::Inbox::default());
@@ -624,7 +626,7 @@ async fn a_guest_that_leaves_is_forgotten() -> anyhow::Result<()> {
 async fn a_guests_own_auto_mode_still_flags_and_frames() -> anyhow::Result<()> {
     let (mut link, _sent) = fake_link(Mode::ReadOnly).await?;
     link.rights.grant("g1", Mode::Auto, None, Instant::now());
-    let surface = std::sync::Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
+    let surface = Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
     let supervisor = Supervisor::new(vec![surface.clone()]);
     let (events_tx, mut events) = mpsc::channel(8);
     let inbox = crate::inbox::Inbox::default();
@@ -654,5 +656,47 @@ async fn a_guests_own_auto_mode_still_flags_and_frames() -> anyhow::Result<()> {
         ),
         "{delivered:?}"
     );
+    Ok(())
+}
+
+/// The host page's commands (#17) go through guest rights too: lowering
+/// the mode from the page takes back guests' own modes above it, and a
+/// kick from the page forgets the guest's mode and counts.
+#[tokio::test]
+async fn the_host_pages_commands_respect_guest_rights() -> anyhow::Result<()> {
+    let (mut link, mut sent) = fake_link(Mode::Auto).await?;
+    link.page = Some(Page::new());
+    let supervisor = Supervisor::default();
+    let (events_tx, _events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let now = Instant::now();
+    link.rights.grant("g1", Mode::Auto, None, now);
+    link.rights.grant("g2", Mode::Auto, None, now);
+    let lower = RelayMessage::PageCommand {
+        command: PageCommand::SetMode { mode: Mode::Ask },
+    };
+    link.on_relay(lower, &events_tx, &sink, &supervisor).await?;
+    assert_eq!(link.rights.mode_of(Some(&alex()), now), Mode::Ask);
+    let kick = RelayMessage::PageCommand {
+        command: PageCommand::Kick { guest: "g2".into() },
+    };
+    // g2 was capped too; give it a mode again, then kick it.
+    link.rights.grant("g2", Mode::ReadOnly, None, now);
+    link.on_relay(kick, &events_tx, &sink, &supervisor).await?;
+    assert_eq!(
+        link.rights.mode_of(Some(&bo()), now),
+        Mode::Ask,
+        "forgotten"
+    );
+    let messages = sent_so_far(&mut link, &mut sent, &events_tx, &supervisor).await?;
+    for guest in ["g1", "g2"] {
+        assert!(
+            messages.contains(&HostMessage::GuestMode {
+                guest: guest.into(),
+                mode: None,
+            }),
+            "{guest}: {messages:?}"
+        );
+    }
     Ok(())
 }
