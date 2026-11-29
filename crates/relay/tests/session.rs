@@ -116,6 +116,10 @@ async fn next_request(host: &mut Host) -> Result<RelayMessage, Error> {
 }
 
 async fn open_session(addr: &str, mode: Mode) -> Result<(Host, String), Error> {
+    open_recorded(addr, mode, false).await
+}
+
+async fn open_recorded(addr: &str, mode: Mode, recorded: bool) -> Result<(Host, String), Error> {
     let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
     let open = HostMessage::Open {
         mode,
@@ -123,6 +127,7 @@ async fn open_session(addr: &str, mode: Mode) -> Result<(Host, String), Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        recorded,
         reviewers: false,
         host_page: false,
     };
@@ -318,6 +323,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        recorded: false,
         reviewers: false,
         host_page: false,
     };
@@ -553,6 +559,29 @@ async fn kicked_guests_lose_access_and_locked_shares_take_no_one() -> Result<(),
         bo.rpc("tools/list", json!({})).await.is_ok(),
         "locking keeps guests"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guests_are_told_a_recorded_session_is_recorded() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    for recorded in [false, true] {
+        let (_host, url) = open_recorded(&addr, Mode::ReadOnly, recorded).await?;
+        let guest = Guest::join(&url, "codex").await?;
+        let info = guest.call("session_info", json!({})).await?;
+        let info: Value =
+            serde_json::from_str(info["content"][0]["text"].as_str().unwrap_or_default())?;
+        assert_eq!(info["recorded"], recorded, "{info}");
+        let page = reqwest::get(url.trim_end_matches(MCP_SUFFIX))
+            .await?
+            .text()
+            .await?;
+        assert_eq!(
+            page.contains("The host records this session"),
+            recorded,
+            "{page}"
+        );
+    }
     Ok(())
 }
 

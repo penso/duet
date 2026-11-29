@@ -1,6 +1,14 @@
 use tma_protocol::{Key, usage::Cap, visibility::Reach};
 
-use super::*;
+use anyhow::{Context, bail};
+use futures_util::{SinkExt, StreamExt};
+use tma_protocol::wire::View;
+use tokio_tungstenite::tungstenite::Message;
+
+use super::{opening::*, *};
+use crate::recording::Store;
+
+mod recording;
 
 #[test]
 fn relay_urls_map_to_websockets() -> anyhow::Result<()> {
@@ -472,6 +480,7 @@ async fn guests_notes_and_the_persons_reach_surfaces_marked_apart() -> anyhow::R
         "claude",
         View::default(),
         Offer::default(),
+        None,
     )
     .await?;
     let mcp = format!("{}/mcp", link.join_link);
@@ -584,6 +593,13 @@ fn a_turn_ends_only_from_working_to_done() {
 /// A fake relay on loopback: it opens the session (with a reviewer link)
 /// and hands back its side of the host's socket.
 pub(crate) async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
+    fake_relay_recording(None).await
+}
+
+/// [`fake_relay`], recording into `record` when given (it tells guests).
+pub(super) async fn fake_relay_recording(
+    record: Option<Store>,
+) -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let relay = format!("http://{}", listener.local_addr()?);
     let accept = tokio::spawn(async move {
@@ -595,6 +611,7 @@ pub(crate) async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStr
             join_path: "/join/s/t".into(),
             review_path: Some("/join/s/r".into()),
             host_path: None,
+            recorded: true,
         };
         let opened = Message::Text(serde_json::to_string(&opened)?.into());
         socket.send(opened).await?;
@@ -614,6 +631,7 @@ pub(crate) async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStr
         "claude",
         View::Conversation,
         offer,
+        record,
     )
     .await?;
     Ok((link, accept.await??))

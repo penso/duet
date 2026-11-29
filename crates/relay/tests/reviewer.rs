@@ -63,6 +63,18 @@ async fn open_with_page(
     reviewers: bool,
     host_page: bool,
 ) -> Result<(Host, String, Option<String>, Option<String>), Error> {
+    open_as(addr, mode, view, reviewers, host_page, false).await
+}
+
+/// Like [`open_with_page`], for a session the host records.
+async fn open_as(
+    addr: &str,
+    mode: Mode,
+    view: View,
+    reviewers: bool,
+    host_page: bool,
+    recorded: bool,
+) -> Result<(Host, String, Option<String>, Option<String>), Error> {
     let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
     let open = HostMessage::Open {
         mode,
@@ -72,6 +84,7 @@ async fn open_with_page(
         view,
         reviewers,
         host_page,
+        recorded,
     };
     send(&mut host, &open).await?;
     let RelayMessage::Opened {
@@ -388,6 +401,49 @@ async fn the_reviewer_link_never_opens_the_host_page() -> Result<(), Error> {
         .ok_or("no event")?;
     let text = String::from_utf8_lossy(&chunk);
     assert!(text.contains(r#""role":"reviewer""#), "{text}");
+    Ok(())
+}
+
+/// Reviewers of a recorded share are told so, like guests: in the MCP
+/// instructions, in session_info, and on their invite page.
+#[tokio::test]
+async fn every_role_is_told_a_recorded_session_is_recorded() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (_host, link, review_link, _) =
+        open_as(&addr, Mode::Ask, View::Screen, true, false, true).await?;
+    let http = reqwest::Client::new();
+    for link in [link, review_link.ok_or("no reviewer link")?] {
+        let url = format!("{link}{MCP_SUFFIX}");
+        let body = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" } } });
+        let joined = http.post(&url).json(&body).send().await?;
+        let token = joined
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .ok_or("no Mcp-Session-Id")?
+            .to_owned();
+        let init: Value = joined.json().await?;
+        let instructions = init["result"]["instructions"].as_str().unwrap_or_default();
+        assert!(
+            instructions.contains("The host records this session"),
+            "{link}: {instructions}"
+        );
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "session_info", "arguments": {} } });
+        let reply: Value = http
+            .post(&url)
+            .header("mcp-session-id", token)
+            .json(&call)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let info: Value = serde_json::from_str(&text(&reply["result"]))?;
+        assert_eq!(info["recorded"], true, "{info}");
+        let page = http.get(&link).send().await?.text().await?;
+        assert!(page.contains("The host records this session"), "{page}");
+    }
     Ok(())
 }
 

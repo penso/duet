@@ -51,6 +51,108 @@ sequence number, so dropped entries show as a gap. The host keeps the last
 supervisor notes, next to the join notes `GuestChanged` already gives. Hosts that predate the message ignore it. A dishonest relay could
 omit entries, but it cannot type: the host still decides every input.
 
+### Recordings
+
+A host can record a share (`tma share --record`, the `share` tool's
+`record: true`, `/tma share --record`); the relay never does. The `Link`
+(`crates/cli/src/host.rs`) records exactly where it sends: screen output
+and resizes, or the conversation, so nothing guests were not sent is
+written; and every guest event the supervisor is told about (joins,
+renames, leaves, turned-away guests, messages, mode changes, kicks,
+locks), plus each guest request as `<guest> request <id>: <what>`
+(escaped, at most `REVIEW_LIMIT` characters) and its outcome as
+`request <id>: <outcome>`, whether the host or the relay refused it.
+
+- **Format** (`crates/cli/src/recording/`): a screen share is an asciinema
+  v2 `.cast` (`o` output, `r` resize, `m` markers for events); output cut
+  inside a UTF-8 character waits for the next chunk. A conversation share
+  is JSONL: a header (`tma_recording: 1`), then `{t, conversation}`;
+  `{t, append}` when the text only grew; `{t, keep, append}` when it
+  changed near the end (keep the first `keep` UTF-8 bytes, then append),
+  so a re-rendered last message costs its change, not the whole text; and
+  `{t, event}`. Guest events reach the disk at once; output is flushed
+  when more is written a second or more after the last flush, and when
+  the share ends (a crash can lose at most the 8 KiB buffer).
+- **Store**: `$XDG_DATA_HOME/tma/recordings` (else `~/.local/share/...`),
+  directory `0700`, files `0600`, named `<UTC start>_<label>.<ext>`.
+  Output (with resizes and the conversation) stops being recorded at
+  64 MiB, with a marker and a note to the supervisor; guest events have
+  1 MiB more of their own, so output, which a guest in `auto` can cause,
+  cannot end the audit trail. Past that reserve everything stops with a
+  last marker, and a write error stops it the same way. The share goes on
+  either way. A recording holds an exclusive lock (`flock`) on its file
+  while its share runs. Only once the share has opened (the relay
+  confirmed guests are told) does it make room: it removes the oldest
+  other recordings until fewer than 50 remain and it fits in 1 GiB at its
+  largest, skipping locked ones (another share's, however quiet), and
+  tells the supervisor which it removed; a share that never opens removes
+  nothing. `tma recordings --delete` refuses locked ones too. A share that
+  cannot start its recording does not open.
+- **Visible**: `HostMessage::Open` carries `recorded` (left out when
+  false, so older relays read it as before); `session_info` reports it,
+  and the invite page, the browser viewer (a line beside the screen), the
+  MCP instructions, and `tma join` say so. The
+  relay confirms it in `RelayMessage::Opened { recorded }`: a relay that
+  predates recording leaves it out, and the host then refuses to open a
+  recorded share there (and removes the empty recording) rather than
+  record guests who were never told. A dishonest relay could still claim
+  it told them; like the audit, it is the relay's word.
+- **Ending**: when the agent exits, `tma share` reads its last output for
+  at most 0.5 s (a process the agent left behind may keep writing), then
+  gives the link up to 2 s to send it and close the recording. `tma mcp`
+  does the same when its harness exits or calls `share_stop`, and `tma
+  acp --record` when its client or agent goes away. All give
+  the link a deadline (`Link::closer`) 0.5 s before those 2 s: a relay
+  throttling an agent's last burst can keep it sending far longer, so at
+  the deadline it stops mid-send, records "the share ended with output
+  still queued for guests" (that output was neither sent nor recorded),
+  then the end, and finishes. A write cut short there leaves the next
+  line on a line of its own. The link finishes its recording however it
+  ends, an error included ("the share failed: ...").
+- **Host page** (see [Web pages](#web-pages)): what it decides is
+  recorded as the page's, since whoever holds the host link, or the relay
+  serving it, decided: "the host page answered yes|no to: <the question>"
+  and "the host page asked for <mode, removing a guest, closing>", before
+  the share applies it (or refuses bypass, also recorded). The host link
+  itself is never recorded: `tma share` prints it outside the PTY, and
+  `tma mcp` only names the file that holds it.
+- **Reviewers** (see #19's reviewer guests): a reviewer's note is shown
+  to the person, so it is recorded as shown (`<reviewer> reviews #<n>
+  [<severity>]: ...`, escaped and injection-warned by `ReviewLog::push`).
+  A forward of a note to the agent is recorded as the question the person
+  is asked, then its outcome ("forwarding the review: done|denied|...").
+  Reviewers are told a share is recorded like guests: in the MCP
+  instructions, `session_info`, and their invite page.
+- **Room** (#21): every room post the person is shown, the host's and
+  guests', is recorded as shown (`room: <who>: <text>`, escaped, a guest's
+  injection-warned), and so are the host muting a guest or closing and
+  opening the room. Guests' notes keep their place in the queue
+  (`Supervisor::guest_note`) while they are recorded.
+- **Replay**: `tma replay` rebuilds screens with vt100 (at most 400x200)
+  and redraws them re-encoded, so recorded escape sequences never reach
+  the terminal as written; conversation text and events are cleaned of
+  control and invisible characters. Seeking forward plays on; back
+  replays from the start. Not a terminal, or `--at`: it prints the state
+  and the events so far; printed to a pipe (an agent, likely), each comes
+  as a `<tma-untrusted>` block (`untrusted_block`, sources `screen`,
+  `conversation`, `events`), defused so recorded text cannot close it,
+  as guests read a share (see
+  [Threat model](#threat-model-prompt-injection)). A recorded guest
+  prompt the injection scanner flags starts `WARNING possible prompt
+  injection (<flags>):`, as the person's question did.
+- **Replay in a browser**: `tma replay --serve` plays the recording in
+  the relay's web viewer (see [Web pages](#web-pages)): its `tma.js` and
+  `tma.css` (`tma_relay::viewer_assets`) draw the states the replay
+  server streams at `<page>/events`, the screen as the same text runs
+  (`viewer_assets::screen`), the conversation cleaned, with `textContent`
+  only, so recorded bytes never run through a terminal in the browser.
+  Beside it, `replay.js` lists the guest events and drives one shared
+  player (play, pause, seek, speed) with JSON posts to `<page>/control`,
+  which a cross-site form cannot send. It starts paused at 0:00. The
+  server listens on `127.0.0.1` under a random 128-bit path, answers only
+  loopback `Host` headers (no DNS rebinding), and sends the viewer's CSP,
+  `nosniff`, `no-referrer`, `DENY` framing, and `no-store`.
+
 ## Flow
 
 ```mermaid
@@ -703,7 +805,8 @@ for every guest input after the mode and before anyone is asked
 may take a while), recording the prompt in the same step. It sends the guest's usage, then
 `Done` with `NotAllowed`, so the relay tells the guest it reached its cap
 (an older relay says the mode refused it), and notes the refusal on every
-surface; reaching a cap is noted once. A cap on what the source cannot
+surface; reaching a cap is noted once. A recorded share keeps those
+notes and the refusal's outcome in its audit trail, like any other. A cap on what the source cannot
 measure is refused when it is set (`share` fails, `tma share` of anything
 but Claude Code exits), so a share is never silently read-only. The cap is
 checked against what was counted so far: the turn that crosses it runs to

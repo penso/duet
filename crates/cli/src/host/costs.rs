@@ -25,19 +25,22 @@ impl Link {
                     usage: change.usage,
                 })
                 .await?;
+            // Through `note`, so a recording keeps them too.
             if change.lost {
-                supervisor.note(format!(
+                let note = format!(
                     "tma could not find the turn of a prompt from {}: what its prompts spend is \
                      unknown from now on, and a cap refuses it",
                     change.who
-                ));
+                );
+                self.note(note, supervisor).await;
             }
             if change.reached {
-                supervisor.note(format!(
+                let note = format!(
                     "{} reached its cap ({}): its prompts are refused from now on",
                     change.who,
                     change.usage.describe()
-                ));
+                );
+                self.note(note, supervisor).await;
             }
         }
         Ok(())
@@ -56,8 +59,8 @@ impl Link {
         if let Some(guest) = guest {
             self.conn.send(&HostMessage::Usage { guest, usage }).await?;
         }
-        supervisor.note(note);
-        self.done(request_id, Outcome::NotAllowed).await
+        self.note(note, supervisor).await;
+        self.done(request_id, Outcome::NotAllowed, supervisor).await
     }
 }
 

@@ -6,35 +6,28 @@
 //! the agent unless the person saw it first, on the overlay, the
 //! `tma approve` pane, or their harness's own dialog (`surface`).
 
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::{Context, bail};
-use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Action, Decision, Input, Mode,
     guest::{Guest, GuestStatus, Role},
     usage::GuestUsage,
     visibility::{self, Gate},
-    wire::{
-        Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, PageCommand,
-        RelayMessage, TermSize, View,
-    },
+    wire::{Delivery, GuestChange, HostMessage, Outcome, PageCommand, RelayMessage, TermSize},
 };
 use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
+    time::Instant,
 };
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
-    tungstenite::{Message, protocol::WebSocketConfig},
-};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::{
     audit::AuditLog,
     conn::Conn,
-    e2e,
     guests::{self, Kicked},
     page::Page,
+    recording::{Entry, Recorder, events},
     reviews::{self, ReviewLog},
     room::Room,
     sink::Sink,
@@ -43,6 +36,12 @@ use crate::{
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+mod opening;
+mod record;
+
+pub(crate) use opening::{Offer, open, probe, starts_on_demand};
+pub(crate) use record::Closer;
 
 /// How long guests stay in bypass mode once the supervisor picks it.
 pub(crate) const BYPASS_LEASE: Duration = Duration::from_secs(10 * 60);
@@ -149,6 +148,8 @@ pub(crate) enum Event {
         asked: Asked,
         reply: oneshot::Sender<(Outcome, Delivery)>,
     },
+    /// A line for the recording, from a task the link spawned.
+    Recorded(String),
     Stop,
 }
 
@@ -185,6 +186,14 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
+    /// Where what guests are sent, and what they do, is recorded.
+    recorder: Option<Recorder>,
+    pub(crate) recording: Option<PathBuf>,
+    /// Old recordings removed to make room for this one, to tell the host.
+    made_room: Vec<String>,
+    /// When the link must stop sending and finish, once its share ends:
+    /// see [`Link::closer`].
+    close_by: Option<oneshot::Receiver<Instant>>,
     /// Whether the agent was done with its turn, as its source last said.
     idle: Option<bool>,
 }
@@ -235,182 +244,6 @@ pub(crate) fn take_input(
     route.spawn(1, decision, guest, input);
 }
 
-/// What a share offers, besides its mode.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Offer {
-    /// Also a reviewer link.
-    pub(crate) reviewers: bool,
-}
-
-/// Open a session where guests can reach it.
-pub(crate) async fn open(
-    via: &Via,
-    mode: Mode,
-    ttl: Duration,
-    size: TermSize,
-    label: &str,
-    view: View,
-    offer: Offer,
-) -> anyhow::Result<Link> {
-    let (relay, host_page) = match via {
-        Via::Relay { url, host_page } => (url.trim_end_matches('/'), *host_page),
-        Via::Sheprd(_) if offer.reviewers => {
-            bail!(
-                "reviewer links need a tma relay for now: an end-to-end share has one secret, \
-                 and it lets a guest in"
-            )
-        },
-        Via::Sheprd(endpoints) => {
-            let relays = e2e::choose_relays(endpoints).await?;
-            let opened = tma_relay::local::open(mode, ttl, size, label, view);
-            let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
-            return Ok(Link {
-                conn: Conn::Local {
-                    session: opened.session,
-                    from_guests: opened.from_guests,
-                    _hosted: hosted,
-                },
-                join_link: invite.to_string(),
-                review_link: None,
-                reviews: ReviewLog::default(),
-                host_link: None,
-                page: None,
-                mode,
-                lists: VecDeque::new(),
-                kicked: Kicked::default(),
-                idle: None,
-                audit: AuditLog::default(),
-                room: Room::default(),
-            });
-        },
-    };
-    let mut socket = connect(relay).await?;
-    let open = HostMessage::Open {
-        mode,
-        ttl_secs: ttl.as_secs(),
-        size,
-        label: label.to_owned(),
-        view,
-        reviewers: offer.reviewers,
-        host_page,
-    };
-    send(&mut socket, &open).await?;
-    let (join_path, review_path, host_path) = match socket.next().await {
-        Some(Ok(Message::Text(text))) => match serde_json::from_str(&text)? {
-            RelayMessage::Opened {
-                join_path,
-                review_path,
-                host_path,
-                ..
-            } => (join_path, review_path, host_path),
-            RelayMessage::Error { message } => bail!("relay refused the session: {message}"),
-            other => bail!("unexpected first message from relay: {other:?}"),
-        },
-        other => bail!("relay closed before opening the session: {other:?}"),
-    };
-    if offer.reviewers && review_path.is_none() {
-        bail!("the relay at {relay} predates reviewer links; update it, or share without one");
-    }
-    Ok(Link {
-        conn: Conn::Relay(Box::new(socket)),
-        join_link: format!("{relay}{join_path}"),
-        review_link: review_path.map(|path| format!("{relay}{path}")),
-        reviews: ReviewLog::default(),
-        host_link: host_path.as_ref().map(|path| format!("{relay}{path}")),
-        page: host_path.map(|_| Page::new()),
-        audit: AuditLog::default(),
-        room: Room::default(),
-        mode,
-        lists: VecDeque::new(),
-        kicked: Kicked::default(),
-        idle: None,
-    })
-}
-
-/// Reach the relay. With nothing listening on a loopback relay address,
-/// start a relay there first: sharing on this machine needs no setup.
-async fn connect(relay: &str) -> anyhow::Result<Socket> {
-    let ws_url = websocket_url(relay)?;
-    let config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
-    let attempt = || tokio_tungstenite::connect_async_with_config(&ws_url, Some(config), false);
-    match attempt().await {
-        Ok((socket, _)) => return Ok(socket),
-        // The relay answered, and said no: a limit, most likely.
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-            bail!("{}", refusal(&response))
-        },
-        Err(error) if loopback_listen_address(relay).is_none() => {
-            return Err(error).with_context(|| format!("could not reach the relay at {relay}"));
-        },
-        Err(_) => {},
-    }
-    let listen = loopback_listen_address(relay).context("not a loopback relay")?;
-    std::process::Command::new(std::env::current_exe()?)
-        .args(["relay", "--listen", &listen])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("could not start a local relay")?;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Ok((socket, _)) = attempt().await {
-            return Ok(socket);
-        }
-    }
-    bail!("started a local relay on {listen}, but it did not answer")
-}
-
-/// Check that a relay answers on its host WebSocket, without opening a
-/// session or starting a local relay.
-pub(crate) async fn probe(relay: &str) -> anyhow::Result<()> {
-    let ws_url = websocket_url(relay.trim_end_matches('/'))?;
-    let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await?;
-    let _ = socket.close(None).await;
-    Ok(())
-}
-
-/// Whether a relay URL is one `tma share` and `tma mcp` start on demand.
-pub(crate) fn starts_on_demand(relay: &str) -> bool {
-    loopback_listen_address(relay.trim_end_matches('/')).is_some()
-}
-
-/// What a relay that refused the connection said, safe to print.
-fn refusal(response: &tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>) -> String {
-    let body = response
-        .body()
-        .as_deref()
-        .map(|body| printable(String::from_utf8_lossy(body).trim(), 200))
-        .unwrap_or_default();
-    let retry = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|secs| format!(", retry in {secs} s"))
-        .unwrap_or_default();
-    format!(
-        "the relay refused the session ({}{retry}): {body}",
-        response.status()
-    )
-}
-
-/// `host:port` for an `http://` relay on this machine.
-fn loopback_listen_address(relay: &str) -> Option<String> {
-    let rest = relay.strip_prefix("http://")?;
-    let authority = rest.split('/').next()?;
-    let (host, port) = authority.rsplit_once(':')?;
-    port.parse::<u16>().ok()?;
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]").then(|| authority.to_owned())
-}
-
-async fn send(socket: &mut Socket, message: &HostMessage) -> anyhow::Result<()> {
-    socket
-        .send(Message::Text(serde_json::to_string(message)?.into()))
-        .await?;
-    Ok(())
-}
-
 impl Link {
     /// The host page as a surface, when the relay serves one: the
     /// supervisor's companion, asked alongside the other surfaces.
@@ -430,40 +263,67 @@ impl Link {
         supervisor: Supervisor,
         ledger: Ledger,
     ) -> anyhow::Result<()> {
+        self.tell_made_room(&supervisor);
+        let close_by = self.close_by.take();
+        // Past the deadline, stop at once, mid-send included: an agent's
+        // last burst can keep a throttled relay busy far longer.
+        let served = tokio::select! {
+            biased;
+            () = record::deadline(close_by) => None,
+            served = self.serve(&mut events, &events_tx, &sink, &supervisor, &ledger) => Some(served),
+        };
+        // However the share ended, the recording keeps its tail.
+        self.finish_recording(served.as_ref(), &supervisor).await;
+        self.conn.close().await;
+        served.unwrap_or(Ok(()))
+    }
+
+    async fn serve(
+        &mut self,
+        events: &mut mpsc::Receiver<Event>,
+        events_tx: &mpsc::Sender<Event>,
+        sink: &Sink,
+        supervisor: &Supervisor,
+        ledger: &Ledger,
+    ) -> anyhow::Result<()> {
         let mut usage = ledger.subscribe();
+        // What changed before this link subscribed is told now, not at the
+        // next change.
+        self.report_usage(ledger, supervisor).await?;
         loop {
             tokio::select! {
                 changed = usage.changed() => {
                     if changed.is_ok() {
-                        self.report_usage(&ledger, &supervisor).await?;
+                        self.report_usage(ledger, supervisor).await?;
                     }
                 },
                 event = events.recv() => {
                     let Some(event) = event else { break };
-                    if !self.on_event(event, &events_tx, &sink, &supervisor).await? {
+                    if !self.on_event(event, events_tx, sink, supervisor).await? {
                         break;
                     }
                 },
                 Some(message) = page_out(&mut self.page) => self.conn.send(&message).await?,
                 incoming = self.conn.recv() => match incoming {
                     Some(message) => {
-                        self.on_relay(message, &events_tx, &sink, &supervisor, &ledger).await?;
+                        self.on_relay(message, events_tx, sink, supervisor, ledger).await?;
                     },
                     None => {
-                        supervisor.note(self.conn.ended());
+                        let ended = self.conn.ended();
+                        self.note(ended, supervisor).await;
                         break;
                     },
                 },
             }
         }
-        self.conn.close().await;
         Ok(())
     }
 
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
         self.mode = mode;
         self.conn.send(&HostMessage::SetMode { mode }).await?;
-        supervisor.note(format!("guests are now in mode {mode}"));
+        self.note(format!("guests are now in mode {mode}"), supervisor)
+            .await;
         Ok(())
     }
 
@@ -476,8 +336,12 @@ impl Link {
         supervisor: &Supervisor,
     ) -> anyhow::Result<bool> {
         match event {
-            Event::Output(bytes) => self.conn.output(bytes).await?,
+            Event::Output(bytes) => {
+                self.record(Entry::Output(&bytes), supervisor).await;
+                self.conn.output(bytes).await?;
+            },
             Event::Conversation { text, idle } => {
+                self.record(Entry::Conversation(&text), supervisor).await;
                 self.conn.send(&HostMessage::Conversation { text }).await?;
                 if turn_ended(self.idle, idle) {
                     self.conn.send(&HostMessage::TurnEnded).await?;
@@ -485,19 +349,27 @@ impl Link {
                 self.idle = idle.or(self.idle);
             },
             Event::TurnEnded => self.conn.send(&HostMessage::TurnEnded).await?,
+            Event::Recorded(text) => self.record(Entry::Event(&text), supervisor).await,
             Event::Forward { asked, reply } => {
+                let forwarding = events::forward(&asked);
+                self.record(Entry::Event(&forwarding), supervisor).await;
                 let (sink, supervisor) = (sink.clone(), supervisor.clone());
                 let events_tx = events_tx.clone();
                 tokio::spawn(async move {
                     let (outcome, delivery, answer) =
                         reviews::forward(&sink, &supervisor, &asked).await;
                     let _ = reply.send((outcome, delivery));
+                    let forwarded = events::forwarded(outcome);
+                    let _ = events_tx.send(Event::Recorded(forwarded)).await;
                     if answer == Answer::Revoke {
                         let _ = events_tx.send(Event::Stop).await;
                     }
                 });
             },
-            Event::Resize(size) => self.conn.send(&HostMessage::Resize { size }).await?,
+            Event::Resize(size) => {
+                self.record(Entry::Resize(size), supervisor).await;
+                self.conn.send(&HostMessage::Resize { size }).await?;
+            },
             Event::CycleMode => self.set_mode(self.mode.next(), supervisor).await?,
             Event::SetMode(mode) => {
                 if mode == Mode::Bypass && self.mode != Mode::Bypass {
@@ -520,6 +392,7 @@ impl Link {
                 outcome,
                 delivery,
             } => {
+                self.record_outcome(request_id, outcome, supervisor).await;
                 self.conn
                     .send(&HostMessage::Done {
                         request_id,
@@ -533,6 +406,8 @@ impl Link {
                 self.conn.send(&HostMessage::ListGuests).await?;
             },
             Event::Kick(guest) => {
+                let text = format!("the host removed guest {}", printable(&guest, 40));
+                self.record(Entry::Event(&text), supervisor).await;
                 self.kicked.insert(guest.clone());
                 self.conn.send(&HostMessage::Kick { guest }).await?;
             },
@@ -543,9 +418,9 @@ impl Link {
                 } else {
                     "the share is open to new guests again"
                 };
-                supervisor.note(note);
+                self.note(note, supervisor).await;
             },
-            Event::Note(text) => supervisor.note(text),
+            Event::Note(text) => self.note(text, supervisor).await,
             Event::CapRefused {
                 request_id,
                 guest,
@@ -565,15 +440,16 @@ impl Link {
                 self.conn
                     .send(&HostMessage::RoomMute { guest, muted })
                     .await?;
-                supervisor.note(note);
+                self.note(note, supervisor).await;
             },
             Event::RoomOpen(open) => {
                 self.conn.send(&HostMessage::RoomOpen { open }).await?;
-                supervisor.note(if open {
+                let note = if open {
                     "the room is open to guests' posts"
                 } else {
                     "the room is closed: guests can read it, not post"
-                });
+                };
+                self.note(note, supervisor).await;
             },
             Event::Stop => return Ok(false),
         }
@@ -594,15 +470,19 @@ impl Link {
                 input,
                 guest,
             } => {
+                let asks = events::request(&guests::who(guest.as_ref()), request_id, &input);
+                self.record(Entry::Event(&asks), supervisor).await;
                 if !sink.accepts(&input) {
-                    return self.done(request_id, Outcome::Unsupported).await;
+                    return self
+                        .done(request_id, Outcome::Unsupported, supervisor)
+                        .await;
                 }
                 let action = Action::SendInput {
                     input: input.clone(),
                 };
                 let decision = self.mode.decide_as(role_of(guest.as_ref()), &action);
                 if decision == Decision::Deny {
-                    return self.done(request_id, Outcome::NotAllowed).await;
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
                 }
                 let route = Route {
                     sink: sink.clone(),
@@ -618,12 +498,17 @@ impl Link {
                 mode,
                 guest,
             } => {
+                let asks = format!(
+                    "{} request {request_id}: mode {mode}",
+                    guests::who(guest.as_ref())
+                );
+                self.record(Entry::Event(&asks), supervisor).await;
                 let asked = Action::RequestMode { mode };
                 if self.mode.decide_as(role_of(guest.as_ref()), &asked) == Decision::Deny {
-                    return self.done(request_id, Outcome::NotAllowed).await;
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
                 }
                 if mode <= self.mode {
-                    return self.done(request_id, Outcome::Done).await;
+                    return self.done(request_id, Outcome::Done, supervisor).await;
                 }
                 let answer = supervisor.ask(&Asked {
                     who: guests::who(guest.as_ref()),
@@ -649,16 +534,18 @@ impl Link {
             },
             RelayMessage::GuestNote { text, guest } => {
                 let who = guests::who(guest.as_ref());
-                supervisor.guest_note(format!("{who} says: {}", printable(&text, 200)));
+                self.guest_note(format!("{who} says: {}", printable(&text, 200)), supervisor)
+                    .await;
             },
             RelayMessage::Review { review, guest } => {
                 // Only a share that asked for reviewers takes their notes.
                 if self.review_link.is_none() {
                     tracing::debug!("review note on a share without reviewers, dropped");
                 } else if let Some(line) = self.reviews.push(guest.as_ref(), review) {
-                    // A reviewer's note queues like any guest's, so notes
-                    // never hide each other or hold back the person's.
-                    supervisor.guest_note(line);
+                    // Shown to the person, so part of the audit trail; it
+                    // queues like any guest's, so notes never hide each
+                    // other or hold back the person's.
+                    self.guest_note(line, supervisor).await;
                 }
             },
             RelayMessage::GuestChanged { guest, change } => {
@@ -668,7 +555,7 @@ impl Link {
                     GuestChange::Renamed => "renamed itself".to_owned(),
                     GuestChange::Left => costs::left(ledger, &guest.id),
                 };
-                supervisor.guest_note(format!("{who} {what}"));
+                self.guest_note(format!("{who} {what}"), supervisor).await;
             },
             RelayMessage::Guests { guests } => {
                 if let Some(reply) = self.lists.pop_front() {
@@ -677,12 +564,13 @@ impl Link {
             },
             RelayMessage::Audit { entry } => {
                 if let Some(note) = self.audit.push(entry) {
-                    supervisor.guest_note(note);
+                    self.guest_note(note, supervisor).await;
                 }
             },
             RelayMessage::Room { message } => {
+                // Host and guest posts alike, as the person sees them.
                 if let Some(note) = self.room.receive(message) {
-                    supervisor.guest_note(note);
+                    self.guest_note(note, supervisor).await;
                 }
             },
             RelayMessage::Error { message } => {
@@ -694,8 +582,13 @@ impl Link {
                 }
             },
             RelayMessage::PageAnswer { id, allow } => {
-                if let Some((page, _)) = &self.page {
-                    page.answered(id, allow);
+                let question = self
+                    .page
+                    .as_ref()
+                    .and_then(|(page, _)| page.answered(id, allow));
+                if let Some(question) = question {
+                    let text = events::page_answer(allow, &question);
+                    self.record(Entry::Event(&text), supervisor).await;
                 }
             },
             RelayMessage::PageSeen { id } => {
@@ -704,12 +597,16 @@ impl Link {
                 }
             },
             RelayMessage::PageCommand { command } if self.page.is_some() => {
+                // Recorded as the page's, not the terminal's: the person
+                // with the host link, or the relay, sent it.
+                self.record(Entry::Event(&events::page_command(&command)), supervisor)
+                    .await;
                 let event = match command {
                     // Bypass lets guest input through unasked: only a
                     // surface on this machine may grant it, never a link
                     // that could leak.
                     PageCommand::SetMode { mode: Mode::Bypass } => {
-                        supervisor.note(BYPASS_NOT_FROM_PAGE);
+                        self.note(BYPASS_NOT_FROM_PAGE, supervisor).await;
                         return Ok(());
                     },
                     PageCommand::SetMode { mode } => Event::SetMode(mode),
@@ -730,7 +627,13 @@ impl Link {
         Ok(())
     }
 
-    async fn done(&mut self, request_id: u64, outcome: Outcome) -> anyhow::Result<()> {
+    async fn done(
+        &mut self,
+        request_id: u64,
+        outcome: Outcome,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        self.record_outcome(request_id, outcome, supervisor).await;
         self.conn
             .send(&HostMessage::Done {
                 request_id,
@@ -959,17 +862,6 @@ pub(crate) fn escaped(text: &str) -> String {
         }
     }
     out
-}
-
-fn websocket_url(relay: &str) -> anyhow::Result<String> {
-    let rest = if let Some(rest) = relay.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = relay.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        bail!("relay must be an http:// or https:// URL, got `{relay}`");
-    };
-    Ok(format!("{rest}{HOST_PATH}"))
 }
 
 mod costs;

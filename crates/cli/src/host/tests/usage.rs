@@ -330,3 +330,76 @@ async fn a_forwarded_review_note_is_the_persons_turn() -> anyhow::Result<()> {
     assert_eq!(ledger.budget(Some(&reviewer)).1.prompts, 0);
     Ok(())
 }
+
+/// A recorded share (#24) keeps cap refusals in its audit trail, with
+/// the note the person saw, and sends the relay the guest's usage first.
+#[tokio::test]
+async fn a_recorded_share_keeps_cap_refusals() -> anyhow::Result<()> {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = std::env::temp_dir().join(format!("tma-host-caps-{}", std::process::id()));
+    let (link, mut relay) = fake_relay_recording(Some(Store::at(dir.clone()))).await?;
+    let path = link.recording.clone().context("not recording")?;
+    let ledger = capped();
+    ledger.delivered(Some(&alex()), "spend", Form::Typed);
+    let mut meter = Meter::new(&ledger);
+    meter.prompt("spend");
+    meter.spend(
+        None,
+        Spent {
+            tokens: tma_protocol::usage::Tokens {
+                input: 5_000,
+                output: 0,
+            },
+            cost_micros: None,
+        },
+    );
+    let (surface, _asked, _notes, _live) = crate::surface::tests::live_channel();
+    let (events_tx, events) = mpsc::channel(8);
+    let run = tokio::spawn(link.run(
+        events,
+        events_tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        Supervisor::new(vec![surface]),
+        ledger,
+    ));
+    let input = RelayMessage::Input {
+        request_id: 7,
+        input: prompt("more"),
+        guest: Some(alex()),
+    };
+    relay
+        .send(Message::Text(serde_json::to_string(&input)?.into()))
+        .await?;
+    // The guest's usage, so the relay can say why; then the refusal.
+    let mut sent = Vec::new();
+    while !matches!(sent.last(), Some(HostMessage::Done { .. })) {
+        sent.push(from_host(&mut relay).await?);
+    }
+    assert!(
+        sent.iter()
+            .any(|m| matches!(m, HostMessage::Usage { guest, .. } if guest == "g1")),
+        "{sent:?}"
+    );
+    assert_eq!(
+        sent.last(),
+        Some(&HostMessage::Done {
+            request_id: 7,
+            outcome: Outcome::NotAllowed,
+            delivery: Delivery::Session,
+        })
+    );
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    let recorded = std::fs::read_to_string(&path)?;
+    // The refusal and the cap being reached, as the person was told.
+    for line in [
+        "refused guest Alex (codex, g1)'s input: it reached its cap",
+        "guest Alex (codex, g1) reached its cap (",
+    ] {
+        assert!(recorded.contains(line), "missing {line:?} in {recorded}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

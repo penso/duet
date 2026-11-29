@@ -31,6 +31,10 @@ struct Share {
 }
 
 async fn open(host_page: bool) -> Result<Share, Error> {
+    open_as(host_page, false).await
+}
+
+async fn open_as(host_page: bool, recorded: bool) -> Result<Share, Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(tma_relay::serve(listener, tma_relay::Config::default()));
@@ -43,6 +47,7 @@ async fn open(host_page: bool) -> Result<Share, Error> {
         view: Default::default(),
         reviewers: false,
         host_page,
+        recorded,
     };
     send(&mut host, &open).await?;
     let RelayMessage::Opened {
@@ -319,5 +324,28 @@ async fn only_the_host_token_opens_the_host_page() -> Result<(), Error> {
         next(&mut share.host).await?,
         RelayMessage::PagePresence { open: false }
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn people_watching_in_a_browser_are_told_a_share_is_recorded() -> Result<(), Error> {
+    let http = reqwest::Client::new();
+    for recorded in [true, false] {
+        let share = open_as(false, recorded).await?;
+        let body = http
+            .get(&share.join)
+            .header(header::ACCEPT, BROWSER)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        assert_eq!(
+            // Beside the screen, for people; not only in the agents' part.
+            body.contains(r#"<p class="hint" id="recorded">The host records this session"#),
+            recorded,
+            "{body}"
+        );
+    }
     Ok(())
 }

@@ -36,6 +36,7 @@ use tokio::net::TcpListener;
 pub use limits::Limits;
 pub use mcp::PROTOCOL_VERSION;
 use session::Sessions;
+pub use web::viewer_assets;
 
 /// How a relay runs.
 #[derive(Clone, Debug, Default)]

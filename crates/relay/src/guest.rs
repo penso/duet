@@ -23,6 +23,8 @@ pub(crate) struct Summary {
     pub(crate) expires_in: Duration,
     /// Closed to new guests.
     pub(crate) locked: bool,
+    /// The host records the session.
+    pub(crate) recorded: bool,
 }
 
 /// Find the session a guest's link points to, and what its link lets a
@@ -62,6 +64,7 @@ pub(crate) fn summary(session: &SharedSession) -> Summary {
         mode: guard.mode,
         expires_in: guard.expires_at.saturating_duration_since(Instant::now()),
         locked: guard.guests.locked,
+        recorded: guard.recorded,
     }
 }
 
