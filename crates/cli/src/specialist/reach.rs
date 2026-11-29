@@ -3,7 +3,12 @@
 //! joined as a guest. Either way the answer can also arrive as a
 //! `send_message` on the read-only share made for it (`notes`).
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::Path,
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use anyhow::Context as _;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -24,7 +29,7 @@ pub(crate) const MAX_OUTPUT: usize = 32 * 1024;
 /// agent CLI uses. Everything else, such as the host's terminal and chat
 /// sockets and their tokens (`TMUX`, `HERDR_*`, `ZELLIJ*`, `SHEPRD_*`,
 /// `CLAUDE_CODE_MESSAGING_*`), stays behind.
-const PASSED: [&str; 22] = [
+const PASSED: [&str; 28] = [
     "PATH",
     "HOME",
     "USER",
@@ -42,7 +47,13 @@ const PASSED: [&str; 22] = [
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CODEX_HOME",
@@ -78,14 +89,32 @@ impl Drop for PrivateDir {
     }
 }
 
-/// A command's process group, killed when dropped, so nothing it started
-/// outlives the ask: not at the answer, the timeout, or a cancel.
-struct Group(Option<rustix::process::Pid>);
+/// A command's process group, killed when dropped, so what it started
+/// does not outlive the ask: not at the answer, the timeout, or a cancel.
+/// While the command still runs, its descendants are killed too, even
+/// ones that left the group (`setsid`, as Claude Code's tool commands
+/// do). One that detached and whose parent already exited belongs to
+/// init by then, out of reach.
+struct Group {
+    leader: Option<rustix::process::Pid>,
+    /// The command exited and was reaped: its pid may name another
+    /// process now, so only its group is signalled.
+    exited: AtomicBool,
+}
 
 impl Group {
     fn kill(&self) {
-        if let Some(group) = self.0 {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+        let Some(leader) = self.leader else { return };
+        let tree = if self.exited.load(Ordering::Relaxed) {
+            Vec::new()
+        } else {
+            descendants(leader.as_raw_nonzero().get())
+        };
+        let _ = kill_process_group(leader, Signal::KILL);
+        for pid in tree.into_iter().filter_map(Pid::from_raw) {
+            let _ = kill_process(pid, Signal::KILL);
+            let _ = kill_process_group(pid, Signal::KILL);
         }
     }
 }
@@ -94,6 +123,40 @@ impl Drop for Group {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// Every process below `root`, from `ps` (POSIX, on Linux and macOS
+/// alike); none when `ps` cannot run.
+fn descendants(root: i32) -> Vec<i32> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let pairs: Vec<(i32, i32)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(str::parse);
+            Some((fields.next()?.ok()?, fields.next()?.ok()?))
+        })
+        .collect();
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        found.extend(
+            pairs
+                .iter()
+                .filter(|&&(pid, ppid)| ppid == parent && pid != root && !found.contains(&pid))
+                .map(|&(pid, _)| pid)
+                .collect::<Vec<_>>(),
+        );
+        next += 1;
+    }
+    found.remove(0);
+    found
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -161,12 +224,15 @@ async fn run_command(
         Ok(child) => child,
         Err(error) => return Ended::Failed(format!("could not start `{program}`: {error}")),
     };
-    let group = Group(
-        child
+    // Declared after `child`, so dropped before it: the tree is found
+    // while the command still holds it.
+    let group = Group {
+        leader: child
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .and_then(rustix::process::Pid::from_raw),
-    );
+        exited: AtomicBool::new(false),
+    };
     if let Some(mut stdin) = child.stdin.take() {
         let briefing = briefing.to_owned();
         tokio::spawn(async move {
@@ -176,15 +242,19 @@ async fn run_command(
     let Some(mut stdout) = child.stdout.take() else {
         return Ended::Failed("no output from the specialist".into());
     };
-    // Dropping `child` and `group` (the end of the ask, however it
+    // Dropping `group` and `child` (the end of the ask, however it
     // ends) kills it and everything it started.
-    let group = &group;
-    let finished = async move {
+    let finished = async {
         let reading = read_bounded(&mut stdout);
         tokio::pin!(reading);
         tokio::select! {
-            (output, cut) = &mut reading => (output, cut, child.wait().await),
+            (output, cut) = &mut reading => {
+                let status = child.wait().await;
+                group.exited.store(true, Ordering::Relaxed);
+                (output, cut, status)
+            },
             status = child.wait() => {
+                group.exited.store(true, Ordering::Relaxed);
                 // Its answer is complete once it exits: whatever it left
                 // behind holding the pipe is ended, so reading ends too.
                 group.kill();
@@ -479,6 +549,15 @@ mod tests {
             .collect();
         assert!(leaked.is_empty(), "the specialist got: {leaked:?}");
         assert!(text.lines().any(|name| name == "PATH"), "{text}");
+        for needed in [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "NODE_EXTRA_CA_CERTS",
+            "ALL_PROXY",
+            "REQUESTS_CA_BUNDLE",
+            "ANTHROPIC_API_KEY",
+        ] {
+            assert!(passed(needed), "{needed}");
+        }
         for host in [
             "HERDR_SOCKET_PATH",
             "HC_TERMINAL_ID",
@@ -546,6 +625,27 @@ mod tests {
         .await;
         assert!(matches!(ended, Ended::Answered { .. }), "{ended:?}");
         assert!(gone("sleep 4713").await, "a child outlived the answer");
+    }
+
+    #[tokio::test]
+    async fn a_child_in_its_own_session_is_ended_too() {
+        let (_note, first_note) = mpsc::channel(1);
+        let ended = command(
+            &sh(
+                "perl -MPOSIX -e 'POSIX::setsid(); exec q(sleep), 4721' >/dev/null 2>&1 & \
+                 sleep 4722",
+            ),
+            "",
+            "l",
+            first_note,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(ended, Ended::TimedOut);
+        assert!(
+            gone("sleep 4721").await && gone("sleep 4722").await,
+            "a session-leader child outlived the ask"
+        );
     }
 
     #[tokio::test]

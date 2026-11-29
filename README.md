@@ -272,7 +272,9 @@ environment (`PATH`, `HOME`, locale, proxies, and model provider keys
 such as `ANTHROPIC_*` and `OPENAI_*`; never your terminal's or chat's
 sockets and tokens; set anything else in the command itself, as
 `["env", "NAME=value", "claude", ...]`), and answers with its output. When the ask ends,
-everything the command started is killed and its directory removed. A shared-session
+the command and what it started are killed (a process that detached
+itself after its parent exited is out of reach) and its directory
+removed. A shared-session
 specialist gets a short prompt (its own supervisor approves it) pointing to
 a second read-only share holding the question, and answers with
 `send_message` on your share. That prompt sits in its shared session, so

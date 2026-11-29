@@ -616,17 +616,21 @@ sequenceDiagram
      which other users of the machine can read. Its environment is an
      allow-list (`reach::PASSED`): what a program needs to run as the
      person (`PATH`, `HOME`, `USER`, `LANG`, `LC_*`, `XDG_*`, `TMPDIR`,
-     proxies, ...) and model provider settings (`ANTHROPIC_*`,
-     `OPENAI_*`, `AWS_*`, `GOOGLE_*`, ...). Everything else stays behind,
+     proxies and CA bundles, ...) and model provider settings and
+     sign-ins (`ANTHROPIC_*`, `OPENAI_*`, `AWS_*`, `GOOGLE_*`,
+     `CLAUDE_CODE_OAUTH_TOKEN`, ...). Everything else stays behind,
      so it never gets the host's terminal and chat sockets or their tokens
      (`TMUX*`, `HERDR_*`, `ZELLIJ*`, `SHEPRD_*`,
      `CLAUDE_CODE_MESSAGING_*`). It runs in its own process group. Its
      stdout (first 32 KiB, the rest read and dropped) is the answer when
      it exits successfully; a `send_message` on the share answers first
      and ends it. When the ask ends, however it ends (answer, exit,
-     timeout, cancel), the whole group is killed, so nothing it started
-     outlives its access, and the private directory with its config is
-     removed. It runs as the person: its own permissions decide what else
+     timeout, cancel), the whole group is killed, and so is every
+     descendant found below the command while it still runs, even one in
+     its own session (`setsid`, as Claude Code's tool commands are). A
+     process that detached itself and whose parent had already exited
+     belongs to init by then and is out of reach. The private directory
+     with its config is removed. It runs as the person: its own permissions decide what else
      it reaches.
    - **link**: tma joins the specialist's session as a guest and sends one
      prompt, short enough for that session's supervisor to review whole
