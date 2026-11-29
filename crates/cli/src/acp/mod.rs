@@ -60,6 +60,9 @@ pub(crate) struct AcpArgs {
     pub(crate) ttl: Duration,
     /// Also a reviewer link (#19).
     pub(crate) reviewer: bool,
+    /// Whether guests may read the repository's code: the person's own
+    /// command line chose it, as with `tma share --code`.
+    pub(crate) code: tma_protocol::code::CodeAccess,
     pub(crate) agent: Vec<OsString>,
 }
 
@@ -164,6 +167,7 @@ async fn serve(
         View::Conversation,
         host::Offer {
             reviewers: args.reviewer,
+            code: args.code,
         },
     )
     .await?;

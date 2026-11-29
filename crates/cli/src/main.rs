@@ -146,6 +146,11 @@ enum Command {
         /// it reads and posts review notes, and never types.
         #[arg(long)]
         reviewer: bool,
+        /// Whether guests may read the code of the git repository tma acp
+        /// starts in, read-only: off, ask (you are asked on each guest's
+        /// first read), or on.
+        #[arg(long, default_value = "ask")]
+        code: CodeAccess,
         /// The ACP agent command, such as `claude-code-acp` or
         /// `opencode acp`.
         #[arg(last = true, required = true)]
@@ -220,6 +225,7 @@ async fn main() -> anyhow::Result<()> {
             mode,
             ttl_minutes,
             reviewer,
+            code: code_access,
             route,
             agent,
         } => {
@@ -229,6 +235,7 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 ttl,
                 reviewer,
+                code: code_access,
                 agent,
             })
             .await?;

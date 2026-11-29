@@ -558,8 +558,9 @@ Guests can review the host's actual changes, read-only, under the
 [Visibility](#visibility) rule: the person decides who reads code, and
 nothing is read from anywhere but the host's own disk, by the host.
 
-- **Setting**: `code: off | ask | on` per share (`tma share --code`, the
-  `share` tool's `code`, `/tma share code:<value>`), default `ask`. An
+- **Setting**: `code: off | ask | on` per share (`tma share --code`,
+  `tma acp --code`, the `share` tool's `code`, `/tma share code:<value>`),
+  default `ask`. An
   agent's `share` (`tma mcp`) takes `off` or `ask` only: the model chose
   the arguments, so `on` from it counts as `ask` and the person still
   approves each guest. Only `tma share --code on` skips the question. The
@@ -932,6 +933,13 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   each: they carry guest or relay text), and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
   `stop`. Only the client sends `session/prompt`, so only the person can
   use it.
+- **Code** (`tma acp --code off|ask|on`, default `ask`): the repository
+  is the git root of the directory the client started `tma acp` in, as
+  for `tma share`, and the question names it. A guest's first read is
+  asked in the client's permission dialog ("Let this guest read the
+  code"), bound to the shared session like a mode request since nothing
+  is delivered; the person's command line, never the agent, sets the
+  access.
 - **Reviewers** (#19, `tma acp --reviewer`): the reviewer link and its
   paste block are in `/tma`'s answer (printable, in a code block). The
   conversation goes to the host with its typed status (`State::rendered`,

@@ -195,7 +195,9 @@ never sees it), and `/tma mode <mode>`, `/tma guests`, `/tma kick <name>`,
 `/tma lock`, `/tma unlock`, or `/tma stop` to control the share.
 `tma acp --reviewer` adds a reviewer link to `/tma`'s answer: reviewers
 read, wake when a turn ends, and post notes, which `/tma` lists; they
-can never prompt the agent.
+can never prompt the agent. `tma acp --code off|ask|on` (default `ask`)
+sets [code access](#code-access); with `ask`, the client's permission
+dialog asks you on each guest's first read.
 
 Guests read the session the client used last: prompts, answers, and tool
 calls, never the agent's reasoning or the context a client adds to a
