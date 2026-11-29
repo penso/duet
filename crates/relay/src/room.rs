@@ -323,6 +323,116 @@ mod tests {
         assert!(room.since(Some(110)).0.is_empty());
     }
 
+    /// A session whose host queue holds `queue` messages, with one guest.
+    fn open_session(
+        queue: usize,
+    ) -> (
+        SharedSession,
+        Guest,
+        tokio::sync::mpsc::Receiver<RelayMessage>,
+    ) {
+        let (to_host, from_guests) = tokio::sync::mpsc::channel(queue);
+        let mut session = crate::session::Session::new(
+            "claude".into(),
+            tma_protocol::Mode::ReadOnly,
+            Duration::from_secs(60),
+            tma_protocol::wire::TermSize { cols: 40, rows: 5 },
+            tma_protocol::wire::View::default(),
+            crate::token::TokenHash::of("t"),
+            to_host,
+        );
+        let guest = session.guests.join("codex").map(|(guest, _)| guest);
+        let guest = guest.unwrap_or_else(|_| unreachable!("a new session takes a guest"));
+        (
+            std::sync::Arc::new(std::sync::Mutex::new(session)),
+            guest,
+            from_guests,
+        )
+    }
+
+    fn is_error(reply: &Value) -> bool {
+        reply["isError"] == true
+    }
+
+    fn read_ids(session: &SharedSession, guest: &Guest) -> Vec<u64> {
+        let reply = read(session, guest, None);
+        let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+        let room: Value = serde_json::from_str(text).unwrap_or_default();
+        room["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_u64())
+            .collect()
+    }
+
+    #[test]
+    fn a_post_the_host_cannot_get_is_not_kept() {
+        let (session, guest, mut host) = open_session(1);
+        lock(&session)
+            .notify(RelayMessage::Error {
+                message: "fills the queue".into(),
+            })
+            .ok();
+        let seq = lock(&session).changes.seq();
+        let refused = post(&session, &guest, "unseen");
+        assert!(is_error(&refused), "{refused}");
+        assert!(read_ids(&session, &guest).is_empty());
+        assert_eq!(lock(&session).changes.seq(), seq);
+        // The host got nothing it could miss; once it reads, posts go.
+        assert!(matches!(host.try_recv(), Ok(RelayMessage::Error { .. })));
+        assert!(host.try_recv().is_err());
+        assert!(!is_error(&post(&session, &guest, "seen")));
+        assert!(matches!(
+            host.try_recv(),
+            Ok(RelayMessage::Room { message }) if message.id == 1 && message.text == "seen"
+        ));
+        assert_eq!(read_ids(&session, &guest), [1]);
+    }
+
+    #[test]
+    fn posts_and_mutes_forget_guests_gone() {
+        let (session, guest, _host) = open_session(8);
+        assert!(!is_error(&post(&session, &guest, "hi")));
+        {
+            let mut guard = lock(&session);
+            guard.room.set_muted(&guest.id, true);
+            // Evicted while idle: no kick told the room.
+            guard.guests.remove(&guest.id);
+            let other = guard.guests.join("claude").map(|(other, _)| other);
+            let other = other.unwrap_or_else(|_| unreachable!("room for a second guest"));
+            drop(guard);
+            assert!(!is_error(&post(&session, &other, "hey")));
+        }
+        let guard = lock(&session);
+        assert!(!guard.room.rates.contains_key(&guest.id));
+        assert!(!guard.room.is_muted(&guest.id));
+        drop(guard);
+
+        let (session, guest, _host) = open_session(8);
+        let mut guard = lock(&session);
+        guard.room.set_muted(&guest.id, true);
+        guard.guests.remove(&guest.id);
+        guard.apply(tma_protocol::wire::HostMessage::RoomMute {
+            guest: "g9".into(),
+            muted: true,
+        });
+        assert!(!guard.room.is_muted(&guest.id));
+        assert!(guard.room.is_muted("g9"));
+    }
+
+    #[test]
+    fn opening_or_closing_wakes_guests() {
+        let (session, _guest, _host) = open_session(8);
+        let mut guard = lock(&session);
+        for open in [false, true] {
+            let seq = guard.changes.seq();
+            guard.apply(tma_protocol::wire::HostMessage::RoomOpen { open });
+            assert_eq!(guard.room.open, open);
+            assert!(guard.changes.seq() > seq);
+        }
+    }
+
     #[test]
     fn only_guests_still_in_are_tracked() {
         let mut room = Room::default();

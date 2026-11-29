@@ -273,7 +273,10 @@ confirms it showed the note whole (`Surface::show_input`): the approve pane
 once the line is written to a connected pane; the `tma share` bar only when
 no question or other delivery note holds it and the note fits the window,
 and then the note stays its full five seconds, other notes waiting behind it
-and a question drawn below it rather than over it. A note not confirmed (a
+and a question drawn below it rather than over it. Any other note stays at
+least two seconds before the next one waiting replaces it, so a quick
+second note (a guest's room post, then another) never hides the first; up
+to 64 wait, and past that the bar says how many it skipped. A note not confirmed (a
 full queue, a pane gone, a busy bar) turns into a question, or a refusal
 with nothing to ask. Denials and timeouts reach the
 guest as `Denied` and `NoSupervisor`. Joins, renames, leaves, mode changes,
@@ -563,6 +566,11 @@ room (`crates/relay/src/room.rs`), and the host keeps its own copy
   text. A mute or a close applies on the host only once the relay has
   applied it (`guests::applied`): the relay sends every post it took
   before, in order, so the person still sees each post guests can read.
+  Over HTTP, `host::run` sends the host everything queued before a reply
+  (a guest list, a room echo), taken under the session lock, before the
+  reply itself, as `tma_relay::local` does by queueing replies; so no
+  reply overtakes a post, and the host never drops an honest post as out
+  of order.
   Unmuting and opening apply at once, since they only let more through.
 - **Reading**: `share_room_read { since? }` pages like `room_read`: the
   oldest 50 after `since`, with `next_since` and `more`; without `since`,
