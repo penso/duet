@@ -28,7 +28,7 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
-      case "$line" in *'A guest of this shared session'*) who=guest ;; *) who=person ;; esac
+      case "$line" in *'<tma-guest-prompt from='*) who=guest ;; *) who=person ;; esac
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answered the %s"}}}}\n' "$who"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
   esac
@@ -265,8 +265,16 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
 
     let token = join(&mcp).await?;
     let text = read_until(&mcp, &token, "answered the person").await?;
-    assert!(text.contains("### Person\nhello agent"), "{text}");
-    assert!(!text.contains("/tma"), "{text}");
+    // Wrapped as untrusted data, like every other source's conversation.
+    assert!(
+        text.contains("---\n<tma-untrusted source=\"conversation\">\n### Person\nhello agent"),
+        "{text}"
+    );
+    assert!(text.trim_end().ends_with("</tma-untrusted>"), "{text}");
+    assert!(
+        !text.contains("/tma\n") && !text.contains("tma: sharing"),
+        "{text}"
+    );
 
     // A guest prompt is asked in the client's own dialog, then sent.
     let sending = tokio::spawn({
@@ -284,7 +292,10 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     let (said, refused) = sending.await??;
     assert!(!refused, "{said}");
     let text = read_until(&mcp, &token, "answered the guest").await?;
-    assert!(text.contains("### Guest via tma\nadd a test"), "{text}");
+    assert!(
+        text.contains("### Guest acp-guest (g1) via tma\nadd a test"),
+        "{text}"
+    );
 
     // Refused in the client: nothing reaches the agent.
     let sending = tokio::spawn({

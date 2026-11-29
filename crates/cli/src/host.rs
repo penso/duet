@@ -513,16 +513,26 @@ impl Route {
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for tma's supervisor.
         // An older chat answers `unsupported`, and tma's own approval runs.
-        if let (Sink::Sheprd(chat), Input::Prompt { text }) = (&self.sink, &input)
-            && chat.takes_guests()
-            && let Some(outcome) = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await
-        {
-            return self.done(request_id, outcome).await;
-        }
         let asked = Asked {
             who: guests::who(guest.as_ref()),
             request: Request::Input(input.clone()),
         };
+        if let (Sink::Sheprd(chat), Input::Prompt { text }) = (&self.sink, &input)
+            && chat.takes_guests()
+        {
+            // Sheprd's dialog is its own, so a flagged prompt is marked in
+            // a note beside it.
+            if let Some(warning) = asked.warning() {
+                let who = &asked.who;
+                self.supervisor.note(format!(
+                    "WARNING {warning}: {who} sent Sheprd a prompt to approve"
+                ));
+            }
+            if let Some(outcome) = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await
+            {
+                return self.done(request_id, outcome).await;
+            }
+        }
         // The person must see exactly what reaches the agent: never a
         // shortened version, so input too long to show whole is refused.
         let Some(delivering) = asked.delivering() else {
@@ -557,7 +567,7 @@ impl Route {
         if self.kicked.contains(guest.as_ref()) {
             return self.done(request_id, Outcome::Denied).await;
         }
-        if self.sink.deliver(&input).await.is_err() {
+        if self.sink.deliver(&input, &asked.who).await.is_err() {
             return self.done(request_id, Outcome::Failed).await;
         }
         self.answer(request_id, Outcome::Done, self.sink.delivery())

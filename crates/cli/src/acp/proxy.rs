@@ -26,7 +26,6 @@ use super::{
     side::{Side, next_line},
     state::{Message, Pin, State, classify, prompt_text},
 };
-use crate::sink::frame_guest_prompt;
 
 /// How long an approved guest prompt waits for a running turn to end.
 const IDLE_WAIT: Duration = Duration::from_secs(30);
@@ -36,10 +35,6 @@ const TURN_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// Notes kept for `/tma`.
 const NOTES: usize = 8;
-
-/// Who guest turns are shown as: `host::Route` hands the sink the input,
-/// not the guest, so every guest prompt is named the same.
-pub(crate) const GUEST_NAME: &str = "via tma";
 
 /// Why a request using one of tma's ids is refused.
 const FORGED: &str = "tma: this request id is reserved for tma";
@@ -292,19 +287,20 @@ impl Proxy {
         lock(&self.inner.state).pin()
     }
 
-    /// Send an approved guest prompt to the agent as a turn of the pinned
-    /// session, framed to say a guest wrote it. Refused when that session
-    /// is no longer the shared one: the person approved it there, so it
-    /// never goes to a thread they switched to since. Returns once it is
-    /// sent; the turn goes on without the guest waiting.
-    pub(crate) async fn guest_prompt(&self, pin: Option<&Pin>, text: &str) -> anyhow::Result<()> {
+    /// Send an approved guest prompt, already framed as the guest's
+    /// (`framing::block`, by `Sink::deliver`), to the agent as a turn of
+    /// the pinned session. Refused when that session is no longer the
+    /// shared one: the person approved it there, so it never goes to a
+    /// thread they switched to since. Returns once it is sent; the turn
+    /// goes on without the guest waiting.
+    pub(crate) async fn guest_prompt(&self, pin: Option<&Pin>, framed: &str) -> anyhow::Result<()> {
         let Some(pin) = pin else {
             bail!("no ACP session to send it to yet");
         };
         let id = self.inner.agent.next_id();
-        let session = self.reserve_turn(&id, pin, text).await?;
+        let session = self.reserve_turn(&id, pin, framed).await?;
         self.publish();
-        let prompt = match self.show_guest_turn(&session, text).await {
+        let prompt = match self.show_guest_turn(&session, framed).await {
             Ok(prompt) => prompt,
             Err(error) => {
                 self.end_guest_turn(&id);
@@ -329,10 +325,8 @@ impl Proxy {
 
     /// Show the person's client the guest turn, framed as the agent will
     /// get it, and return the `session/prompt` params for the agent.
-    async fn show_guest_turn(&self, session: &str, text: &str) -> anyhow::Result<Value> {
-        let framed = frame_guest_prompt(text);
-        let shown =
-            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(framed.clone())));
+    async fn show_guest_turn(&self, session: &str, framed: &str) -> anyhow::Result<Value> {
+        let shown = SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::from(framed)));
         let shown = serde_json::to_value(SessionNotification::new(session.to_owned(), shown))?;
         self.inner
             .client
@@ -340,7 +334,7 @@ impl Proxy {
             .await?;
         Ok(serde_json::to_value(PromptRequest::new(
             session.to_owned(),
-            vec![ContentBlock::from(framed)],
+            vec![ContentBlock::from(framed.to_owned())],
         ))?)
     }
 
@@ -353,7 +347,7 @@ impl Proxy {
     /// Wait until no turn runs in the pinned session, then start the guest
     /// turn `id` there, under the same lock: two guests woken together
     /// cannot both find it idle.
-    async fn reserve_turn(&self, id: &Value, pin: &Pin, text: &str) -> anyhow::Result<String> {
+    async fn reserve_turn(&self, id: &Value, pin: &Pin, framed: &str) -> anyhow::Result<String> {
         let waited = tokio::time::timeout(IDLE_WAIT, async {
             loop {
                 // Wakes on a turn's end, and on a switch of session.
@@ -362,7 +356,7 @@ impl Proxy {
                     let mut state = lock(&self.inner.state);
                     let session = state.pinned(pin).map(str::to_owned)?;
                     if !state.busy() {
-                        state.guest_turn(id, GUEST_NAME, text);
+                        state.guest_turn(id, framed);
                         return Some(session);
                     }
                 }
@@ -401,8 +395,9 @@ impl Target {
         }
     }
 
-    pub(crate) async fn deliver(&self, text: &str) -> anyhow::Result<()> {
-        self.proxy.guest_prompt(self.pin.as_ref(), text).await
+    /// Deliver a guest prompt `Sink::deliver` framed.
+    pub(crate) async fn deliver(&self, framed: &str) -> anyhow::Result<()> {
+        self.proxy.guest_prompt(self.pin.as_ref(), framed).await
     }
 }
 

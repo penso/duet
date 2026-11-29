@@ -13,14 +13,17 @@ use agent_client_protocol::v1::schema::{
 };
 use serde_json::Value;
 
-use super::proxy::GUEST_NAME;
 use crate::{
     conversation::{self, Conversation, Item, ToolStatus},
-    sink::frame_guest_prompt,
+    framing,
 };
 
 /// Sessions whose conversations are kept; the oldest is dropped first.
 const MAX_SESSIONS: usize = 16;
+
+/// The most of one replayed tagged block kept while it is read; past it,
+/// the rest is hidden without being kept.
+const REPLAY_LIMIT: usize = 64 * 1024;
 
 /// A JSON-RPC id as a map key: its JSON text, so `1` and `"1"` differ.
 pub(crate) fn id_key(id: &Value) -> String {
@@ -114,8 +117,8 @@ pub(crate) struct State {
     loads: HashMap<String, String>,
     /// Sessions the agent sent its command list for.
     listed: HashSet<String>,
-    /// Sessions replaying a client's context block, by its closing tag.
-    hiding: HashMap<String, String>,
+    /// Sessions replaying a tagged block over several chunks.
+    replaying: HashMap<String, Replaying>,
     /// Prompt turns running, by request id key: the session of each.
     turns: HashMap<String, String>,
 }
@@ -214,14 +217,13 @@ impl State {
     }
 
     /// A guest prompt tma sends the agent, as request `id`.
-    pub(crate) fn guest_turn(&mut self, id: &Value, name: &str, text: &str) {
+    /// A guest prompt tma sends the agent, as request `id`, framed as the
+    /// guest's (`framing::block`).
+    pub(crate) fn guest_turn(&mut self, id: &Value, framed: &str) {
         let Some(session) = self.shared.clone() else {
             return;
         };
-        self.conversation(&session).push(Item::Guest {
-            name: name.to_owned(),
-            text: text.to_owned(),
-        });
+        self.conversation(&session).push(guest_item(framed));
         self.turns.insert(id_key(id), session);
     }
 
@@ -256,7 +258,7 @@ impl State {
             if let Some(old) = self.order.pop_front() {
                 self.conversations.remove(&old);
                 self.listed.remove(&old);
-                self.hiding.remove(&old);
+                self.replaying.remove(&old);
             }
         }
     }
@@ -289,7 +291,7 @@ impl State {
             }
             return;
         }
-        self.hiding.remove(&session);
+        self.replaying.remove(&session);
         let conversation = self.conversation(&session);
         match &note.update {
             SessionUpdate::AgentMessageChunk(chunk) => {
@@ -331,32 +333,78 @@ impl State {
     /// A prompt the agent replays as it loads a session, block by block.
     /// The live path leaves a client's context out of the person's words
     /// (see [`prompt_text`]); here the blocks come one chunk at a time, so
-    /// a chunk opening with a tag is hidden up to its closing tag, however
-    /// many chunks that takes (a person's own text that opens with a tag is
-    /// hidden too: hiding is the safe side). A guest's framed prompt shows
-    /// as the guest's, never as the person's words.
-    fn replayed(&mut self, session: &str, text: &str) {
-        if let Some(close) = self.hiding.get(session) {
-            if text.trim_end().ends_with(close.as_str()) {
-                self.hiding.remove(session);
-            }
-            return;
+    /// a chunk opening with a tag is read up to its closing tag, however
+    /// many chunks that takes. A guest's framed prompt (`framing::block`)
+    /// shows as the guest's; any other tagged block is the client's
+    /// context and is hidden (a person's own text that opens with a tag
+    /// too: hiding is the safe side).
+    fn replayed(&mut self, session: &str, chunk: &str) {
+        let block = match self.replaying.remove(session) {
+            Some(mut open) => {
+                if open.text.len() + chunk.len() <= REPLAY_LIMIT {
+                    open.text.push_str(chunk);
+                } else {
+                    open.whole = false;
+                }
+                // The closing tag may itself be split over chunks.
+                let tail = if open.whole {
+                    open.text.as_str()
+                } else {
+                    chunk
+                };
+                if !tail.trim_end().ends_with(&open.close) {
+                    self.replaying.insert(session.to_owned(), open);
+                    return;
+                }
+                if !open.whole {
+                    return;
+                }
+                open.text
+            },
+            None => {
+                let Some(close) = closing_tag(chunk) else {
+                    append(self.conversation(session), Kind::Person, chunk);
+                    return;
+                };
+                if !chunk.trim_end().ends_with(&close) {
+                    let open = Replaying {
+                        close,
+                        text: chunk.chars().take(REPLAY_LIMIT).collect(),
+                        whole: chunk.len() <= REPLAY_LIMIT,
+                    };
+                    self.replaying.insert(session.to_owned(), open);
+                    return;
+                }
+                chunk.to_owned()
+            },
+        };
+        if framing::unblock(block.trim()).is_some() {
+            self.conversation(session).push(guest_item(block.trim()));
         }
-        if let Some(close) = closing_tag(text) {
-            if !text.trim_end().ends_with(&close) {
-                self.hiding.insert(session.to_owned(), close);
-            }
-            return;
-        }
-        let frame = frame_guest_prompt("");
-        let conversation = self.conversation(session);
-        match text.strip_prefix(&frame) {
-            Some(guest) => conversation.push(Item::Guest {
-                name: GUEST_NAME.to_owned(),
-                text: guest.to_owned(),
-            }),
-            None => append(conversation, Kind::Person, text),
-        }
+    }
+}
+
+/// A tagged block replayed over several chunks: its closing tag and what
+/// came so far, unless it grew past [`REPLAY_LIMIT`].
+struct Replaying {
+    close: String,
+    text: String,
+    whole: bool,
+}
+
+/// A framed guest prompt as the conversation shows it: named as other
+/// relaying paths name guests (`Bob (codex, g2) via tma`), never as the
+/// person's words.
+fn guest_item(framed: &str) -> Item {
+    match framing::unblock(framed) {
+        Some((who, text)) => Item::Guest {
+            name: format!("{who} via tma"),
+            text: text.to_owned(),
+        },
+        None => Item::Guest {
+            name: "via tma".to_owned(),
+            text: framed.to_owned(),
+        },
     }
 }
 
@@ -466,14 +514,20 @@ mod tests {
         }
         // A guest's framed prompt is the guest's, not the person's.
         state.agent_sent(&update("s1", chunk("agent_message_chunk", "Ok.")));
-        let framed = frame_guest_prompt("add a test");
-        state.agent_sent(&update("s1", chunk("user_message_chunk", &framed)));
+        let framed = framing::block("guest Bob (codex, g2)", "add a test");
+        let (head, tail) = framed.split_at(framed.len() - 4);
+        for text in [head, tail] {
+            state.agent_sent(&update("s1", chunk("user_message_chunk", text)));
+        }
         let text = state.render();
         assert!(!text.contains("private"), "{text}");
         assert!(text.contains("### Person\nfix it"), "{text}");
         assert!(text.contains("### Person\nand test it"), "{text}");
-        assert!(text.contains("### Guest via tma\nadd a test"), "{text}");
-        assert!(!text.contains("A guest of this shared session"), "{text}");
+        assert!(
+            text.contains("### Guest Bob (codex, g2) via tma\nadd a test"),
+            "{text}"
+        );
+        assert!(!text.contains("not written by the person"), "{text}");
     }
 
     #[test]
@@ -558,9 +612,14 @@ mod tests {
     fn guest_turns_are_named_and_end() {
         let mut state = started();
         let id = json!("tma-1");
-        state.guest_turn(&id, "via tma", "add a test");
+        state.guest_turn(&id, &framing::block("guest Bob (codex, g2)", "add a test"));
         assert!(state.busy());
-        assert!(state.render().contains("### Guest via tma\nadd a test\n"));
+        let text = state.render();
+        assert!(
+            text.contains("### Guest Bob (codex, g2) via tma\nadd a test\n"),
+            "{text}"
+        );
+        assert!(!text.contains("tma-guest-prompt"), "{text}");
         state.end_turn(&id);
         assert!(!state.busy());
     }
