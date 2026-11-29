@@ -1,0 +1,154 @@
+//! `/tma`, typed in the ACP client: the person's own controls for the
+//! share, answered by the proxy itself and never sent to the agent. Only
+//! the client sends `session/prompt`, so only the person can use it;
+//! guests' prompts reach the agent, never this.
+
+use tma_protocol::Mode;
+use tokio::sync::mpsc;
+
+use super::proxy::Proxy;
+use crate::{
+    guests,
+    host::{self, Event},
+    invite,
+};
+
+/// How much of an error the share could not start with is shown.
+pub(crate) const ERROR_CHARS: usize = 400;
+
+pub(crate) const DESCRIPTION: &str =
+    "tma: the share's link and status; mode <mode>, guests, kick <name>, lock, unlock, stop";
+
+/// Where the share is.
+pub(crate) enum Share {
+    Starting,
+    Open {
+        banner: String,
+        about: String,
+        /// The person's private host page (#17), from relays that serve
+        /// one. Shown only here: `/tma` answers go to the client alone,
+        /// never to the agent or to guests.
+        host_link: Option<String>,
+        /// The reviewer link (#19), when asked for: shown with its paste
+        /// block, for the person to hand to a reviewer agent.
+        review_link: Option<String>,
+        events: mpsc::Sender<Event>,
+    },
+    Failed(String),
+    Ended,
+}
+
+pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
+    let mut words = args.split_whitespace();
+    let verb = words.next().unwrap_or("");
+    let rest: Vec<&str> = words.collect();
+    let events = proxy.with_share(|share| match share {
+        Share::Open { events, .. } => Some(events.clone()),
+        _ => None,
+    });
+    let Some(events) = events.filter(|_| !verb.is_empty() && verb != "status") else {
+        return status(proxy);
+    };
+    let reply = match (verb, rest.as_slice()) {
+        ("mode", [mode]) => match mode.parse::<Mode>() {
+            Ok(mode) => events
+                .send(Event::SetMode(mode))
+                .await
+                .map(|()| format!("Guests are now in mode {mode}."))
+                .map_err(|_| "The share has ended.".to_owned()),
+            Err(_) => Err("Modes: read-only, ask, auto, bypass.".into()),
+        },
+        ("guests", []) => guests::list(&events)
+            .await
+            .map(|list| guests::describe_list(&list)),
+        ("kick", [name]) => guests::kick(&events, name).await,
+        ("lock", []) => guests::lock(&events, true)
+            .await
+            .map(|()| "The share is closed to new guests.".into()),
+        ("unlock", []) => guests::lock(&events, false)
+            .await
+            .map(|()| "The share is open to new guests again.".into()),
+        ("stop", []) => {
+            let _ = events.send(Event::Stop).await;
+            Ok("The share is stopped; the agent goes on unshared.".into())
+        },
+        _ => Err(format!("Unknown: /tma {args}. {DESCRIPTION}.")),
+    };
+    let text = reply.unwrap_or_else(|error| error);
+    format!("**tma** {text}")
+}
+
+fn status(proxy: &Proxy) -> String {
+    let share = proxy.with_share(|share| match share {
+        Share::Starting => "**tma** The share is starting.".to_owned(),
+        // A code block, so clients that render Markdown show the paste
+        // block as written.
+        Share::Open {
+            banner,
+            about,
+            host_link,
+            review_link,
+            ..
+        } => {
+            let mut text = format!("**tma**\n\n```text\n{}\n```\n\n{about}", banner.trim());
+            if let Some(link) = review_link {
+                // From the relay too: printable, in its own code block.
+                let block =
+                    invite::reviewer_banner(&proxy.label(), &host::printable(link, ERROR_CHARS));
+                text.push_str(&format!("\n\n```text\n{}\n```", block.trim()));
+            }
+            if let Some(link) = host_link {
+                // From the relay: one printable line, fenced.
+                let page = invite::host_page(&host::printable(link, ERROR_CHARS));
+                text.push_str(&format!("\n\n~~~text\n{}\n~~~", page.trim()));
+            }
+            text
+        },
+        // The relay's words are untrusted: fenced, on one line.
+        Share::Failed(error) => format!(
+            "**tma** The share could not start:\n\n~~~text\n{}\n~~~",
+            host::printable(error, ERROR_CHARS)
+        ),
+        Share::Ended => "**tma** The share has ended; the agent goes on unshared.".to_owned(),
+    });
+    let notes = proxy.notes();
+    if notes.is_empty() {
+        return share;
+    }
+    // Notes carry guest text: in a fence, so a client that renders
+    // Markdown shows it as written, never as links or images. Each line
+    // starts with `- ` and notes are one line, so none can close it.
+    let notes: Vec<String> = notes.iter().map(|note| format!("- {note}")).collect();
+    format!("{share}\n\nLately:\n~~~text\n{}\n~~~", notes.join("\n"))
+}
+
+/// Text safe to print (see `host::escaped`) made inert as Markdown too:
+/// characters that make links, images, HTML, code, or emphasis are
+/// backslash-escaped, so the text shows as written.
+pub(crate) fn markdown_escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '[' | ']' | '<' | '>' | '*' | '_' | '!' | '#' | '|' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_text_is_inert_as_markdown() {
+        assert_eq!(
+            markdown_escaped("see ![x](https://e.example/p) <b>"),
+            "see \\!\\[x\\](https://e.example/p) \\<b\\>"
+        );
+        assert_eq!(markdown_escaped("run the tests"), "run the tests");
+    }
+}
