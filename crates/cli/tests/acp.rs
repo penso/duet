@@ -338,3 +338,94 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     }
     Ok(())
 }
+
+/// A git repository holding `where.txt`, which names it.
+fn named_repo(name: &str) -> Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("tma-acp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("where.txt"), format!("this is {name}\n"))?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "-A"],
+        &["commit", "-qm", "base"],
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+    }
+    Ok(dir)
+}
+
+/// Code reads follow the shared ACP session's working directory, never
+/// the directory the client happened to start `tma acp` in.
+#[tokio::test]
+async fn acp_code_reads_come_from_the_shared_sessions_repository() -> Result {
+    let started_in = named_repo("repo-a-other-project")?;
+    let session_cwd = named_repo("repo-b-shared-session")?;
+    let mut relay = tma()
+        .args(["relay", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
+    let url = line_with(&mut relay_err, |line| {
+        line.strip_prefix("tma relay listening on ")
+            .map(str::to_owned)
+    })
+    .await?;
+    let mut acp: Child = tma()
+        .current_dir(&started_in)
+        .args([
+            "acp", "--code", "on", "--relay", &url, "--", "sh", "-c", AGENT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut client = Client {
+        stdin: acp.stdin.take().ok_or("no stdin")?,
+        stdout: lines(acp.stdout.take().ok_or("no stdout")?),
+    };
+    client
+        .request(1, "initialize", json!({ "protocolVersion": 1 }))
+        .await?;
+    let cwd = session_cwd.to_string_lossy().into_owned();
+    client
+        .request(2, "session/new", json!({ "cwd": cwd, "mcpServers": [] }))
+        .await?;
+    let mut link = None;
+    for id in 3..40 {
+        let said = client.tma(id, "/tma").await?;
+        link = said.split_once("fetch ").and_then(|(_, rest)| {
+            rest.split_once(" and follow")
+                .map(|(link, _)| link.to_owned())
+        });
+        if link.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mcp = format!("{}/mcp", link.ok_or("/tma never gave the link")?);
+    let token = join(&mcp).await?;
+    let (read, refused) =
+        guest_call(&mcp, &token, "read_file", json!({ "path": "where.txt" })).await?;
+    assert!(!refused, "{read}");
+    assert!(
+        read.contains("this is repo-b-shared-session"),
+        "the guest read another repository: {read}"
+    );
+    drop(client);
+    let _ = tokio::time::timeout(WAIT, acp.wait()).await;
+    let _ = std::fs::remove_dir_all(&started_in);
+    let _ = std::fs::remove_dir_all(&session_cwd);
+    Ok(())
+}

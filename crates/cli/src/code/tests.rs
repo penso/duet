@@ -344,7 +344,7 @@ async fn nobody_there_is_not_remembered_and_off_never_asks() -> TestResult {
     let question = questions.recv().await.ok_or("not asked")?;
     let _ = question.reply.send(Answer::Revoke);
     assert!(revoked.await?.end_share);
-    assert_eq!(code.answers().get("g3"), Some(&false));
+    assert_eq!(code.answer("g3"), Some(false));
     Ok(())
 }
 
@@ -390,7 +390,8 @@ async fn a_pending_question_does_not_block_other_reads() -> TestResult {
     let (surface, mut questions, _notes, _live) = live_channel();
     let supervisor = Supervisor::new(vec![surface]);
     let kicked = Kicked::default();
-    code.answers().insert("g2".into(), true);
+    code.answers()
+        .insert("g2".into(), Answered::Yes(fixture.root.canonicalize()?));
     let waiting: Vec<_> = (0..MAX_READS + 2)
         .map(|_| {
             let (code, supervisor, kicked) = (code.clone(), supervisor.clone(), kicked.clone());
@@ -577,7 +578,7 @@ async fn the_host_page_can_answer_a_code_question() -> TestResult {
         is_ok(&read.await?),
         "the page's yes did not let the read through"
     );
-    assert_eq!(code.answers().get("g1"), Some(&true), "the yes holds");
+    assert_eq!(code.answer("g1"), Some(true), "the yes holds");
     Ok(())
 }
 
@@ -611,7 +612,74 @@ async fn reviewers_are_asked_as_reviewers() -> TestResult {
     );
     let _ = question.reply.send(Answer::Once);
     assert!(is_ok(&read.await?));
-    assert_eq!(code.answers().get("r1"), Some(&true));
-    assert_eq!(code.answers().get("g1"), None, "no other guest is let in");
+    assert_eq!(code.answer("r1"), Some(true));
+    assert_eq!(code.answer("g1"), None, "no other guest is let in");
+    Ok(())
+}
+
+/// Following a session (ACP): each read goes to the repository of the
+/// directory the share follows now. A yes holds for the repository it was
+/// given for only, so a switch to another repository asks again; a no
+/// holds everywhere; and with no session there is nothing to read.
+#[tokio::test]
+async fn a_followed_session_is_asked_again_in_another_repository() -> TestResult {
+    let first = fixture("follow-a")?;
+    let second = fixture("follow-b")?;
+    let now: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let place = Place::Follow({
+        let now = now.clone();
+        Arc::new(move || now.lock().ok().and_then(|dir| dir.clone()))
+    });
+    let code = Arc::new(Code::at(CodeAccess::Ask, Path::new("/"), place).await);
+    assert_eq!(
+        code.on_join(),
+        " (code: you are asked on its first read of each session's repo)"
+    );
+    let (surface, mut questions, _notes, _live) = live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let kicked = Kicked::default();
+    let read = |who: &'static str| {
+        let (code, supervisor, kicked) = (code.clone(), supervisor.clone(), kicked.clone());
+        tokio::spawn(async move {
+            code.serve(&guest(who), read_lib(), &supervisor, &kicked)
+                .await
+        })
+    };
+
+    let none = read("g1").await?;
+    assert!(!is_ok(&none), "read with no session open");
+    assert!(questions.try_recv().is_err(), "asked with no session open");
+
+    let set = |dir: &Path| -> TestResult {
+        *now.lock().map_err(|_| "poisoned")? = Some(dir.to_path_buf());
+        Ok(())
+    };
+    set(&first.root)?;
+    let pending = read("g1");
+    let question = questions.recv().await.ok_or("not asked")?;
+    assert!(
+        question.text.contains("tma-code-follow-a"),
+        "{}",
+        question.text
+    );
+    let _ = question.reply.send(Answer::Once);
+    assert!(is_ok(&pending.await?));
+    assert!(is_ok(&read("g1").await?), "the yes holds in its repository");
+    assert!(questions.try_recv().is_err());
+
+    set(&second.root)?;
+    let pending = read("g1");
+    let question = questions.recv().await.ok_or("not asked again")?;
+    assert!(
+        question.text.contains("tma-code-follow-b"),
+        "{}",
+        question.text
+    );
+    let _ = question.reply.send(Answer::Deny);
+    assert!(!is_ok(&pending.await?));
+
+    set(&first.root)?;
+    assert!(!is_ok(&read("g1").await?), "a no holds in every repository");
+    assert!(questions.try_recv().is_err(), "a no is not asked again");
     Ok(())
 }

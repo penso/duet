@@ -3,15 +3,18 @@
 //!
 //! Everything is decided here, never on the relay: the share's
 //! [`CodeAccess`] (through `CodeAccess::decide`), the person's answer for
-//! each guest, and the path rules (`paths`). Reads stay inside the git
-//! repository of the directory the share started in.
+//! each guest, and the path rules (`paths`). Reads stay inside one git
+//! repository: that of the directory the share started in, or, for an
+//! ACP share, that of the shared session's working directory at each read
+//! ([`Place`]). A yes holds for the repository it was given for.
 
 mod paths;
 mod repo;
 
 use std::{
     collections::HashMap,
-    path::Path,
+    fmt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -28,13 +31,49 @@ use crate::{
     surface::{Asked, Request, Supervisor},
 };
 
+/// Where a share's code is.
+#[derive(Clone, Default)]
+pub(crate) enum Place {
+    /// The git repository of the directory the share started in.
+    #[default]
+    Started,
+    /// The git repository of the directory this returns at each read: an
+    /// ACP share's shared session, which the person can switch. `None`
+    /// (no session yet) refuses the read.
+    Follow(Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>),
+}
+
+impl fmt::Debug for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Started => "Started",
+            Self::Follow(_) => "Follow",
+        })
+    }
+}
+
+/// Where reads go, once resolved.
+enum Source {
+    Fixed(Option<Repo>),
+    Follow(Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>),
+}
+
+/// What the person answered for one guest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Answered {
+    /// No: it holds for the share, whatever the repository.
+    No,
+    /// Yes, for the repository at this root only.
+    Yes(PathBuf),
+}
+
 /// A share's code access: its setting, its repository, and what the person
 /// answered for each guest.
 pub(crate) struct Code {
     access: CodeAccess,
-    repo: Option<Repo>,
+    source: Source,
     /// Guest id to the person's answer; it holds for the share.
-    answers: Mutex<HashMap<String, bool>>,
+    answers: Mutex<HashMap<String, Answered>>,
     /// One question at a time, so a guest's burst of reads asks once.
     asking: tokio::sync::Mutex<()>,
     /// Reads running git at once, whatever the relay lets through, so a
@@ -87,14 +126,21 @@ pub(crate) struct Served {
 
 impl Code {
     /// Code access for a share started in `dir`.
+    #[cfg(test)]
     pub(crate) async fn new(access: CodeAccess, dir: &Path) -> Self {
-        let repo = match access {
-            CodeAccess::Off => None,
-            _ => Repo::find(dir).await,
+        Self::at(access, dir, Place::Started).await
+    }
+
+    /// Code access for a share started in `dir`, reading from `place`.
+    pub(crate) async fn at(access: CodeAccess, dir: &Path, place: Place) -> Self {
+        let source = match (access, place) {
+            (CodeAccess::Off, _) => Source::Fixed(None),
+            (_, Place::Started) => Source::Fixed(Repo::find(dir).await),
+            (_, Place::Follow(dir)) => Source::Follow(dir),
         };
         Self {
             access,
-            repo,
+            source,
             answers: Mutex::default(),
             asking: tokio::sync::Mutex::default(),
             slots: Arc::new(Semaphore::new(MAX_READS)),
@@ -107,7 +153,7 @@ impl Code {
         self.access
     }
 
-    fn answers(&self) -> MutexGuard<'_, HashMap<String, bool>> {
+    fn answers(&self) -> MutexGuard<'_, HashMap<String, Answered>> {
         self.answers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -142,11 +188,36 @@ impl Code {
 
     /// What the person is told when a guest joins.
     pub(crate) fn on_join(&self) -> &'static str {
-        match (self.access, &self.repo) {
+        match (self.access, &self.source) {
             (CodeAccess::Off, _) => "",
-            (_, None) => " (code: none, not in a git repository)",
+            (_, Source::Fixed(None)) => " (code: none, not in a git repository)",
+            (CodeAccess::Ask, Source::Follow(_)) => {
+                " (code: you are asked on its first read of each session's repo)"
+            },
             (CodeAccess::Ask, _) => " (code: you are asked on its first read)",
+            (CodeAccess::On, Source::Follow(_)) => " (code: can read the shared session's repo)",
             (CodeAccess::On, _) => " (code: can read this repo)",
+        }
+    }
+
+    /// The repository a read goes to now. A followed one is looked up in
+    /// a git slot, so lookups count against [`MAX_READS`] too.
+    async fn repo(&self) -> Result<Repo, &'static str> {
+        const NO_REPO: &str =
+            "The host's session is not in a git repository, so there is no code to read.";
+        match &self.source {
+            Source::Fixed(Some(repo)) => Ok(repo.clone()),
+            Source::Fixed(None) if self.access == CodeAccess::Off => {
+                Err("The host does not share code in this session.")
+            },
+            Source::Fixed(None) => Err(NO_REPO),
+            Source::Follow(dir) => {
+                let Some(dir) = dir() else {
+                    return Err("The host has no session open yet, so there is no code to read.");
+                };
+                let _slot = self.slot().ok_or(BUSY)?;
+                Repo::find(&dir).await.ok_or(NO_REPO)
+            },
         }
     }
 
@@ -167,12 +238,14 @@ impl Code {
         if kicked.contains(Some(guest)) {
             return refuse("You were removed from this share.");
         }
-        let Some(repo) = &self.repo else {
-            return refuse(match self.access {
-                CodeAccess::Off => "The host does not share code in this session.",
-                _ => "The host's session is not in a git repository, so there is no code to read.",
-            });
+        if self.access == CodeAccess::Off {
+            return refuse("The host does not share code in this session.");
+        }
+        let repo = match self.repo().await {
+            Ok(repo) => repo,
+            Err(why) => return refuse(why),
         };
+        let repo = &repo;
         match self.allowed(guest, repo, supervisor).await {
             Ok(true) => {},
             Ok(false) => return refuse("The host declined to share code with you."),
@@ -224,7 +297,14 @@ impl Code {
         repo: &Repo,
         supervisor: &Supervisor,
     ) -> Result<bool, Answer> {
-        let decide = || self.access.decide(self.answers().get(&guest.id).copied());
+        let decide = || {
+            let answered = match self.answers().get(&guest.id) {
+                Some(Answered::No) => Some(false),
+                Some(Answered::Yes(root)) => (root == repo.root()).then_some(true),
+                None => None,
+            };
+            self.access.decide(answered)
+        };
         match decide() {
             CodeDecision::Allow => return Ok(true),
             CodeDecision::Deny => return Ok(false),
@@ -247,13 +327,27 @@ impl Code {
             Answer::Once => true,
             Answer::Deny => false,
             Answer::Revoke => {
-                self.answers().insert(guest.id.clone(), false);
+                self.answers().insert(guest.id.clone(), Answered::No);
                 return Err(Answer::Revoke);
             },
             Answer::Unavailable => return Err(Answer::Unavailable),
         };
-        self.answers().insert(guest.id.clone(), yes);
+        let answered = if yes {
+            Answered::Yes(repo.root().to_path_buf())
+        } else {
+            Answered::No
+        };
+        self.answers().insert(guest.id.clone(), answered);
         Ok(yes)
+    }
+
+    /// The person's answer for `guest`, as yes or no, whatever repository
+    /// a yes was for.
+    #[cfg(test)]
+    fn answer(&self, guest: &str) -> Option<bool> {
+        self.answers()
+            .get(guest)
+            .map(|answered| matches!(answered, Answered::Yes(_)))
     }
 }
 

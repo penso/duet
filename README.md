@@ -196,8 +196,10 @@ never sees it), and `/tma mode <mode>`, `/tma guests`, `/tma kick <name>`,
 `tma acp --reviewer` adds a reviewer link to `/tma`'s answer: reviewers
 read, wake when a turn ends, and post notes, which `/tma` lists; they
 can never prompt the agent. `tma acp --code off|ask|on` (default `ask`)
-sets [code access](#code-access); with `ask`, the client's permission
-dialog asks you on each guest's first read.
+sets [code access](#code-access) to the repository of the session you
+are in (its working directory, not where the client started `tma acp`);
+with `ask`, the client's permission dialog asks you on each guest's first
+read, and again if you switch to a session in another repository.
 
 Guests read the session the client used last: prompts, answers, and tool
 calls, never the agent's reasoning or the context a client adds to a

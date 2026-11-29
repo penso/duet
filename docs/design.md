@@ -571,7 +571,9 @@ nothing is read from anywhere but the host's own disk, by the host.
 - **Ask**: the first code read by a guest asks the person on their
   surfaces, as any question (`Request::Code`: "guest Bob (codex, g2)
   wants to read this repo's code (tma), read-only, for the share"). Yes or
-  no holds for that guest until the share ends; "end share" ends it; no
+  no holds for that guest until the share ends (a yes for that repository
+  only, which matters for ACP shares, whose repository follows the shared
+  session); "end share" ends it; no
   answer (nobody there) refuses this read and asks again next time. One
   question at a time, so a burst of reads asks once. Join notes say
   which access the guest has. A kicked guest reads nothing. The host
@@ -933,9 +935,15 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   each: they carry guest or relay text), and `mode <mode>`, `guests`, `kick <name>`, `lock`, `unlock`,
   `stop`. Only the client sends `session/prompt`, so only the person can
   use it.
-- **Code** (`tma acp --code off|ask|on`, default `ask`): the repository
-  is the git root of the directory the client started `tma acp` in, as
-  for `tma share`, and the question names it. A guest's first read is
+- **Code** (`tma acp --code off|ask|on`, default `ask`): reads follow
+  the shared session (`code::Place::Follow`): each goes to the git root of
+  that session's working directory, the absolute `cwd` the client opened
+  it with (`session/new` or `session/load`, `State::shared_cwd`), never
+  the directory the client started `tma acp` in. With no session yet, or
+  one opened without an absolute `cwd`, there is nothing to read. A yes
+  holds for the repository it was given for only: after the person
+  switches to a session in another repository, each guest is asked again;
+  a no holds for the share. The question names the repository. It is
   asked in the client's permission dialog ("Let this guest read the
   code"), bound to the shared session like a mode request since nothing
   is delivered; the person's command line, never the agent, sets the

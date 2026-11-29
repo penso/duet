@@ -31,7 +31,7 @@ use tokio_tungstenite::{
 
 use crate::{
     audit::AuditLog,
-    code::{self, Code, SharedCode},
+    code::{self, Code, Place, SharedCode},
     conn::Conn,
     e2e,
     guests::{self, Kicked},
@@ -203,13 +203,15 @@ pub(crate) fn take_input(
 }
 
 /// What a share offers, besides its mode.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Offer {
     /// Also a reviewer link.
     pub(crate) reviewers: bool,
-    /// Whether guests may read the code of the git repository this process
-    /// runs in. Off unless asked for.
+    /// Whether guests may read code, read-only. Off unless asked for.
     pub(crate) code: CodeAccess,
+    /// Where that code is: by default the git repository this process
+    /// runs in.
+    pub(crate) code_place: Place,
 }
 
 /// Open a session where guests can reach it.
@@ -223,7 +225,7 @@ pub(crate) async fn open(
     offer: Offer,
 ) -> anyhow::Result<Link> {
     let dir = std::env::current_dir().unwrap_or_default();
-    let code = Arc::new(Code::new(offer.code, &dir).await);
+    let code = Arc::new(Code::at(offer.code, &dir, offer.code_place.clone()).await);
     let mut link = open_link(via, mode, ttl, size, label, view, offer, code.clone()).await?;
     link.conn
         .send(&HostMessage::SetCode {

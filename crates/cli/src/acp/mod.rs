@@ -168,6 +168,12 @@ async fn serve(
         host::Offer {
             reviewers: args.reviewer,
             code: args.code,
+            // Each ACP session has its own working directory, and the
+            // share follows the person between sessions: so do reads.
+            code_place: {
+                let proxy = proxy.clone();
+                crate::code::Place::Follow(Arc::new(move || proxy.shared_cwd()))
+            },
         },
     )
     .await?;

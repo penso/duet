@@ -506,6 +506,7 @@ async fn create(
     let offer = host::Offer {
         reviewers: args.reviewer,
         code,
+        ..host::Offer::default()
     };
     let link = host::open(
         &via,

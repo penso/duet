@@ -5,6 +5,7 @@
 
 use std::{
     collections::VecDeque,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -96,6 +97,11 @@ impl Proxy {
     /// The shared session's conversation, as it changes.
     pub(crate) fn conversation(&self) -> watch::Receiver<Rendered> {
         self.inner.conversation.subscribe()
+    }
+
+    /// The shared session's working directory, which code reads follow.
+    pub(crate) fn shared_cwd(&self) -> Option<PathBuf> {
+        lock(&self.inner.state).shared_cwd().map(Path::to_path_buf)
     }
 
     pub(crate) fn shared_session(&self) -> Option<String> {

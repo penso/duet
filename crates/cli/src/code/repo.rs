@@ -89,6 +89,11 @@ impl Repo {
         Some(Self { root })
     }
 
+    /// The repository's canonical root.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The repository's directory name, for the person's question.
     pub(crate) fn name(&self) -> String {
         self.root
