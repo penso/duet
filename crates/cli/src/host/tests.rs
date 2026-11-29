@@ -447,6 +447,100 @@ async fn the_answer_says_where_an_approved_prompt_went() {
     );
 }
 
+/// Notes guests cause reach surfaces as guests' (the bar queues those),
+/// and the person's own as theirs (the bar shows those at once), over a
+/// real relay: a room post, a join, an audit line, then a mode change.
+#[tokio::test]
+async fn guests_notes_and_the_persons_reach_surfaces_marked_apart() -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(tma_relay::serve(listener, tma_relay::Config::default()));
+    let via = Via::Relay {
+        url: format!("http://{addr}"),
+        host_page: false,
+    };
+    let size = TermSize { cols: 40, rows: 5 };
+    let link = open(
+        &via,
+        Mode::ReadOnly,
+        Duration::from_secs(60),
+        size,
+        "claude",
+        View::default(),
+        Offer::default(),
+    )
+    .await?;
+    let mcp = format!("{}/mcp", link.join_link);
+    let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();
+    let (events_tx, events) = mpsc::channel(8);
+    let (typed, _keys) = std::sync::mpsc::channel();
+    let task = tokio::spawn(link.run(
+        events,
+        events_tx.clone(),
+        Sink::Pty(typed),
+        Supervisor::new(vec![surface]),
+    ));
+
+    let client = reqwest::Client::new();
+    let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "codex" } } });
+    let joined = client.post(&mcp).json(&init).send().await?;
+    let token = joined
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| anyhow::anyhow!("no session id"))?
+        .to_owned();
+    let post = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "room_post", "arguments": { "text": "the real message" } } });
+    let posted: serde_json::Value = client
+        .post(&mcp)
+        .header("mcp-session-id", &token)
+        .json(&post)
+        .send()
+        .await?
+        .json()
+        .await?;
+    anyhow::ensure!(posted["result"]["isError"] != true, "{posted}");
+
+    let mut seen: Vec<(bool, String)> = Vec::new();
+    let room_note = |seen: &[(bool, String)]| {
+        seen.iter()
+            .any(|(_, text)| text.contains("room: guest") && text.contains("the real message"))
+    };
+    while !room_note(&seen) {
+        let note = tokio::time::timeout(Duration::from_secs(5), notes.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("notes ended"))?;
+        seen.push((note.from_guest, note.text));
+    }
+    events_tx.send(Event::SetMode(Mode::Ask)).await?;
+    while !seen
+        .iter()
+        .any(|(_, text)| text.contains("now in mode ask"))
+    {
+        let note = tokio::time::timeout(Duration::from_secs(5), notes.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("notes ended"))?;
+        seen.push((note.from_guest, note.text));
+    }
+    for (from_guest, text) in &seen {
+        let guests = text.contains("room: guest") || text.contains("joined");
+        let persons = text.contains("now in mode");
+        assert!(
+            (guests && *from_guest) || (persons && !*from_guest) || !(guests || persons),
+            "{seen:?}"
+        );
+    }
+    assert!(
+        seen.iter().any(|(g, t)| *g && t.contains("joined")),
+        "{seen:?}"
+    );
+    events_tx.send(Event::Stop).await?;
+    task.await??;
+    Ok(())
+}
+
 /// The host does not take a relay's word that a reviewer may type: its
 /// own policy refuses a reviewer's input and mode requests in every mode.
 #[test]
@@ -609,6 +703,44 @@ async fn the_link_ends_a_turn_when_the_agent_is_done() -> anyhow::Result<()> {
             HostMessage::TurnEnded,
         ]
     );
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    Ok(())
+}
+
+/// A reviewer's note reaches surfaces as a guest's note, which the bar
+/// queues: a burst of them never hides one another or the person's.
+#[tokio::test]
+async fn review_notes_reach_surfaces_as_guests_notes() -> anyhow::Result<()> {
+    let (link, mut relay) = fake_relay().await?;
+    let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();
+    let (events_tx, events) = mpsc::channel(8);
+    let (typed, _keys) = std::sync::mpsc::channel();
+    let run = tokio::spawn(link.run(
+        events,
+        events_tx.clone(),
+        Sink::Pty(typed),
+        Supervisor::new(vec![surface]),
+    ));
+    let review = RelayMessage::Review {
+        review: tma_protocol::review::Review {
+            summary: "the test is flaky".into(),
+            severity: tma_protocol::review::Severity::Warn,
+            refs: Vec::new(),
+        },
+        guest: Some(Guest {
+            role: Role::Reviewer,
+            ..alex()
+        }),
+    };
+    relay
+        .send(Message::Text(serde_json::to_string(&review)?.into()))
+        .await?;
+    let note = tokio::time::timeout(Duration::from_secs(5), notes.recv())
+        .await?
+        .context("no note")?;
+    assert!(note.text.contains("the test is flaky"), "{}", note.text);
+    assert!(note.from_guest, "{}", note.text);
     events_tx.send(Event::Stop).await?;
     run.await??;
     Ok(())
