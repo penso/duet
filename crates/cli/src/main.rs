@@ -25,6 +25,7 @@ mod overlay;
 mod page;
 mod pane;
 mod pi;
+mod recording;
 mod relay;
 mod reviews;
 mod room;
@@ -115,6 +116,10 @@ enum Command {
         /// How long the link stays valid, in minutes.
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
+        /// Record the share under tma's data dir: what guests are sent, and
+        /// what they do. Guests are told. See `tma recordings`.
+        #[arg(long)]
+        record: bool,
         /// Also print a reviewer link: a guest joining through it reads and
         /// posts review notes, and never types.
         #[arg(long)]
@@ -142,6 +147,10 @@ enum Command {
         /// it reads and posts review notes, and never types.
         #[arg(long)]
         reviewer: bool,
+        /// Record the share under tma's data dir: what guests are sent, and
+        /// what they do. Guests are told. See `tma recordings`.
+        #[arg(long)]
+        record: bool,
         /// The ACP agent command, such as `claude-code-acp` or
         /// `opencode acp`.
         #[arg(last = true, required = true)]
@@ -187,6 +196,17 @@ enum Command {
     },
     /// Run a relay.
     Relay(relay::RelayArgs),
+    /// Play a recorded share in the terminal, or with `--serve` in a browser.
+    Replay(recording::ReplayArgs),
+    /// List recorded shares, or delete some.
+    Recordings {
+        /// Delete this recording (repeatable).
+        #[arg(long)]
+        delete: Vec<String>,
+        /// Delete every recording.
+        #[arg(long, conflicts_with = "delete")]
+        delete_all: bool,
+    },
 }
 
 #[tokio::main]
@@ -195,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Share {
             mode,
             ttl_minutes,
+            record,
             reviewer,
             route,
             agent,
@@ -204,6 +225,7 @@ async fn main() -> anyhow::Result<()> {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,
+                record,
                 reviewer,
                 agent,
             })
@@ -214,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
             mode,
             ttl_minutes,
             reviewer,
+            record,
             route,
             agent,
         } => {
@@ -223,6 +246,7 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 ttl,
                 reviewer,
+                record,
                 agent,
             })
             .await?;
@@ -238,6 +262,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Doctor { relay } => doctor::run(&config::relay(relay)?).await,
         Command::Approve { socket } => approve::client(&socket).await,
         Command::Relay(args) => relay::run(args).await,
+        Command::Replay(args) => recording::replay(args).await,
+        Command::Recordings { delete, delete_all } => recording::manage(&delete, delete_all),
     }
 }
 

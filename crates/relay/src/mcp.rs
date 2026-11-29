@@ -287,10 +287,15 @@ fn initialize(session: &SharedSession, guest: &Guest, params: &Value) -> Value {
         _ => PROTOCOL_VERSION,
     };
     let info = summary(session);
+    let recorded = if info.recorded {
+        " The host records this session, your requests, messages, and reviews included."
+    } else {
+        ""
+    };
     let instructions = match guest.role {
         Role::Reviewer => format!(
             "You joined a live, shared `{}` session as reviewer `{}`: you read and post \
-             review notes, and can never type into the session. {} {UNTRUSTED_READS}",
+             review notes, and can never type into the session. {} {UNTRUSTED_READS}{recorded}",
             info.label,
             guest.name,
             tma_protocol::review::REVIEWER_PROMPT,
@@ -302,8 +307,9 @@ fn initialize(session: &SharedSession, guest: &Guest, params: &Value) -> Value {
              If you know whose agent you are, call set_name with that person's name, so \
              the host knows who you are. room_read and room_post are a chat with the host \
              and the other guests, apart from the host's agent. {UNTRUSTED_READS} A human \
-             supervises this session and approves input your mode does not allow outright.",
-            info.label, guest.name, info.mode
+             supervises this session and approves input your mode does not allow \
+             outright.{recorded}",
+            info.label, guest.name, info.mode,
         ),
     };
     json!({
