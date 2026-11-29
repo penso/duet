@@ -157,6 +157,26 @@ mod tests {
         assert!(back.is_err(), "{back:?}");
         assert_eq!(ledger.cap(Some(&alex)).tokens, Some(10_000));
 
+        // The cost limit on its own: raising $1 to $5, or trading it for a
+        // token limit, lets guests spend more, and asks.
+        let priced = Ledger::new(Cap {
+            tokens: None,
+            cost_micros: Some(1_000_000),
+        });
+        priced.set_measures(Measures::TOKENS_AND_COST);
+        for raise in [
+            json!({ "max_cost_usd": 5.0 }),
+            json!({ "max_tokens": 10_000 }),
+            json!({}),
+        ] {
+            let raised = set_cap(&share, &priced, &raise).await;
+            assert!(raised.is_err(), "{raise}: {raised:?}");
+            assert_eq!(priced.cap(None).cost_micros, Some(1_000_000), "{raise}");
+        }
+        let lower = set_cap(&share, &priced, &json!({ "max_cost_usd": 0.5 })).await;
+        assert!(lower.is_ok(), "{lower:?}");
+        assert_eq!(priced.cap(None).cost_micros, Some(500_000));
+
         // The person is asked, and their yes or no decides.
         let (surface, mut asked, _notes, _live) = live_channel();
         let person = Supervisor::new(vec![surface]);
