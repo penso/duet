@@ -473,6 +473,12 @@ guest over MCP, on localhost only. CI runs all of this on macOS and Linux;
 [packaging/README.md](packaging/README.md) covers releases, `install.sh`,
 and Homebrew.
 
+`just pr-check <PR>` runs the same checks on this machine, on a pull
+request's head commit in a scratch worktree, and posts each result to that
+commit as a `local/…` status, so the PR lists them beside its checks. Use it
+when GitHub's runners cannot take the job. It refuses a fork's pull request
+unless `PR_CHECK_FORKS=1` is set, and never posts logs.
+
 ## License
 
 MIT: see [LICENSE](LICENSE).
