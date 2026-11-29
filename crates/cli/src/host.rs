@@ -648,6 +648,13 @@ impl Link {
                 call,
                 guest,
             } => {
+                // A read can ask the person, and runs git: it counts
+                // against the guest's requests a minute like input does.
+                if let Err(over) = self.rights.request(Some(&guest), std::time::Instant::now()) {
+                    return self
+                        .code_over_rate(request_id, &guest, over, supervisor)
+                        .await;
+                }
                 let Some(admitted) = self.code.admit(&guest) else {
                     let result = CodeResult::Error {
                         message: code::BUSY.to_owned(),

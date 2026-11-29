@@ -838,8 +838,9 @@ with budgets and rules. All of it lives on the host
 this order, before the visibility step (so a refusal is never shown or
 asked, only noted to the person):
 
-1. **Rate**: requests a minute (input and mode requests the host handles),
-   per guest. A flood gets one note a minute, not one per request.
+1. **Rate**: requests a minute (input, mode requests, reviewer notes, and
+   code reads the host handles), per guest. A code read past it is
+   refused before it is admitted, asked, or run. A flood gets one note a minute, not one per request.
 2. **Mode**: `Mode::decide` with the guest's mode, as before.
 3. **Rules**, then **budgets**, on input the mode does not deny.
 
