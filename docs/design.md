@@ -749,7 +749,12 @@ person for the guest.
   content (code, reviews, rooms) must use it: the code tools do, as
   `source="diff"`, `"files"`, and `"file"` (wrapped on the relay, in
   `crates/relay/src/code.rs`, so both transports share it; a refusal
-  stays plain text, as the screen tools' errors do). `tma join`'s human viewer
+  stays plain text, as the screen tools' errors do). Code is wrapped by
+  `untrusted_code_block`: hidden characters there are shown as `\u{200d}`
+  escapes, with a line before the block counting them, instead of being
+  dropped, since in code they change meaning (`isAdmin` and `isAdmin`
+  plus a zero-width joiner are two variables) and a review must see
+  them. `tma join`'s human viewer
   unwraps it (`untrusted_body`); it shows the defused text (`&lt;`,
   `(tma`) in the rare places the screen held such markup.
 - **Standing reminder**: the MCP `instructions`, `session_info`'s notes,

@@ -298,7 +298,8 @@ only as its commit changing: its files are never diffed, listed, or read. Secret
 file with an ordinary name is shared like any other file, so keep code
 access off for repositories that hold such files. Diffs and files come in bounded pages (64 KiB; files
 up to 4 MiB), and guests get them inside `<tma-untrusted>` blocks, like
-the screen. The audit log records which paths guests read, never their
+the screen, with hidden characters shown as `\u{...}` escapes so a
+review sees them. The audit log records which paths guests read, never their
 content, and flags a path that looks like a prompt injection.
 
 Guests follow a session by reading it, then calling `wait_for_change` with

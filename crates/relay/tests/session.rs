@@ -557,6 +557,35 @@ async fn code_reads_go_to_the_host() -> Result<(), Error> {
     );
     assert!(text.ends_with("\n</tma-untrusted>"), "{text}");
     assert_eq!(text.matches("</tma-untrusted").count(), 1, "{text}");
+
+    // Hidden characters in code are shown, not dropped: `isAdmin` and
+    // `isAdmin` with a zero-width joiner are two variables.
+    let pending = tokio::spawn({
+        let guest = guest.clone();
+        async move {
+            guest
+                .call("read_file", json!({ "path": "auth.js" }))
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    let RelayMessage::Code { request_id, .. } = next_request(&mut host).await? else {
+        return Err("expected a code read".into());
+    };
+    let result = CodeResult::Ok {
+        text: "1 let isAdmin = false;\n2 let isAdmin\u{200d} = req.user.admin;\n".into(),
+    };
+    send(&mut host, &HostMessage::CodeResult { request_id, result }).await?;
+    let read = pending.await??;
+    let text = read["content"][0]["text"].as_str().ok_or("no text")?;
+    assert!(
+        text.contains("let isAdmin\\u{200d} = req.user.admin;"),
+        "the joiner must stay visible: {text}"
+    );
+    assert!(
+        text.starts_with("1 hidden character(s) in this file"),
+        "{text}"
+    );
     let bad = guest
         .call("read_file", json!({ "path": "x", "mode": 1 }))
         .await;
