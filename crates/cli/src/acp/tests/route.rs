@@ -162,6 +162,7 @@ async fn the_host_page_link_is_shown_in_tma_as_text() -> anyhow::Result<()> {
         host_link: Some("http://r.example/h/s/secret\n~~~\n![](http://evil.example/x)".into()),
         rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
+        ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
         room: crate::room::Room::default(),
     });
     let said = tma_says(&mut rig, 3).await?;
@@ -223,6 +224,47 @@ async fn guest_input_outside_a_route_is_never_asked_about() -> anyhow::Result<()
     Ok(())
 }
 
+/// An ACP agent reports no usage tma reads: `/tma` says guests' prompts
+/// are counted and their tokens and cost unknown, never zero.
+#[tokio::test]
+async fn tma_says_acp_usage_is_unknown() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    let (events, _events) = mpsc::channel(1);
+    let ledger = crate::usage::Ledger::new(tma_protocol::usage::Cap::default());
+    let alex = tma_protocol::guest::Guest {
+        id: "g1".into(),
+        name: "Alex".into(),
+        client: "codex".into(),
+        role: tma_protocol::guest::Role::Guest,
+    };
+    let prompt = tma_protocol::Input::Prompt { text: "hi".into() };
+    let sink = Sink::Acp(Target::new(rig.proxy.clone()));
+    let written = sink.written(&prompt, "guest Alex (codex, g1)");
+    assert!(
+        ledger
+            .admit(Some(&alex), &prompt, sink.form(), &written)
+            .is_ok()
+    );
+    rig.proxy.set_share(Share::Open {
+        banner: "Join my live session".into(),
+        about: "Guests read this session.".into(),
+        review_link: None,
+        host_link: None,
+        events,
+        ledger: ledger.clone(),
+        room: crate::room::Room::default(),
+        rights: crate::rights::Rights::new(Mode::ReadOnly),
+    });
+    let said = tma_says(&mut rig, 3).await?;
+    assert!(said.contains("tokens and cost are unknown"), "{said}");
+    let usage = ledger.budget(Some(&alex)).1;
+    assert_eq!(
+        (usage.prompts, usage.tokens, usage.waiting),
+        (1, None, false)
+    );
+    Ok(())
+}
+
 /// `/tma room` in the ACP client: the person reads the room, guests' words
 /// fenced, escaped, and flagged, and posts, mutes, and closes it through the
 /// same host tools as `share_room_*`. Nothing reaches the agent.
@@ -243,6 +285,7 @@ async fn the_person_reads_and_runs_the_room_from_the_client() -> anyhow::Result<
         rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
         room: room.clone(),
+        ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
     });
     let bob = Guest {
         id: "g2".into(),

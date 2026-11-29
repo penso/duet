@@ -12,6 +12,7 @@ use tma_protocol::{
     Action, Decision, Input, Mode,
     code::CodeResult,
     guest::{Guest, GuestStatus, Role},
+    usage::GuestUsage,
     visibility::{self, Gate},
     wire::{Delivery, GuestChange, HostMessage, Outcome, PageCommand, RelayMessage, TermSize},
 };
@@ -34,6 +35,7 @@ use crate::{
     room::Room,
     sink::Sink,
     surface::{Asked, Request, Supervisor, Surface},
+    usage::{self, Form, Ledger},
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -143,6 +145,17 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
+    /// Tell the supervisor something, on every surface. Safe to print.
+    Note(String),
+    /// Refuse a guest's input for its cap, found before anyone is asked or
+    /// right before delivery: the relay hears the guest's usage first, so
+    /// it can say why.
+    CapRefused {
+        request_id: u64,
+        guest: Option<String>,
+        usage: GuestUsage,
+        note: String,
+    },
     /// Post to the room as the host, text already checked.
     RoomPost(String),
     /// Stop a guest, by id, posting to the room, or let it again.
@@ -231,6 +244,7 @@ struct Route {
     events: mpsc::Sender<Event>,
     supervisor: Supervisor,
     kicked: Kicked,
+    ledger: Ledger,
 }
 
 impl Route {
@@ -264,6 +278,7 @@ pub(crate) fn take_input(
         events,
         supervisor,
         kicked: Kicked::default(),
+        ledger: Ledger::new(tma_protocol::usage::Cap::default()),
     };
     route.spawn(1, decision, guest, input);
 }
@@ -289,12 +304,14 @@ impl Link {
     }
 
     /// Serve the session until `Event::Stop`, the relay closes, or a revoke.
+    /// `ledger` counts what guests' prompts cost and holds their caps.
     pub(crate) async fn run(
         mut self,
         mut events: mpsc::Receiver<Event>,
         events_tx: mpsc::Sender<Event>,
         sink: Sink,
         supervisor: Supervisor,
+        ledger: Ledger,
     ) -> anyhow::Result<()> {
         self.tell_made_room(&supervisor);
         let close_by = self.close_by.take();
@@ -303,7 +320,7 @@ impl Link {
         let served = tokio::select! {
             biased;
             () = record::deadline(close_by) => None,
-            served = self.serve(&mut events, &events_tx, &sink, &supervisor) => Some(served),
+            served = self.serve(&mut events, &events_tx, &sink, &supervisor, &ledger) => Some(served),
         };
         // However the share ended, the recording keeps its tail.
         self.finish_recording(served.as_ref(), &supervisor).await;
@@ -317,9 +334,19 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         sink: &Sink,
         supervisor: &Supervisor,
+        ledger: &Ledger,
     ) -> anyhow::Result<()> {
+        let mut usage = ledger.subscribe();
+        // What changed before this link subscribed is told now, not at the
+        // next change.
+        self.report_usage(ledger, supervisor).await?;
         loop {
             tokio::select! {
+                changed = usage.changed() => {
+                    if changed.is_ok() {
+                        self.report_usage(ledger, supervisor).await?;
+                    }
+                },
                 event = events.recv() => {
                     let Some(event) = event else { break };
                     if !self.on_event(event, events_tx, sink, supervisor).await? {
@@ -329,7 +356,7 @@ impl Link {
                 Some(message) = page_out(&mut self.page) => self.conn.send(&message).await?,
                 incoming = self.conn.recv() => match incoming {
                     Some(message) => {
-                        self.on_relay(message, events_tx, sink, supervisor).await?;
+                        self.on_relay(message, events_tx, sink, supervisor, ledger).await?;
                     },
                     None => {
                         let ended = self.conn.ended();
@@ -476,6 +503,16 @@ impl Link {
                 };
                 self.note(note, supervisor).await;
             },
+            Event::Note(text) => self.note(text, supervisor).await,
+            Event::CapRefused {
+                request_id,
+                guest,
+                usage,
+                note,
+            } => {
+                self.refuse_for_cap(request_id, guest, usage, note, supervisor)
+                    .await?;
+            },
             Event::RoomPost(text) => self.conn.send(&HostMessage::RoomPost { text }).await?,
             Event::RoomMute { guest, muted } => {
                 let note = format!(
@@ -508,6 +545,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         sink: &Sink,
         supervisor: &Supervisor,
+        ledger: &Ledger,
     ) -> anyhow::Result<()> {
         match message {
             RelayMessage::Input {
@@ -550,6 +588,7 @@ impl Link {
                     events: events_tx.clone(),
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
+                    ledger: ledger.clone(),
                 };
                 route.spawn(request_id, decision, guest, input);
             },
@@ -644,9 +683,9 @@ impl Link {
                 }
                 let who = guests::who(Some(&guest));
                 let what = match change {
-                    GuestChange::Joined => "joined",
-                    GuestChange::Renamed => "renamed itself",
-                    GuestChange::Left => "left",
+                    GuestChange::Joined => "joined".to_owned(),
+                    GuestChange::Renamed => "renamed itself".to_owned(),
+                    GuestChange::Left => costs::left(ledger, &guest.id),
                 };
                 if change == GuestChange::Left {
                     self.rights.forget(&guest.id);
@@ -842,6 +881,10 @@ impl Route {
     /// approves it, and deliver it. `decision` is the host's, already not
     /// `Deny`.
     async fn run(self, request_id: u64, decision: Decision, guest: Option<Guest>, input: Input) {
+        // Past its cap, nobody is asked: the guest is refused.
+        if let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger) {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        }
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for tma's supervisor.
         // An older chat answers `unsupported`, and tma's own approval runs.
@@ -860,8 +903,17 @@ impl Route {
                     "WARNING {warning}: {who} sent Sheprd a prompt to approve"
                 ));
             }
-            if let Some(outcome) = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await
+            // Checked and recorded at once, as below; the chat names the
+            // guest on the turn, which counts it as seen.
+            if let Err((usage, note)) = self.ledger.admit(guest.as_ref(), &input, Form::Named, text)
             {
+                return self.refuse_for_cap(request_id, guest, usage, note).await;
+            }
+            let outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await;
+            if outcome != Some(Outcome::Done) {
+                self.ledger.withdraw(guest.as_ref(), &input, text);
+            }
+            if let Some(outcome) = outcome {
                 return self.done(request_id, outcome).await;
             }
         }
@@ -904,7 +956,19 @@ impl Route {
         if self.kicked.contains(guest.as_ref()) {
             return self.done(request_id, Outcome::Denied).await;
         }
+        // Checked again now, the approval may have taken a while, and
+        // recorded in the same step, as the words the agent will read, so
+        // prompts sent at once cannot all pass the cap before one is
+        // counted.
+        let written = self.sink.written(&input, &asked.who);
+        if let Err((usage, note)) =
+            self.ledger
+                .admit(guest.as_ref(), &input, self.sink.form(), &written)
+        {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        }
         if let Err(error) = self.sink.deliver(&input, &asked.who).await {
+            self.ledger.withdraw(guest.as_ref(), &input, &written);
             // Every surface's record says so, not just the guest's answer.
             let why = printable(&format!("{error:#}"), 200);
             self.supervisor
@@ -981,6 +1045,7 @@ pub(crate) fn escaped(text: &str) -> String {
     out
 }
 
+mod costs;
 mod limits;
 #[cfg(test)]
 pub(crate) mod tests;

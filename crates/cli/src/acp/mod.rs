@@ -32,6 +32,7 @@ use anyhow::{Context, bail};
 pub(crate) use proxy::{Proxy, Target};
 use tma_protocol::{
     Mode,
+    usage::Cap,
     wire::{TermSize, View},
 };
 use tokio::{
@@ -48,6 +49,7 @@ use crate::{
     sink::Sink,
     source,
     surface::{ChannelSurface, Supervisor, Surface},
+    usage::Ledger,
 };
 
 const CONVERSATION_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
@@ -242,6 +244,9 @@ async fn serve(
         surfaces.push(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)));
         about.push_str(", or in the tma approve pane below");
     }
+    // Guests' prompts are counted; an ACP agent reports no usage tma
+    // reads, so their tokens and cost stay unknown and no cap is offered.
+    let ledger = Ledger::new(Cap::default());
     let page = link.page_surface();
     if page.is_some() {
         about.push_str(", and on your private host page while it is open");
@@ -260,6 +265,7 @@ async fn serve(
         review_link: link.review_link.clone(),
         rights: link.rights.clone(),
         events: events_tx.clone(),
+        ledger: ledger.clone(),
         room: link.room.clone(),
     });
     tokio::spawn(feed(proxy.conversation(), events_tx.clone()));
@@ -268,6 +274,7 @@ async fn serve(
         events_tx,
         Sink::Acp(Target::new(proxy.clone())),
         supervisor(surfaces, page),
+        ledger,
     )
     .await
 }

@@ -22,6 +22,7 @@ use crate::{
     guests,
     host::{Answer, BYPASS_LEASE, Event},
     surface::{Asked, Request, Supervisor},
+    usage::Ledger,
 };
 
 /// The longest a guest keeps bypass of its own, in minutes.
@@ -211,9 +212,14 @@ pub(crate) async fn rules(share: &Share<'_>, spec: &RulesSpec) -> Result<String,
     ))
 }
 
-/// The guest list with each guest's rights and what is left of its
-/// budget, then the share's own settings.
-pub(crate) fn describe_list(guests: &[GuestStatus], rights: &Rights) -> String {
+/// The guest list with each guest's rights, what is left of its budget
+/// and, with a `ledger`, what its prompts cost so far; then the share's
+/// own settings.
+pub(crate) fn describe_list(
+    guests: &[GuestStatus],
+    rights: &Rights,
+    ledger: Option<&Ledger>,
+) -> String {
     if guests.is_empty() {
         return format!(
             "{}\n{}",
@@ -230,7 +236,10 @@ pub(crate) fn describe_list(guests: &[GuestStatus], rights: &Rights) -> String {
                 Role::Reviewer => rights.describe_reviewer(id, now),
                 Role::Guest => rights.describe_guest(id, now),
             };
-            format!("{}; {rights}", guests::row(status))
+            let usage = ledger
+                .map(|ledger| guests::usage_note(ledger, id))
+                .unwrap_or_default();
+            format!("{}; {rights}{usage}", guests::row(status))
         })
         .collect();
     format!(
@@ -289,7 +298,7 @@ pub(crate) async fn room_change(
 
 /// Ask the person to allow a change that gives guests more; `bypass`
 /// when it gives a guest bypass, which the host page never may.
-async fn confirm(share: &Share<'_>, change: String, bypass: bool) -> Result<(), String> {
+pub(crate) async fn confirm(share: &Share<'_>, change: String, bypass: bool) -> Result<(), String> {
     let asked = Asked {
         who: "your agent".into(),
         request: Request::Grant { change, bypass },
@@ -630,7 +639,7 @@ mod tests {
             requests_per_minute: Some(6),
             ..Budget::default()
         });
-        let text = describe_list(&[status], &rights);
+        let text = describe_list(&[status], &rights, None);
         assert!(
             text.contains("; a reviewer: never types; 0 of 6 requests this minute"),
             "{text}"
@@ -718,7 +727,7 @@ mod tests {
             ..Budget::default()
         });
         rights.grant("g1", Mode::Auto, None, Instant::now());
-        let text = describe_list(&[alex()], &rights);
+        let text = describe_list(&[alex()], &rights, None);
         assert!(
             text.contains(
                 "- Alex (codex, id g1): joined 5s ago, last seen 1s ago; mode auto (its own); \
@@ -733,6 +742,6 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(describe_list(&[], &rights).starts_with("No guests are connected.\n"));
+        assert!(describe_list(&[], &rights, None).starts_with("No guests are connected.\n"));
     }
 }

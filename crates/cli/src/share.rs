@@ -13,17 +13,21 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tma_protocol::{
     Mode,
     code::CodeAccess,
+    usage::Cap,
     wire::{TermSize, View},
 };
 use tokio::sync::mpsc;
 
 use crate::{
+    harness::Harness,
     host::{self, Event},
     invite,
     overlay::{KeyAction, Overlay},
     recording::Store,
     sink::Sink,
     surface::{ChannelSurface, Supervisor},
+    transcript::{self, claude::Claude},
+    usage::{Ledger, Measures, Meter},
 };
 
 pub(crate) struct ShareArgs {
@@ -31,6 +35,8 @@ pub(crate) struct ShareArgs {
     pub(crate) mode: Mode,
     pub(crate) ttl: Duration,
     pub(crate) code: CodeAccess,
+    /// Each guest's cap on what its prompts may spend.
+    pub(crate) cap: Cap,
     pub(crate) record: bool,
     /// Also print a reviewer link.
     pub(crate) reviewer: bool,
@@ -62,6 +68,19 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     );
     let interactive = std::io::stdin().is_terminal();
     let size = terminal_size();
+    // Only Claude Code's transcript is found exactly, by its process id:
+    // anything else reports no usage, so a cap could only refuse.
+    let claude = Harness::from_program(&program.to_string_lossy()) == Some(Harness::ClaudeCode);
+    if !args.cap.is_none() && !claude {
+        bail!(
+            "guest caps need a session that reports usage: `tma share` measures Claude Code \
+             (`tma share -- claude`); {label} reports none"
+        );
+    }
+    let ledger = Ledger::new(args.cap);
+    if claude {
+        ledger.expect(Measures::TOKENS);
+    }
 
     let offer = host::Offer {
         reviewers: args.reviewer,
@@ -109,6 +128,14 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         .spawn_command(command)
         .with_context(|| format!("could not start {label}"))?;
     drop(pty.slave);
+    // What the agent spends, once Claude Code writes its transcript; until
+    // then usage is unknown and a cap refuses.
+    if claude
+        && let Some(pid) = child.process_id()
+        && let Some(format) = Claude::new(pid, std::env::current_dir()?)
+    {
+        transcript::meter(format, Meter::new(&ledger), Measures::TOKENS);
+    }
     let master = pty.master;
     let mut reader = master.try_clone_reader()?;
     let mut writer = master.take_writer()?;
@@ -169,6 +196,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         events_tx.clone(),
         Sink::Pty(to_pty.clone()),
         supervisor,
+        ledger,
     ));
 
     let mut overlay = Overlay::new(size.rows, size.cols);

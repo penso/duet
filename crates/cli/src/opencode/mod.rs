@@ -21,7 +21,13 @@ use tokio::sync::watch;
 use crate::{
     conversation::{Conversation, Item, MAX_ITEMS, Rendered, Status, ToolStatus},
     transcript::tool_title,
+    usage::{Meter, Spent, micros},
 };
+
+const _: () = assert!(
+    MAX_ITEMS <= crate::usage::REMEMBERED,
+    "the meter must remember every message read again"
+);
 
 pub(crate) use form::FormSurface;
 
@@ -54,7 +60,8 @@ fn service_file() -> Option<PathBuf> {
 
 impl Opencode {
     /// Find the service and this directory's session, and start following it.
-    pub(crate) async fn connect(cwd: &str) -> anyhow::Result<Connected> {
+    /// What the session spends is charged through `meter`.
+    pub(crate) async fn connect(cwd: &str, mut meter: Meter) -> anyhow::Result<Connected> {
         let path = service_file().context("no home directory")?;
         let service: Value = serde_json::from_slice(
             &tokio::fs::read(&path)
@@ -80,9 +87,10 @@ impl Opencode {
             session: String::new(),
         };
         client.session = client.find_session(cwd).await?;
-        let first = client.conversation().await?;
-        let (updates, conversation) = watch::channel(first);
-        tokio::spawn(client.clone().follow(updates));
+        let messages = client.messages().await?;
+        meter_messages(&messages, &mut meter);
+        let (updates, conversation) = watch::channel(render(&messages));
+        tokio::spawn(client.clone().follow(updates, meter));
         Ok(Connected {
             session: client,
             conversation,
@@ -174,24 +182,27 @@ impl Opencode {
             .context("opencode has no session in this directory")
     }
 
-    async fn conversation(&self) -> anyhow::Result<Rendered> {
+    /// The session's last messages, newest first.
+    async fn messages(&self) -> anyhow::Result<Value> {
         let limit = MAX_ITEMS.to_string();
-        let messages = self
+        let mut page = self
             .get(
                 &format!("/api/session/{}/message", self.session),
                 &[("order", "desc"), ("limit", &limit)],
             )
             .await?;
-        Ok(render(&messages["data"]))
+        Ok(page["data"].take())
     }
 
-    async fn follow(self, updates: watch::Sender<Rendered>) {
+    async fn follow(self, updates: watch::Sender<Rendered>, mut meter: Meter) {
         let mut interval = tokio::time::interval(POLL);
         while !updates.is_closed() {
             interval.tick().await;
-            let Ok(text) = self.conversation().await else {
+            let Ok(messages) = self.messages().await else {
                 continue;
             };
+            meter_messages(&messages, &mut meter);
+            let text = render(&messages);
             updates.send_if_modified(|current| {
                 let changed = *current != text;
                 if changed {
@@ -284,6 +295,48 @@ fn render(messages: &Value) -> Rendered {
     conversation.rendered()
 }
 
+/// Charge what each assistant message spent to whoever started its turn.
+/// Each poll reads the same messages again, and a message's usage grows
+/// while it streams: both are charged once, by id. The turn's owner is
+/// kept from the last poll: a long turn's prompt scrolls out of the
+/// window, and its messages stay its guest's.
+fn meter_messages(messages: &Value, meter: &mut Meter) {
+    let Some(messages) = messages.as_array() else {
+        return;
+    };
+    for message in messages.iter().rev() {
+        let id = message["id"].as_str().unwrap_or_default();
+        match message["type"].as_str() {
+            Some("user") => meter.prompt_once(id, message["text"].as_str().unwrap_or_default()),
+            Some("assistant") => {
+                if let Some(spent) = usage(message) {
+                    meter.spend(Some(id).filter(|id| !id.is_empty()), spent);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// What one assistant message spent: every input token, cached or not,
+/// its output with reasoning, and its cost in dollars.
+fn usage(message: &Value) -> Option<Spent> {
+    let tokens = &message["tokens"];
+    if !tokens.is_object() {
+        return None;
+    }
+    let n = |value: &Value| value.as_u64().unwrap_or(0);
+    Some(Spent {
+        tokens: tma_protocol::usage::Tokens {
+            input: n(&tokens["input"])
+                .saturating_add(n(&tokens["cache"]["read"]))
+                .saturating_add(n(&tokens["cache"]["write"])),
+            output: n(&tokens["output"]).saturating_add(n(&tokens["reasoning"])),
+        },
+        cost_micros: message["cost"].as_f64().and_then(micros),
+    })
+}
+
 fn assistant(message: &Value, conversation: &mut Conversation) {
     let Some(parts) = message["content"].as_array() else {
         return;
@@ -335,6 +388,84 @@ mod tests {
         assert!(!text.contains("private"));
         assert!(!text.contains("synthetic"));
         Ok(())
+    }
+
+    #[test]
+    fn charges_a_guests_turn_with_its_cost_once_per_message() -> serde_json::Result<()> {
+        use tma_protocol::{
+            guest::Guest,
+            usage::{Cap, Tokens},
+        };
+
+        use crate::usage::{Ledger, Measures};
+
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS_AND_COST);
+        let alex = Guest {
+            id: "g1".into(),
+            name: "Alex".into(),
+            client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
+        };
+        ledger.delivered(
+            Some(&alex),
+            &Ledger::framed(&alex, "add a changelog entry"),
+            crate::usage::Form::Framed,
+        );
+        let page: Value = serde_json::from_str(
+            &include_str!("../transcript/fixtures/opencode_guest.json").replace(
+                "@GUEST_PROMPT@",
+                &Ledger::framed_json(&alex, "add a changelog entry"),
+            ),
+        )?;
+        let mut meter = Meter::new(&ledger);
+        // Every poll reads the same messages again.
+        meter_messages(&page["data"], &mut meter);
+        meter_messages(&page["data"], &mut meter);
+        let usage = ledger.budget(Some(&alex)).1;
+        assert_eq!(
+            usage.tokens,
+            Some(Tokens {
+                input: 200 + 2_000 + 100 + 50 + 2_100,
+                output: 20 + 10 + 30,
+            })
+        );
+        assert_eq!(usage.cost_micros, Some(5_000));
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_guest_turn_stays_charged_after_its_prompt_scrolls_out() {
+        use tma_protocol::{guest::Guest, usage::Cap};
+
+        use crate::usage::{Form, Ledger, Measures};
+
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS_AND_COST);
+        let alex = Guest {
+            id: "g1".into(),
+            name: "Alex".into(),
+            client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
+        };
+        ledger.delivered(
+            Some(&alex),
+            &Ledger::framed(&alex, "refactor"),
+            Form::Framed,
+        );
+        let assistant = |id: &str, input: u64| json!({ "id": id, "type": "assistant", "cost": 0.001, "tokens": { "input": input, "output": 1 } });
+        let mut meter = Meter::new(&ledger);
+        let first = json!([
+            assistant("m1", 100),
+            { "id": "u1", "type": "user", "text": Ledger::framed(&alex, "refactor") },
+        ]);
+        meter_messages(&first, &mut meter);
+        // Later polls: the window holds only this turn's messages.
+        let later = json!([assistant("m2", 200), assistant("m1", 100)]);
+        meter_messages(&later, &mut meter);
+        let usage = ledger.budget(Some(&alex)).1;
+        assert_eq!(usage.tokens.map(|t| t.total()), Some(302));
+        assert_eq!(usage.cost_micros, Some(2_000));
     }
 
     #[test]
@@ -392,10 +523,44 @@ mod live {
     #[ignore = "needs a running opencode service"]
     async fn reads_a_live_session() -> anyhow::Result<()> {
         let dir = std::env::var("TMA_OPENCODE_DIR")?;
-        let connected = Opencode::connect(&dir).await?;
+        let connected = Opencode::connect(&dir, Meter::none()).await?;
         let text = connected.conversation.borrow().text.clone();
         println!("{text}");
         assert!(text.contains("(agent is"));
+        Ok(())
+    }
+
+    /// Charges the live session of `TMA_OPENCODE_DIR`, its oldest prompt
+    /// shown taken as a guest's.
+    #[tokio::test]
+    #[ignore = "needs a running opencode service"]
+    async fn meters_a_live_session() -> anyhow::Result<()> {
+        use tma_protocol::{guest::Guest, usage::Cap};
+
+        use crate::usage::{Ledger, Measures};
+
+        let dir = std::env::var("TMA_OPENCODE_DIR")?;
+        let connected = Opencode::connect(&dir, Meter::none()).await?;
+        let messages = connected.session.messages().await?;
+        let first = messages
+            .as_array()
+            .and_then(|all| all.iter().rev().find(|m| m["type"] == "user"))
+            .and_then(|m| m["text"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("no prompt"))?;
+        let ledger = Ledger::new(Cap::default());
+        ledger.set_measures(Measures::TOKENS_AND_COST);
+        let guest = Guest {
+            id: "g1".into(),
+            name: "live".into(),
+            client: "test".into(),
+            role: tma_protocol::guest::Role::Guest,
+        };
+        ledger.delivered(Some(&guest), first, crate::usage::Form::Typed);
+        let mut meter = Meter::new(&ledger);
+        meter_messages(&messages, &mut meter);
+        let usage = ledger.budget(Some(&guest)).1;
+        println!("{}", usage.describe());
+        assert!(usage.tokens.is_some_and(|tokens| tokens.total() > 0));
         Ok(())
     }
 }

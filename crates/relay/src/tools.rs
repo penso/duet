@@ -10,6 +10,7 @@ use tma_protocol::{
     guest::{Guest, Role, clean_name},
     injection::untrusted_block,
     review::{MAX_NOTE_CHARS, MAX_REFS, Review, Severity},
+    usage::{Budget as UsageBudget, GuestUsage, describe_cap},
     wire::{Budget, Delivery, GuestChange, Outcome, Refusal, RelayMessage, View},
 };
 
@@ -503,11 +504,41 @@ async fn send_input(session: &SharedSession, guest: &Guest, input: Input) -> Val
         }
         guard.request(|request_id| RelayMessage::Input {
             request_id,
-            input,
+            input: input.clone(),
             guest: Some(guest.clone()),
         })
     };
-    wait(request, "Delivered to the session.").await
+    // The host refuses a guest past its cap as not allowed, having just
+    // reported its usage: say so rather than blame the mode.
+    let not_allowed = || cap_refusal(session, guest, &input).unwrap_or_else(|| NOT_ALLOWED.into());
+    wait(request, "Delivered to the session.", not_allowed).await
+}
+
+/// Why the host refused a guest's input, when it was its cap: the host
+/// reports the guest's usage before refusing, so it is known here.
+fn cap_refusal(session: &SharedSession, guest: &Guest, input: &Input) -> Option<String> {
+    let usage = lock(session).guests.usage(&guest.id)?;
+    let cap = describe_cap(&usage.cap)?;
+    match usage.budget_for(input) {
+        UsageBudget::Within => None,
+        UsageBudget::Waiting => Some(format!(
+            "Refused: the host capped your prompts at {cap}, and your last prompt is not \
+             counted yet. Wait for its turn to start, then send the next."
+        )),
+        UsageBudget::Uncountable => Some(format!(
+            "Refused: the host capped your prompts at {cap}, and keys cannot be counted \
+             against it; send prompts instead."
+        )),
+        UsageBudget::Reached => Some(format!(
+            "Refused: you reached the host's cap of {cap} for your prompts ({}). Reading \
+             still works; ask the host with send_message if you need more.",
+            usage.describe()
+        )),
+        UsageBudget::Unmeasured => Some(format!(
+            "Refused: the host capped your prompts at {cap}, but cannot count that usage for \
+             you here, so none can be let through. Reading still works."
+        )),
+    }
 }
 
 async fn request_mode(session: &SharedSession, guest: &Guest, mode: Mode) -> Value {
@@ -523,13 +554,16 @@ async fn request_mode(session: &SharedSession, guest: &Guest, mode: Mode) -> Val
             guest: Some(guest.clone()),
         })
     };
-    wait(request, &format!("The supervisor granted mode {mode}.")).await
+    let granted = format!("The supervisor granted mode {mode}.");
+    wait(request, &granted, || NOT_ALLOWED.into()).await
 }
 
 /// What a guest hears when the host approved its prompt but has no way to
 /// put it in the session: its agent reads it from tma's inbox.
 const IN_INBOX: &str = "Approved by the host. It waits in the host's inbox until their agent \
                         reads it; it was not typed into the session.";
+
+const NOT_ALLOWED: &str = "Not allowed in the host's current mode.";
 
 /// What a guest hears when one of the host's own limits or rules refused
 /// it. The rule's name is the host's text, read by the guest's agent, so it
@@ -563,6 +597,7 @@ fn refused(refusal: &Refusal) -> String {
 async fn wait(
     request: Result<tokio::sync::oneshot::Receiver<HostAnswer>, crate::session::Busy>,
     done: &str,
+    not_allowed: impl FnOnce() -> String,
 ) -> Value {
     let Ok(answer) = request else {
         return error("The host has too many pending requests; try again shortly.".into());
@@ -585,7 +620,7 @@ async fn wait(
     }
     match answer.map(|answer| answer.map(|answer| answer.outcome)) {
         Ok(Ok(Outcome::Done)) => ok(done.into()),
-        Ok(Ok(Outcome::NotAllowed)) => error("Not allowed in the host's current mode.".into()),
+        Ok(Ok(Outcome::NotAllowed)) => error(not_allowed()),
         Ok(Ok(Outcome::Denied)) => error("The supervisor denied it.".into()),
         Ok(Ok(Outcome::NoSupervisor)) => error(
             "No supervisor can see guest input on the host right now, so it was refused: \
@@ -662,6 +697,7 @@ fn session_info(session: &SharedSession, guest: &Guest) -> String {
         "you_can": can,
         "code": code_note(lock(session).code),
         "expires_in_secs": info.expires_in.as_secs(),
+        "your_usage": your_usage(lock(session).guests.usage(&guest.id)),
         "recorded": info.recorded,
         "notes": if info.recorded { RECORDED_NOTES } else { NOTES },
     })
@@ -675,6 +711,18 @@ fn code_note(code: CodeAccess) -> &'static str {
             "read_diff, list_files, read_file: read-only; the host is asked the first time you read"
         },
         CodeAccess::On => "read_diff, list_files, read_file: read-only",
+    }
+}
+
+/// What a guest's prompts have cost the host so far, as the host reports
+/// it: unknown until it does.
+fn your_usage(usage: Option<GuestUsage>) -> String {
+    match usage {
+        Some(usage) => format!(
+            "{}. These are the host's model tokens, spent on turns your prompts started.",
+            usage.describe()
+        ),
+        None => "unknown: the host has not reported what your prompts cost".into(),
     }
 }
 

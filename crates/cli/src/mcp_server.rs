@@ -35,6 +35,7 @@ use crate::{
     source::{self, Context, Kind, Source},
     specialist,
     surface::{ChannelSurface, Supervisor, Surface},
+    usage::{self, Ledger},
 };
 
 /// Longest text one `share_post` call adds.
@@ -67,6 +68,8 @@ struct Active {
     /// conversation or screen.
     host_link_file: Option<invite::HostPageFile>,
     audit: AuditLog,
+    /// What guests' prompts cost, and their caps.
+    ledger: Ledger,
     /// The share's mode and each guest's rights, as the link checks them.
     rights: Rights,
     /// Where the person is asked before guests get more rights.
@@ -110,6 +113,8 @@ struct CreateArgs {
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
     code: Option<CodeAccess>,
+    max_guest_tokens: Option<u64>,
+    max_guest_cost_usd: Option<f64>,
     record: Option<bool>,
     /// Also a reviewer link.
     #[serde(default)]
@@ -144,7 +149,12 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
                 id,
                 relay.clone(),
                 peer.clone(),
-                context(&peer, &feed),
+                // A specialist only reads: it sends no prompts to count.
+                context(
+                    &peer,
+                    &feed,
+                    Ledger::new(tma_protocol::usage::Cap::default()),
+                ),
                 arguments,
             );
             continue;
@@ -321,7 +331,7 @@ async fn call(
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}, code {}) at {}{}\nHow it works: {}.{}{}",
+                "Shared as {} ({}, code {}) at {}{}\nHow it works: {}.{}{}\n{}",
                 share.label,
                 share.rights.share_mode(),
                 share.code,
@@ -334,9 +344,21 @@ async fn call(
                 share.about,
                 recording_note(share.recording.as_deref()),
                 host_link_note(share),
+                share.ledger.report(),
             ),
             None => "Not shared.".into(),
         }),
+        "share_cap" => match active.as_ref() {
+            Some(share) => {
+                match usage::tool::set_cap(&share.rights(), &share.ledger, &params["arguments"])
+                    .await
+                {
+                    Ok(text) => ok(text),
+                    Err(message) => error_result(message),
+                }
+            },
+            None => ok("Not shared.".into()),
+        },
         "share_inbox" => match active.as_ref().and_then(|share| share.inbox.as_ref()) {
             Some(inbox) => read_inbox(inbox),
             None => error_result(NO_INBOX.into()),
@@ -399,7 +421,11 @@ async fn call(
         },
         "share_guests" => match active.as_ref() {
             Some(share) => match guests::list(&share.events).await {
-                Ok(list) => ok(rights::tools::describe_list(&list, &share.rights)),
+                Ok(list) => ok(rights::tools::describe_list(
+                    &list,
+                    &share.rights,
+                    Some(&share.ledger),
+                )),
                 Err(message) => error_result(message),
             },
             None => ok("Not shared.".into()),
@@ -594,7 +620,7 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
 }
 
 /// What finding the session to share needs to know about the client.
-fn context(peer: &Peer, feed: &Feed) -> Context {
+fn context(peer: &Peer, feed: &Feed, ledger: Ledger) -> Context {
     let client = peer.client();
     Context {
         client_version: client.version.clone(),
@@ -602,6 +628,7 @@ fn context(peer: &Peer, feed: &Feed) -> Context {
         client_feed: client
             .feeds_source
             .then(|| feed.connect(peer.clone(), client_label(&client))),
+        ledger,
     }
 }
 
@@ -623,9 +650,15 @@ async fn create(
 ) -> anyhow::Result<Active> {
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
     let code = agent_code_access(args.code);
+    let cap = usage::tool::cap_of(args.max_guest_tokens, args.max_guest_cost_usd)
+        .map_err(anyhow::Error::msg)?;
+    let ledger = Ledger::new(cap);
     let ttl = Duration::from_secs(args.ttl_minutes.unwrap_or(30).clamp(1, MAX_TTL_MINUTES) * 60);
     let client = peer.client();
-    let source = Source::detect(&context(peer, feed)).await?;
+    let source = Source::detect(&context(peer, feed, ledger.clone())).await?;
+    ledger
+        .measurable(&cap)
+        .map_err(|message| anyhow::anyhow!("not shared: {message}"))?;
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
     let offer = host::Offer {
         reviewers: args.reviewer,
@@ -718,6 +751,7 @@ async fn create(
         events_tx.clone(),
         source.sink.clone(),
         supervisor.clone(),
+        ledger.clone(),
     ));
     Ok(Active {
         label: source.label.clone(),
@@ -734,6 +768,7 @@ async fn create(
         reviews,
         host_link_file,
         audit,
+        ledger,
         rights,
         supervisor,
         room,

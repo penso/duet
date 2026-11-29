@@ -14,6 +14,7 @@ use crate::{
     invite,
     rights::{self, Rights},
     room::{self, Room},
+    usage::Ledger,
 };
 
 /// How much of an error the share could not start with is shown.
@@ -41,6 +42,9 @@ pub(crate) enum Share {
         /// Each guest's rights, for `/tma guests`.
         rights: Rights,
         events: mpsc::Sender<Event>,
+        /// What guests' prompts cost: counted, tokens and cost unknown,
+        /// since an ACP agent reports no usage tma reads.
+        ledger: Ledger,
         /// The host's copy of the share's room.
         room: Room,
     },
@@ -55,13 +59,16 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
     let open = proxy.with_share(|share| match share {
         Share::Open {
             events,
+            ledger,
             rights,
             room,
             ..
-        } => Some((events.clone(), rights.clone(), room.clone())),
+        } => Some((events.clone(), ledger.clone(), rights.clone(), room.clone())),
         _ => None,
     });
-    let Some((events, rights, room)) = open.filter(|_| !verb.is_empty() && verb != "status") else {
+    let Some((events, ledger, rights, room)) =
+        open.filter(|_| !verb.is_empty() && verb != "status")
+    else {
         return status(proxy);
     };
     let reply = match (verb, rest.as_slice()) {
@@ -78,7 +85,7 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
             // Rule patterns and guest names are untrusted (a guest may have
             // asked the host agent for a rule): fenced, so a client that
             // renders Markdown shows them as written, never as links.
-            .map(|list| fence(&rights::tools::describe_list(&list, &rights))),
+            .map(|list| fence(&rights::tools::describe_list(&list, &rights, Some(&ledger)))),
         ("kick", [name]) => guests::kick(&events, name).await,
         ("lock", []) => guests::lock(&events, true)
             .await
@@ -155,6 +162,7 @@ fn status(proxy: &Proxy) -> String {
             about,
             host_link,
             review_link,
+            ledger,
             ..
         } => {
             let mut text = format!("**tma**\n\n```text\n{}\n```\n\n{about}", banner.trim());
@@ -169,6 +177,9 @@ fn status(proxy: &Proxy) -> String {
                 let page = invite::host_page(&host::printable(link, ERROR_CHARS));
                 text.push_str(&format!("\n\n~~~text\n{}\n~~~", page.trim()));
             }
+            // Guest names in it are cleaned; escaped so none reads as
+            // Markdown.
+            text.push_str(&format!("\n\n{}", markdown_escaped(&ledger.report())));
             text
         },
         // The relay's words are untrusted: fenced, on one line.
