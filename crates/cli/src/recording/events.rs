@@ -6,7 +6,10 @@ use tma_protocol::{
     wire::{Outcome, PageCommand},
 };
 
-use crate::host::{REVIEW_LIMIT, printable, what};
+use crate::{
+    host::{REVIEW_LIMIT, printable, what},
+    surface::Asked,
+};
 
 /// A guest request, marked like the person's question when it looks like
 /// a prompt injection: whoever replays it later is warned too.
@@ -23,11 +26,28 @@ pub(crate) fn request(who: &str, request_id: u64, input: &Input) -> String {
 
 /// What came of request `request_id`, as the relay names it.
 pub(crate) fn outcome(request_id: u64, outcome: Outcome) -> String {
-    let outcome = serde_json::to_value(outcome)
+    format!("request {request_id}: {}", name(outcome))
+}
+
+/// The host's agent asked to forward a reviewer's note to itself: the
+/// question the person is asked, escaped and warned like it.
+pub(crate) fn forward(asked: &Asked) -> String {
+    let question = asked
+        .line()
+        .unwrap_or_else(|| format!("{} (too long to ask about whole)", asked.who));
+    format!("the agent asks to forward a review: {question}")
+}
+
+/// What came of a forward.
+pub(crate) fn forwarded(outcome: Outcome) -> String {
+    format!("forwarding the review: {}", name(outcome))
+}
+
+fn name(outcome: Outcome) -> String {
+    serde_json::to_value(outcome)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default();
-    format!("request {request_id}: {outcome}")
+        .unwrap_or_default()
 }
 
 /// The host page answered `question` (the line it showed). Whoever holds

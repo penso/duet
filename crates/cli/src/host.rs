@@ -12,7 +12,7 @@ use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Action, Decision, Input, Mode,
-    guest::{Guest, GuestStatus},
+    guest::{Guest, GuestStatus, Role},
     visibility::{self, Gate},
     wire::{
         Delivery, GuestChange, HOST_PATH, HostMessage, MAX_FRAME_BYTES, Outcome, PageCommand,
@@ -36,11 +36,17 @@ use crate::{
     guests::{self, Kicked},
     page::Page,
     recording::{Entry, Recorder, Store, events},
+    reviews::{self, ReviewLog},
     sink::Sink,
     surface::{Asked, Request, Supervisor, Surface},
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+mod record;
+
+use record::open_local;
+pub(crate) use record::{Closer, NOT_TOLD};
 
 /// How long guests stay in bypass mode once the supervisor picks it.
 pub(crate) const BYPASS_LEASE: Duration = Duration::from_secs(10 * 60);
@@ -80,8 +86,14 @@ impl Note {
 /// Things the local side and spawned tasks tell the link.
 pub(crate) enum Event {
     Output(Vec<u8>),
-    /// The whole conversation, for conversation shares.
-    Conversation(String),
+    /// The whole conversation, for conversation shares, and whether its
+    /// agent is done with its turn, when the source says.
+    Conversation {
+        text: String,
+        idle: Option<bool>,
+    },
+    /// The agent finished a turn some other way: it posted an update.
+    TurnEnded,
     Resize(TermSize),
     CycleMode,
     SetMode(Mode),
@@ -100,6 +112,14 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
+    /// Deliver a review note the host chose to forward, once the person
+    /// says yes: always asked.
+    Forward {
+        asked: Asked,
+        reply: oneshot::Sender<(Outcome, Delivery)>,
+    },
+    /// A line for the recording, from a task the link spawned.
+    Recorded(String),
     Stop,
 }
 
@@ -118,6 +138,11 @@ pub(crate) enum Via {
 pub(crate) struct Link {
     conn: Conn,
     pub(crate) join_link: String,
+    /// The reviewer link, when asked for: reviewers read and post reviews,
+    /// never type.
+    pub(crate) review_link: Option<String>,
+    /// What reviewers said.
+    pub(crate) reviews: ReviewLog,
     /// The private host page's link, from relays that serve one. A secret
     /// for the host only: never in the paste block, never logged.
     pub(crate) host_link: Option<String>,
@@ -137,27 +162,9 @@ pub(crate) struct Link {
     /// When the link must stop sending and finish, once its share ends:
     /// see [`Link::closer`].
     close_by: Option<oneshot::Receiver<Instant>>,
+    /// Whether the agent was done with its turn, as its source last said.
+    idle: Option<bool>,
 }
-
-/// Tells a running [`Link`] when to stop, however much is still queued.
-pub(crate) struct Closer(oneshot::Sender<Instant>);
-
-impl Closer {
-    /// Give the link until `within` from now: it stops sending then,
-    /// [`FINISH`] before `within` runs out, records the end, and
-    /// finishes its recording.
-    pub(crate) fn within(self, within: Duration) {
-        let _ = self.0.send(Instant::now() + within.saturating_sub(FINISH));
-    }
-}
-
-/// Time a link keeps, out of its last [`Closer::within`], to record the
-/// end and finish its recording.
-const FINISH: Duration = Duration::from_millis(500);
-
-/// What the recording says when the share ended with output still queued.
-const UNSENT: &str = "the share ended with output still queued for guests; it was neither \
-                      sent nor recorded";
 
 /// What a guest request handled in its own task needs from the link.
 #[derive(Clone)]
@@ -166,6 +173,13 @@ struct Route {
     events: mpsc::Sender<Event>,
     supervisor: Supervisor,
     kicked: Kicked,
+}
+
+/// What a share offers, besides its mode.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Offer {
+    /// Also a reviewer link.
+    pub(crate) reviewers: bool,
 }
 
 /// Open a session where guests can reach it. With `record`, a recording
@@ -178,6 +192,7 @@ pub(crate) async fn open(
     size: TermSize,
     label: &str,
     view: View,
+    offer: Offer,
     record: Option<Store>,
 ) -> anyhow::Result<Link> {
     let recorder = match &record {
@@ -189,8 +204,8 @@ pub(crate) async fn open(
         None => None,
     };
     let recording = recorder.as_ref().map(|recorder| recorder.path().to_owned());
-    let opened = open_session(via, mode, ttl, size, label, view, recorder.is_some()).await;
-    let (conn, join_link, host_link, page) = match opened {
+    let opened = open_session(via, mode, ttl, size, label, view, offer, recorder.is_some()).await;
+    let session = match opened {
         Ok(opened) => opened,
         Err(error) => {
             if let Some(recorder) = recorder {
@@ -209,14 +224,17 @@ pub(crate) async fn open(
         _ => Vec::new(),
     };
     Ok(Link {
-        conn,
-        join_link,
-        host_link,
-        page,
+        conn: session.conn,
+        join_link: session.join_link,
+        review_link: session.review_link,
+        reviews: ReviewLog::default(),
+        page: session.host_link.as_ref().map(|_| Page::new()),
+        host_link: session.host_link,
         audit: AuditLog::default(),
         mode,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
+        idle: None,
         recorder,
         recording,
         made_room,
@@ -224,14 +242,14 @@ pub(crate) async fn open(
     })
 }
 
-/// The connection to guests, the join link, and the host page's link and
-/// page when the relay serves one.
-type Session = (
-    Conn,
-    String,
-    Option<String>,
-    Option<(Page, mpsc::Receiver<HostMessage>)>,
-);
+/// An open session: the connection to guests and its links.
+struct Session {
+    conn: Conn,
+    join_link: String,
+    review_link: Option<String>,
+    /// The host page's, when the relay serves one.
+    host_link: Option<String>,
+}
 
 /// Open the session itself; see [`open`].
 async fn open_session(
@@ -241,10 +259,17 @@ async fn open_session(
     size: TermSize,
     label: &str,
     view: View,
+    offer: Offer,
     record: bool,
 ) -> anyhow::Result<Session> {
     let (relay, host_page) = match via {
         Via::Relay { url, host_page } => (url.trim_end_matches('/'), *host_page),
+        Via::Sheprd(_) if offer.reviewers => {
+            bail!(
+                "reviewer links need a tma relay for now: an end-to-end share has one secret, \
+                 and it lets a guest in"
+            )
+        },
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
             let opened = open_local(mode, ttl, size, label, view, record);
@@ -254,7 +279,12 @@ async fn open_session(
                 from_guests: opened.from_guests,
                 _hosted: hosted,
             };
-            return Ok((conn, invite.to_string(), None, None));
+            return Ok(Session {
+                conn,
+                join_link: invite.to_string(),
+                review_link: None,
+                host_link: None,
+            });
         },
     };
     let mut socket = connect(relay).await?;
@@ -265,13 +295,15 @@ async fn open_session(
         label: label.to_owned(),
         view,
         recorded: record,
+        reviewers: offer.reviewers,
         host_page,
     };
     send(&mut socket, &open).await?;
-    let (join_path, host_path) = match socket.next().await {
+    let (join_path, review_path, host_path) = match socket.next().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str(&text)? {
             RelayMessage::Opened {
                 join_path,
+                review_path,
                 host_path,
                 recorded,
                 ..
@@ -282,40 +314,23 @@ async fn open_session(
                     let _ = socket.close(None).await;
                     bail!(NOT_TOLD);
                 }
-                (join_path, host_path)
+                (join_path, review_path, host_path)
             },
             RelayMessage::Error { message } => bail!("relay refused the session: {message}"),
             other => bail!("unexpected first message from relay: {other:?}"),
         },
         other => bail!("relay closed before opening the session: {other:?}"),
     };
-    Ok((
-        Conn::Relay(Box::new(socket)),
-        format!("{relay}{join_path}"),
-        host_path.as_ref().map(|path| format!("{relay}{path}")),
-        host_path.map(|_| Page::new()),
-    ))
+    if offer.reviewers && review_path.is_none() {
+        bail!("the relay at {relay} predates reviewer links; update it, or share without one");
+    }
+    Ok(Session {
+        conn: Conn::Relay(Box::new(socket)),
+        join_link: format!("{relay}{join_path}"),
+        review_link: review_path.map(|path| format!("{relay}{path}")),
+        host_link: host_path.as_ref().map(|path| format!("{relay}{path}")),
+    })
 }
-
-/// A session served end to end, from this process: with `record`, it
-/// tells its guests so itself, as no relay confirms it on this path.
-fn open_local(
-    mode: Mode,
-    ttl: Duration,
-    size: TermSize,
-    label: &str,
-    view: View,
-    record: bool,
-) -> tma_relay::local::Opened {
-    let opened = tma_relay::local::open(mode, ttl, size, label, view);
-    opened.session.set_recorded(record);
-    opened
-}
-
-/// Why a recorded share did not open on an older relay.
-pub(crate) const NOT_TOLD: &str = "this relay cannot tell guests the share is recorded (it \
-     predates recording), so the share did not open: update the relay, or share without \
-     recording";
 
 /// Reach the relay. With nothing listening on a loopback relay address,
 /// start a relay there first: sharing on this machine needs no setup.
@@ -410,13 +425,6 @@ impl Link {
             .map(|(page, _)| Arc::new(page.clone()) as Arc<dyn Surface>)
     }
 
-    /// A handle to tell the link, once it runs, when it must be done.
-    pub(crate) fn closer(&mut self) -> Closer {
-        let (closer, close_by) = oneshot::channel();
-        self.close_by = Some(close_by);
-        Closer(closer)
-    }
-
     /// Serve the session until `Event::Stop`, the relay closes, or a revoke.
     pub(crate) async fn run(
         mut self,
@@ -425,35 +433,17 @@ impl Link {
         sink: Sink,
         supervisor: Supervisor,
     ) -> anyhow::Result<()> {
-        if !self.made_room.is_empty() {
-            supervisor.note(format!(
-                "removed {} old recording(s) to make room: {}",
-                self.made_room.len(),
-                std::mem::take(&mut self.made_room).join(", ")
-            ));
-        }
+        self.tell_made_room(&supervisor);
         let close_by = self.close_by.take();
         // Past the deadline, stop at once, mid-send included: an agent's
         // last burst can keep a throttled relay busy far longer.
         let served = tokio::select! {
             biased;
-            () = deadline(close_by) => None,
+            () = record::deadline(close_by) => None,
             served = self.serve(&mut events, &events_tx, &sink, &supervisor) => Some(served),
         };
-        let why = match &served {
-            None => Some(UNSENT.to_owned()),
-            Some(Err(error)) => Some(printable(&format!("the share failed: {error:#}"), 200)),
-            Some(Ok(())) => None,
-        };
-        if let Some(why) = why {
-            self.record(Entry::Event(&why), &supervisor).await;
-        }
         // However the share ended, the recording keeps its tail.
-        self.record(Entry::Event("the share ended"), &supervisor)
-            .await;
-        if let Some(recorder) = self.recorder.as_mut() {
-            recorder.finish().await;
-        }
+        self.finish_recording(served.as_ref(), &supervisor).await;
         self.conn.close().await;
         served.unwrap_or(Ok(()))
     }
@@ -469,7 +459,7 @@ impl Link {
             tokio::select! {
                 event = events.recv() => {
                     let Some(event) = event else { break };
-                    if !self.on_event(event, events_tx, supervisor).await? {
+                    if !self.on_event(event, events_tx, sink, supervisor).await? {
                         break;
                     }
                 },
@@ -489,24 +479,6 @@ impl Link {
         Ok(())
     }
 
-    /// Record `entry` when recording. A recording that stops says so to
-    /// the supervisor; the share goes on.
-    async fn record(&mut self, entry: Entry<'_>, supervisor: &Supervisor) {
-        let Some(recorder) = self.recorder.as_mut() else {
-            return;
-        };
-        if let Some(note) = recorder.write(entry).await {
-            supervisor.note(note);
-        }
-    }
-
-    /// Tell the supervisor, and record it.
-    async fn note(&mut self, text: impl Into<String>, supervisor: &Supervisor) {
-        let text = text.into();
-        self.record(Entry::Event(&text), supervisor).await;
-        supervisor.note(text);
-    }
-
     async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
         self.mode = mode;
         self.conn.send(&HostMessage::SetMode { mode }).await?;
@@ -520,6 +492,7 @@ impl Link {
         &mut self,
         event: Event,
         events_tx: &mpsc::Sender<Event>,
+        sink: &Sink,
         supervisor: &Supervisor,
     ) -> anyhow::Result<bool> {
         match event {
@@ -527,9 +500,31 @@ impl Link {
                 self.record(Entry::Output(&bytes), supervisor).await;
                 self.conn.output(bytes).await?;
             },
-            Event::Conversation(text) => {
+            Event::Conversation { text, idle } => {
                 self.record(Entry::Conversation(&text), supervisor).await;
                 self.conn.send(&HostMessage::Conversation { text }).await?;
+                if turn_ended(self.idle, idle) {
+                    self.conn.send(&HostMessage::TurnEnded).await?;
+                }
+                self.idle = idle.or(self.idle);
+            },
+            Event::TurnEnded => self.conn.send(&HostMessage::TurnEnded).await?,
+            Event::Recorded(text) => self.record(Entry::Event(&text), supervisor).await,
+            Event::Forward { asked, reply } => {
+                let forwarding = events::forward(&asked);
+                self.record(Entry::Event(&forwarding), supervisor).await;
+                let (sink, supervisor) = (sink.clone(), supervisor.clone());
+                let events_tx = events_tx.clone();
+                tokio::spawn(async move {
+                    let (outcome, delivery, answer) =
+                        reviews::forward(&sink, &supervisor, &asked).await;
+                    let _ = reply.send((outcome, delivery));
+                    let forwarded = events::forwarded(outcome);
+                    let _ = events_tx.send(Event::Recorded(forwarded)).await;
+                    if answer == Answer::Revoke {
+                        let _ = events_tx.send(Event::Stop).await;
+                    }
+                });
             },
             Event::Resize(size) => {
                 self.record(Entry::Resize(size), supervisor).await;
@@ -613,7 +608,7 @@ impl Link {
                 let action = Action::SendInput {
                     input: input.clone(),
                 };
-                let decision = self.mode.decide(&action);
+                let decision = self.mode.decide_as(role_of(guest.as_ref()), &action);
                 if decision == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed, supervisor).await;
                 }
@@ -635,6 +630,10 @@ impl Link {
                     guests::who(guest.as_ref())
                 );
                 self.record(Entry::Event(&asks), supervisor).await;
+                let asked = Action::RequestMode { mode };
+                if self.mode.decide_as(role_of(guest.as_ref()), &asked) == Decision::Deny {
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
+                }
                 if mode <= self.mode {
                     return self.done(request_id, Outcome::Done, supervisor).await;
                 }
@@ -664,6 +663,15 @@ impl Link {
                 let who = guests::who(guest.as_ref());
                 self.note(format!("{who} says: {}", printable(&text, 200)), supervisor)
                     .await;
+            },
+            RelayMessage::Review { review, guest } => {
+                // Only a share that asked for reviewers takes their notes.
+                if self.review_link.is_none() {
+                    tracing::debug!("review note on a share without reviewers, dropped");
+                } else if let Some(line) = self.reviews.push(guest.as_ref(), review) {
+                    // Shown to the person, so part of the audit trail.
+                    self.note(line, supervisor).await;
+                }
             },
             RelayMessage::GuestChanged { guest, change } => {
                 let who = guests::who(Some(&guest));
@@ -731,7 +739,7 @@ impl Link {
                     PageCommand::Lock { locked } => Event::Lock(locked),
                 };
                 // Stop is not among them, so the share goes on.
-                self.on_event(event, events_tx, supervisor).await?;
+                self.on_event(event, events_tx, sink, supervisor).await?;
             },
             RelayMessage::PageCommand { .. } | RelayMessage::Opened { .. } => {},
         }
@@ -755,25 +763,15 @@ impl Link {
     }
 }
 
-impl Link {
-    async fn record_outcome(&mut self, request_id: u64, outcome: Outcome, supervisor: &Supervisor) {
-        if self.recorder.is_none() {
-            return;
-        }
-        let text = events::outcome(request_id, outcome);
-        self.record(Entry::Event(&text), supervisor).await;
-    }
+/// A turn ends when the agent goes from working to done: being done from
+/// the start, or a source that does not say, is no turn.
+fn turn_ended(before: Option<bool>, now: Option<bool>) -> bool {
+    before == Some(false) && now == Some(true)
 }
 
-/// When `close_by` says, else never.
-async fn deadline(close_by: Option<oneshot::Receiver<Instant>>) {
-    match close_by {
-        Some(close_by) => match close_by.await {
-            Ok(at) => tokio::time::sleep_until(at).await,
-            Err(_) => std::future::pending().await,
-        },
-        None => std::future::pending().await,
-    }
+/// What a guest joined as; a relay that predates roles has only guests.
+fn role_of(guest: Option<&Guest>) -> Role {
+    guest.map_or(Role::Guest, |guest| guest.role)
 }
 
 /// Why the host page's request for bypass did nothing.

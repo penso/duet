@@ -12,6 +12,33 @@ pub const MAX_NAME_BYTES: usize = 32;
 /// Shown when a guest gives no usable name.
 pub const UNNAMED: &str = "guest";
 
+/// What a guest joined as. Picked by the link it used, never by the guest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Reads, and sends input as the share's mode allows.
+    #[default]
+    Guest,
+    /// Reads and posts review notes; never sends input or asks for a mode,
+    /// whatever the mode.
+    Reviewer,
+}
+
+impl Role {
+    #[must_use]
+    pub fn is_guest(&self) -> bool {
+        *self == Self::Guest
+    }
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Guest => "guest",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
 /// A guest as the host sees it on each request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Guest {
@@ -22,6 +49,9 @@ pub struct Guest {
     /// The MCP client the guest connected with, such as `claude-code`.
     #[serde(default)]
     pub client: String,
+    /// Absent from relays that predate roles, and left out for guests.
+    #[serde(default, skip_serializing_if = "Role::is_guest")]
+    pub role: Role,
 }
 
 /// A guest in the host's guest list.
@@ -43,6 +73,7 @@ impl Guest {
             id: clean_name(&self.id),
             name: clean_guest_name(&self.name),
             client: clean_guest_name(&self.client),
+            role: self.role,
         }
     }
 }
@@ -118,6 +149,7 @@ mod tests {
             id: "g1".into(),
             name: "g2".into(),
             client: "g3".into(),
+            role: Role::Guest,
         };
         let cleaned = relayed.cleaned();
         assert_eq!(cleaned.id, "g1", "ids themselves are kept");
@@ -128,18 +160,32 @@ mod tests {
     }
 
     #[test]
+    fn guests_from_older_relays_are_plain_guests() -> Result<(), serde_json::Error> {
+        let old: Guest = serde_json::from_str(r#"{"id":"g1","name":"Alex","client":"codex"}"#)?;
+        assert_eq!(old.role, Role::Guest);
+        let json = serde_json::to_string(&old)?;
+        assert!(
+            !json.contains("role"),
+            "older hosts see what they know: {json}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn status_flattens_the_guest() -> Result<(), serde_json::Error> {
         let status = GuestStatus {
             guest: Guest {
                 id: "g1".into(),
                 name: "Alex".into(),
                 client: "codex".into(),
+                role: Role::Reviewer,
             },
             joined_secs: 5,
             idle_secs: 1,
         };
         let json = serde_json::to_value(&status)?;
         assert_eq!(json["name"], "Alex");
+        assert_eq!(json["role"], "reviewer");
         assert_eq!(serde_json::from_value::<GuestStatus>(json)?, status);
         Ok(())
     }

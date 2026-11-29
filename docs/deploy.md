@@ -106,7 +106,7 @@ new guest's `initialize` with a JSON-RPC error instead.
 | `--max-sessions-per-ip` | `TMA_MAX_SESSIONS_PER_IP` | 10 | live sessions per address |
 | `--sessions-per-minute` | `TMA_SESSIONS_PER_MINUTE` | 20 | sessions an address opens per minute |
 | `--guest-calls-per-minute` | `TMA_GUEST_CALLS_PER_MINUTE` | 600 | guest requests per address per minute |
-| `--max-guests` | `TMA_MAX_GUESTS` | 16 | guests connected to a session |
+| `--max-guests` | `TMA_MAX_GUESTS` | 16 | guests connected to a session; reviewers have 4 more slots of their own |
 | `--max-body-bytes` | `TMA_MAX_BODY_BYTES` | 65536 | size of a guest request (`413` beyond) |
 | `--host-bytes-per-sec` | `TMA_HOST_BYTES_PER_SEC` | 262144 | host output per session, 4 s of burst |
 | `--idle-timeout-minutes` | `TMA_IDLE_TIMEOUT_MINUTES` | 30 | quiet time before a session ends |

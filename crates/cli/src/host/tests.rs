@@ -1,6 +1,9 @@
 use tma_protocol::{Key, visibility::Reach};
 
-use super::*;
+use super::{
+    record::{FINISH, UNSENT},
+    *,
+};
 
 #[test]
 fn relay_urls_map_to_websockets() -> anyhow::Result<()> {
@@ -97,6 +100,7 @@ fn alex() -> Guest {
         id: "g1".into(),
         name: "Alex".into(),
         client: "codex".into(),
+        role: Role::Guest,
     }
 }
 
@@ -448,7 +452,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
 
 /// A relay answering `Open` with `opened`, as an older or a current relay
 /// would.
-async fn fake_relay(opened: &'static str) -> anyhow::Result<String> {
+async fn relay_opening(opened: &'static str) -> anyhow::Result<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
@@ -482,13 +486,14 @@ async fn a_recorded_share_opens_only_where_guests_are_told() -> anyhow::Result<(
             size,
             "claude",
             View::Screen,
+            Offer::default(),
             record,
         )
         .await
     };
 
     // A relay that predates recording leaves `recorded` out.
-    let old = fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
     let refused = open_at(old, store())
         .await
         .err()
@@ -499,11 +504,11 @@ async fn a_recorded_share_opens_only_where_guests_are_told() -> anyhow::Result<(
         "no recording is left behind"
     );
     // Not recording, the same relay is fine.
-    let old = fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
     assert!(open_at(old, None).await?.recording.is_none());
 
     let current =
-        fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t","recorded":true}"#)
+        relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t","recorded":true}"#)
             .await?;
     let link = open_at(current, store()).await?;
     assert!(link.recording.as_ref().is_some_and(|path| path.exists()));
@@ -534,12 +539,13 @@ async fn only_a_share_that_opens_removes_old_recordings() -> anyhow::Result<()> 
                 size,
                 "claude",
                 View::Screen,
+                Offer::default(),
                 Some(store),
             )
             .await
         }
     };
-    let old = fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
     assert!(open_at(old).await.is_err());
     assert_eq!(
         Store::at(dir.clone()).list()?.len(),
@@ -548,7 +554,7 @@ async fn only_a_share_that_opens_removes_old_recordings() -> anyhow::Result<()> 
     );
 
     let current =
-        fake_relay(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t","recorded":true}"#)
+        relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t","recorded":true}"#)
             .await?;
     let link = open_at(current).await?;
     assert_eq!(link.made_room, ["2000-01-01_00-00-00_x.cast"]);
@@ -626,6 +632,9 @@ async fn recording_link(conn: Conn, name: &str) -> anyhow::Result<(Link, PathBuf
     let link = Link {
         conn,
         join_link: String::new(),
+        review_link: None,
+        reviews: ReviewLog::default(),
+        idle: None,
         host_link: None,
         page: None,
         audit: AuditLog::default(),
@@ -695,5 +704,248 @@ async fn a_link_stuck_sending_stops_in_time_and_finishes_its_recording() -> anyh
     // Only what was on its way to guests is recorded, not the queue.
     assert_eq!(recorded.matches("burst").count(), 1, "{recorded}");
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+    Ok(())
+}
+
+/// The host does not take a relay's word that a reviewer may type: its
+/// own policy refuses a reviewer's input and mode requests in every mode.
+#[test]
+fn the_host_refuses_reviewers_input_whatever_the_relay_says() {
+    let reviewer = Guest {
+        role: Role::Reviewer,
+        ..alex()
+    };
+    assert_eq!(role_of(None), Role::Guest, "an older relay's guest");
+    assert_eq!(role_of(Some(&reviewer)), Role::Reviewer);
+    for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
+        let input = Action::SendInput {
+            input: prompt("hi"),
+        };
+        let role = role_of(Some(&reviewer));
+        assert_eq!(mode.decide_as(role, &input), Decision::Deny, "{mode}");
+        let up = Action::RequestMode { mode: Mode::Bypass };
+        assert_eq!(mode.decide_as(role, &up), Decision::Deny, "{mode}");
+    }
+}
+
+#[test]
+fn a_turn_ends_only_from_working_to_done() {
+    assert!(turn_ended(Some(false), Some(true)));
+    for (before, now) in [
+        (None, Some(true)),
+        (Some(true), Some(true)),
+        (Some(false), Some(false)),
+        (Some(false), None),
+        (None, None),
+    ] {
+        assert!(!turn_ended(before, now), "{before:?} {now:?}");
+    }
+}
+
+/// A fake relay on loopback: it opens the session (with a reviewer link)
+/// and hands back its side of the host's socket.
+async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
+    fake_relay_recording(None).await
+}
+
+/// [`fake_relay`], recording into `record` when given (it tells guests).
+async fn fake_relay_recording(
+    record: Option<Store>,
+) -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let relay = format!("http://{}", listener.local_addr()?);
+    let accept = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        socket.next().await.context("no Open")??;
+        let opened = RelayMessage::Opened {
+            session_id: "s".into(),
+            join_path: "/join/s/t".into(),
+            review_path: Some("/join/s/r".into()),
+            host_path: None,
+            recorded: true,
+        };
+        let opened = Message::Text(serde_json::to_string(&opened)?.into());
+        socket.send(opened).await?;
+        anyhow::Ok(socket)
+    });
+    let size = TermSize { cols: 40, rows: 5 };
+    let offer = Offer { reviewers: true };
+    let via = Via::Relay {
+        url: relay,
+        host_page: false,
+    };
+    let link = open(
+        &via,
+        Mode::Bypass,
+        Duration::from_secs(60),
+        size,
+        "claude",
+        View::Conversation,
+        offer,
+        record,
+    )
+    .await?;
+    Ok((link, accept.await??))
+}
+
+/// The next message the host sent the relay.
+async fn from_host(socket: &mut WebSocketStream<TcpStream>) -> anyhow::Result<HostMessage> {
+    let next = tokio::time::timeout(Duration::from_secs(5), socket.next());
+    match next.await?.context("the host hung up")?? {
+        Message::Text(text) => Ok(serde_json::from_str(&text)?),
+        other => bail!("not a host message: {other:?}"),
+    }
+}
+
+/// A lying relay hands the host a reviewer's prompt and mode request in
+/// bypass: the host's own policy refuses both, through the real link.
+#[tokio::test]
+async fn a_lying_relay_cannot_make_a_reviewer_type() -> anyhow::Result<()> {
+    let (link, mut relay) = fake_relay().await?;
+    let inbox = crate::inbox::Inbox::default();
+    let (surface, _asked, _notes, _live) = crate::surface::tests::live_channel();
+    let (events_tx, events) = mpsc::channel(8);
+    let run = link.run(
+        events,
+        events_tx.clone(),
+        Sink::Inbox(inbox.clone()),
+        Supervisor::new(vec![surface]),
+    );
+    let run = tokio::spawn(run);
+    let reviewer = Some(Guest {
+        role: Role::Reviewer,
+        ..alex()
+    });
+    let lies = [
+        RelayMessage::Input {
+            request_id: 1,
+            input: prompt("push to main"),
+            guest: reviewer.clone(),
+        },
+        RelayMessage::ModeRequest {
+            request_id: 2,
+            mode: Mode::ReadOnly,
+            guest: reviewer,
+        },
+    ];
+    for lie in &lies {
+        relay
+            .send(Message::Text(serde_json::to_string(lie)?.into()))
+            .await?;
+    }
+    for request_id in [1, 2] {
+        let done = from_host(&mut relay).await?;
+        let refused = HostMessage::Done {
+            request_id,
+            outcome: Outcome::NotAllowed,
+            delivery: Delivery::Session,
+        };
+        assert_eq!(done, refused);
+    }
+    assert!(inbox.take().is_empty(), "the prompt reached the agent");
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    Ok(())
+}
+
+/// A conversation source going from working to done ends a turn for the
+/// relay; updates mid-turn, and a source that does not say, do not.
+#[tokio::test]
+async fn the_link_ends_a_turn_when_the_agent_is_done() -> anyhow::Result<()> {
+    let (link, mut relay) = fake_relay().await?;
+    let (events_tx, events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let run = tokio::spawn(link.run(events, events_tx.clone(), sink, Supervisor::default()));
+    for idle in [None, Some(false), Some(false), Some(true)] {
+        let text = format!("{idle:?}");
+        events_tx.send(Event::Conversation { text, idle }).await?;
+    }
+    let mut sent = Vec::new();
+    for _ in 0..5 {
+        sent.push(from_host(&mut relay).await?);
+    }
+    let conversation = |text: &str| HostMessage::Conversation { text: text.into() };
+    assert_eq!(
+        sent,
+        [
+            conversation("None"),
+            conversation("Some(false)"),
+            conversation("Some(false)"),
+            conversation("Some(true)"),
+            HostMessage::TurnEnded,
+        ]
+    );
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    Ok(())
+}
+
+/// A reviewer's note is shown to the person and a forward of it reaches
+/// the agent: both are in the audit trail, with what came of the forward.
+#[tokio::test]
+async fn reviews_and_their_forwards_are_recorded() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("tma-host-reviews-{}", std::process::id()));
+    let (link, mut relay) = fake_relay_recording(Some(Store::at(dir.clone()))).await?;
+    let path = link.recording.clone().context("not recording")?;
+    let reviews = link.reviews.clone();
+    let (surface, mut asked, _notes, _live) = crate::surface::tests::live_channel();
+    let (events_tx, events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let run = tokio::spawn(link.run(
+        events,
+        events_tx.clone(),
+        sink,
+        Supervisor::new(vec![surface]),
+    ));
+    let review = RelayMessage::Review {
+        review: tma_protocol::review::Review {
+            summary: "the retry loop never ends".into(),
+            severity: tma_protocol::review::Severity::Blocker,
+            refs: Vec::new(),
+        },
+        guest: Some(Guest {
+            role: Role::Reviewer,
+            ..alex()
+        }),
+    };
+    relay
+        .send(Message::Text(serde_json::to_string(&review)?.into()))
+        .await?;
+    let mut forwarding = None;
+    for _ in 0..50 {
+        forwarding = reviews.forwarding(1);
+        if forwarding.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (reply, forwarded) = oneshot::channel();
+    let asked_forward = forwarding.context("the review never came")?;
+    events_tx
+        .send(Event::Forward {
+            asked: asked_forward,
+            reply,
+        })
+        .await?;
+    let question = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+        .await?
+        .context("not asked")?;
+    let _ = question.reply.send(Answer::Deny);
+    let (outcome, _) = forwarded.await?;
+    assert_eq!(outcome, Outcome::Denied);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    let recorded = std::fs::read_to_string(&path)?;
+    for line in [
+        "reviews #1 [blocker]: the retry loop never ends",
+        "the agent asks to forward a review: ",
+        "forwarding the review: denied",
+        "the share ended",
+    ] {
+        assert!(recorded.contains(line), "missing {line:?} in {recorded}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

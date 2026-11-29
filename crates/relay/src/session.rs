@@ -54,6 +54,8 @@ pub(crate) struct Session {
     pub(crate) mode: Mode,
     pub(crate) expires_at: Instant,
     pub(crate) guest_token: TokenHash,
+    /// The reviewer link's token, when the host asked for one.
+    pub(crate) review_token: Option<TokenHash>,
     pub(crate) view: View,
     /// The host said it records the session; guests are told.
     pub(crate) recorded: bool,
@@ -93,6 +95,7 @@ impl Session {
             mode,
             expires_at: Instant::now() + ttl.min(MAX_TTL),
             guest_token,
+            review_token: None,
             view,
             recorded: false,
             conversation: String::new(),
@@ -175,6 +178,7 @@ impl Session {
                 self.set_conversation(text);
                 self.changes.bump(Change::Conversation);
             },
+            HostMessage::TurnEnded => self.changes.bump(Change::TurnEnded),
             HostMessage::Done {
                 request_id,
                 outcome,
@@ -295,6 +299,25 @@ mod tests {
         assert_eq!((rows.get(), cols.get()), (MAX_ROWS, MAX_COLS));
         let (rows, cols) = dims(TermSize { cols: 0, rows: 0 });
         assert_eq!((rows.get(), cols.get()), (1, 1));
+    }
+
+    #[test]
+    fn the_host_says_when_a_turn_ends() {
+        let (to_host, _from_guests) = mpsc::channel(1);
+        let size = TermSize { cols: 20, rows: 4 };
+        let mut session = Session::new(
+            "claude".into(),
+            Mode::ReadOnly,
+            Duration::from_secs(60),
+            size,
+            View::Conversation,
+            TokenHash::of("t"),
+            to_host,
+        );
+        session.apply(HostMessage::Conversation { text: "hi".into() });
+        assert_eq!(session.changes.turns(), 0, "an update is no turn");
+        session.apply(HostMessage::TurnEnded);
+        assert_eq!(session.changes.turns(), 1);
     }
 
     #[test]

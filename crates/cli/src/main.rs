@@ -26,6 +26,7 @@ mod pane;
 mod pi;
 mod recording;
 mod relay;
+mod reviews;
 mod share;
 mod sheprd;
 mod sink;
@@ -117,6 +118,10 @@ enum Command {
         /// what they do. Guests are told. See `tma recordings`.
         #[arg(long)]
         record: bool,
+        /// Also print a reviewer link: a guest joining through it reads and
+        /// posts review notes, and never types.
+        #[arg(long)]
+        reviewer: bool,
         #[command(flatten)]
         route: Route,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
@@ -183,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
             mode,
             ttl_minutes,
             record,
+            reviewer,
             route,
             agent,
         } => {
@@ -192,6 +198,7 @@ async fn main() -> anyhow::Result<()> {
                 mode,
                 ttl,
                 record,
+                reviewer,
                 agent,
             })
             .await?;

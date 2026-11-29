@@ -5,7 +5,11 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use tma_protocol::wire::{MCP_SUFFIX, join_path};
+use tma_protocol::{
+    guest::Role,
+    review::REVIEWER_PROMPT,
+    wire::{MCP_SUFFIX, join_path},
+};
 
 use crate::{
     AppState,
@@ -18,7 +22,7 @@ pub(crate) async fn page(
     Path((session_id, token)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let session = authenticate(&state, &session_id, &token)?;
+    let (session, role) = authenticate(&state, &session_id, &token)?;
     let base = base_url(state.config.public_url.as_deref(), &headers);
     let join_url = format!("{base}{}", join_path(&session_id, &token));
     let mcp_url = format!("{join_url}{MCP_SUFFIX}");
@@ -27,7 +31,7 @@ pub(crate) async fn page(
     if web::wants_html(&headers) {
         return Ok(web::viewer_page(
             &summary,
-            &instructions(&summary, &join_url, &mcp_url),
+            &instructions(&summary, role, &join_url, &mcp_url),
         ));
     }
     if summary.locked {
@@ -37,7 +41,7 @@ pub(crate) async fn page(
         );
         return Ok((StatusCode::FORBIDDEN, headers_for_page(), body).into_response());
     }
-    let body = instructions(&summary, &join_url, &mcp_url);
+    let body = instructions(&summary, role, &join_url, &mcp_url);
     Ok((headers_for_page(), body).into_response())
 }
 
@@ -60,20 +64,29 @@ fn base_url(public_url: Option<&str>, headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-fn instructions(summary: &Summary, join_url: &str, mcp_url: &str) -> String {
+fn instructions(summary: &Summary, role: Role, join_url: &str, mcp_url: &str) -> String {
     let minutes = summary.expires_in.as_secs().div_ceil(60);
-    let mode = match summary.mode {
-        tma_protocol::Mode::ReadOnly => "read-only: you can watch, not type",
-        tma_protocol::Mode::Ask => "ask: you can type, the host approves every input",
-        tma_protocol::Mode::Auto => "auto: you can type prompts, the host approves critical input",
-        tma_protocol::Mode::Bypass => "bypass: you can type freely",
+    let mode = match (role, summary.mode) {
+        (Role::Reviewer, _) => "reviewer: you can read and post review notes, never type",
+        (Role::Guest, tma_protocol::Mode::ReadOnly) => "read-only: you can watch, not type",
+        (Role::Guest, tma_protocol::Mode::Ask) => {
+            "ask: you can type, the host approves every input"
+        },
+        (Role::Guest, tma_protocol::Mode::Auto) => {
+            "auto: you can type prompts, the host approves critical input"
+        },
+        (Role::Guest, tma_protocol::Mode::Bypass) => "bypass: you can type freely",
+    };
+    let reviewing = match role {
+        Role::Reviewer => format!("\n## Your role: reviewer\n\n{REVIEWER_PROMPT}\n"),
+        Role::Guest => String::new(),
     };
     format!(
         "# tma invite: shared `{label}` session
 
 Someone shared a live terminal session running `{label}` with you through
 tma. Mode: {mode}. The link expires in about {minutes} minutes.{recorded}
-
+{reviewing}
 ## For agents
 
 Connect to the session's MCP server (Streamable HTTP, no extra auth header;

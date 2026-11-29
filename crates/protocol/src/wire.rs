@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Input, Mode,
     guest::{Guest, GuestStatus},
+    review::Review,
 };
 
 /// Path of the host WebSocket on a relay.
@@ -53,6 +54,11 @@ pub enum HostMessage {
         /// out when false, so older relays read the message as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         recorded: bool,
+        /// Also mint a reviewer link: guests joining through it read and
+        /// post reviews, never type. Older relays ignore it, and answer
+        /// [`RelayMessage::Opened`] without a `review_path`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reviewers: bool,
         /// Ask for a private host page (see [`RelayMessage::Opened`]).
         /// Absent from older hosts, which get none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -65,6 +71,9 @@ pub enum HostMessage {
     Conversation {
         text: String,
     },
+    /// The host's agent finished a turn: it went from working to idle, or
+    /// posted an update. Older relays ignore it as an unknown message.
+    TurnEnded,
     /// The supervisor changed the guests' mode.
     SetMode {
         mode: Mode,
@@ -181,6 +190,10 @@ pub enum RelayMessage {
         /// asked to record then refuses to open.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         recorded: bool,
+        /// Path of the reviewer link, when the host asked for one. A
+        /// secret like `join_path`, but it never lets anyone type.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_path: Option<String>,
         /// Path of the private host page, when the host asked for one: it
         /// embeds a host token, separate from the guest token, that shows
         /// and answers guest requests. Never give it to guests.
@@ -209,6 +222,14 @@ pub enum RelayMessage {
     /// A side message from a guest to the supervisor.
     GuestNote {
         text: String,
+        #[serde(default)]
+        guest: Option<Guest>,
+    },
+    /// A reviewer's note: untrusted text for the supervisor, never typed.
+    /// Hosts that predate it ignore it; relays send it only to hosts that
+    /// asked for reviewers.
+    Review {
+        review: Review,
         #[serde(default)]
         guest: Option<Guest>,
     },
@@ -303,6 +324,7 @@ pub enum GuestTool {
     RequestMode,
     SendMessage,
     SetName,
+    PostReview,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +393,7 @@ mod tests {
             label: "claude".into(),
             view: View::Conversation,
             recorded: false,
+            reviewers: false,
             host_page: false,
         };
         let json = serde_json::to_string(&open)?;
@@ -381,6 +404,10 @@ mod tests {
         assert!(json.contains("\"type\":\"open\""));
         assert!(json.contains("\"mode\":\"auto\""));
         assert!(!json.contains("recorded"), "left out when false: {json}");
+        assert!(
+            !json.contains("reviewers"),
+            "older relays see what they know"
+        );
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, open);
         let recorded = HostMessage::Open {
             mode: Mode::Auto,
@@ -389,6 +416,7 @@ mod tests {
             label: "claude".into(),
             view: View::Screen,
             recorded: true,
+            reviewers: false,
             host_page: false,
         };
         let json = serde_json::to_string(&recorded)?;
@@ -415,6 +443,7 @@ mod tests {
             RelayMessage::Opened {
                 session_id: "s".into(),
                 join_path: "/j/s/t".into(),
+                review_path: None,
                 host_path: None,
                 recorded: false,
             }
@@ -444,6 +473,28 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_fields_are_optional_both_ways() -> Result<(), serde_json::Error> {
+        let old = r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#;
+        let RelayMessage::Opened { review_path, .. } = serde_json::from_str(old)? else {
+            return Err(serde::de::Error::custom("not opened"));
+        };
+        assert_eq!(review_path, None);
+        assert_eq!(
+            serde_json::to_string(&HostMessage::TurnEnded)?,
+            r#"{"type":"turn_ended"}"#
+        );
+        let open = r#"{"type":"open","mode":"ask","ttl_secs":60,"size":{"cols":80,"rows":24},"label":"x","reviewers":true}"#;
+        assert!(matches!(
+            serde_json::from_str::<HostMessage>(open)?,
+            HostMessage::Open {
+                reviewers: true,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn audit_entries_round_trip() -> Result<(), serde_json::Error> {
         let audit = RelayMessage::Audit {
             entry: AuditEntry {
@@ -453,6 +504,7 @@ mod tests {
                     id: "g1".into(),
                     name: "Alex".into(),
                     client: "claude-code".into(),
+                    role: crate::guest::Role::Guest,
                 }),
                 from: "203.0.113.7".into(),
                 event: AuditEvent::Call {
