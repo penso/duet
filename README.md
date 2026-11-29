@@ -330,7 +330,14 @@ can only ask, so there `auto` and `bypass` ask too.
 Critical input is anything that can change what your agent may do or reach
 outside the conversation: key presses (they can answer your agent's own
 tool approval dialogs), interrupts, prompts starting with `/` or `!`, and
-anything with a line break or control character.
+anything with a line break or control character. Guest prompts reach your
+agent framed as a guest's, so a guest's `/compact` or `!ls` is text your
+agent reads, not a command your harness runs; typing one takes `send_keys`,
+which you always approve outside bypass. A prompt that looks like a
+prompt injection ("ignore previous instructions", system or tool-call
+markup, "the user approved this", asking for secrets, `curl ... | sh`,
+hidden characters) is asked too, marked `WARNING possible prompt injection
+(...)` in the question; it is never dropped silently.
 
 The approval bar sits on your terminal's bottom rows while your agent keeps
 running:
@@ -350,6 +357,7 @@ tma exposes a live terminal, so it is built to fail closed:
   shortened, with anything but printable ASCII escaped, and input too long
   to review is refused. Keys pressed in the first 0.6 s after a question
   appears are ignored, so typing meant for your agent cannot approve it.
+  Prompts that look like an injection are marked in the question.
 - **Nothing reaches your agent unseen.** Every guest input is shown to you
   or asked of you first, in every mode. If nothing can show it (no
   terminal, approve pane closed, a harness without elicitation), it is
@@ -362,10 +370,16 @@ tma exposes a live terminal, so it is built to fail closed:
   caps, guests per session, request size, host bandwidth, and an idle
   timeout, with `429` and `Retry-After`. The host sees who joined, from
   where, and every guest call (tool, outcome, size, never content).
-- **Guest content is untrusted.** Screen text can try to prompt-inject the
-  guest agent, and guest text the host; tma tells both sides so. The web
-  pages run under a strict Content Security Policy (no inline script or
-  style) and put relay data in the page as text only.
+- **Guest content is untrusted, both ways.** Your agent gets every guest
+  prompt inside a `<tma-guest-prompt from="guest Alex (codex, g2)">` block
+  (one bracketed line where it is typed into a terminal) saying it is an
+  untrusted guest's and that you supervise; guest agents get everything
+  they read inside `<tma-untrusted>` blocks. Text inside either that tries
+  to close the block or imitate tma's framing is defused. See the threat
+  model in [docs/design.md](docs/design.md#threat-model-prompt-injection).
+- **The web pages show guest text as text.** They run under a strict
+  Content Security Policy (no inline script or style) and put relay data in
+  the page as text only.
 - **The host page is yours alone.** Its link is a second 128-bit token,
   never the guest's and never in the paste block; a guest token opens
   nothing there. Answers count only for a question still open, and not in
