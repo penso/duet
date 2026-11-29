@@ -66,6 +66,14 @@ fn key(guest: Option<&Guest>) -> &str {
 }
 
 impl State {
+    /// What is left of one guest's budget, in words; empty with no limits.
+    fn remaining(&self, id: &str, now: Instant) -> String {
+        self.usage.get(id).map_or_else(
+            || Usage::default().remaining(&self.budget, now),
+            |usage| usage.remaining(&self.budget, now),
+        )
+    }
+
     /// The guest's count: its own, or the anonymous one once
     /// [`MAX_COUNTED`] guests are counted.
     fn usage(&mut self, guest: Option<&Guest>) -> (&mut Usage, Budget) {
@@ -227,15 +235,22 @@ impl Rights {
             },
             None => format!("mode {share} (the share's)"),
         };
-        let usage = state.usage.get(id);
-        let remaining = usage.map_or_else(
-            || Usage::default().remaining(&state.budget, now),
-            |usage| usage.remaining(&state.budget, now),
-        );
+        let remaining = state.remaining(id, now);
         if remaining.is_empty() {
             mode
         } else {
             format!("{mode}; {remaining}")
+        }
+    }
+
+    /// A reviewer's row: it never types, so it has no mode to show, only
+    /// what is left of its budget (its notes count against the rate).
+    pub(crate) fn describe_reviewer(&self, id: &str, now: Instant) -> String {
+        let remaining = self.lock().remaining(id, now);
+        if remaining.is_empty() {
+            "a reviewer: never types".into()
+        } else {
+            format!("a reviewer: never types; {remaining}")
         }
     }
 
@@ -287,6 +302,7 @@ mod tests {
             id: id.into(),
             name: "Alex".into(),
             client: "codex".into(),
+            role: tma_protocol::guest::Role::Guest,
         }
     }
 

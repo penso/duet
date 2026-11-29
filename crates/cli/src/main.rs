@@ -25,6 +25,7 @@ mod page;
 mod pane;
 mod pi;
 mod relay;
+mod reviews;
 mod rights;
 mod share;
 mod sheprd;
@@ -113,6 +114,10 @@ enum Command {
         /// How long the link stays valid, in minutes.
         #[arg(long, default_value_t = 30)]
         ttl_minutes: u64,
+        /// Also print a reviewer link: a guest joining through it reads and
+        /// posts review notes, and never types.
+        #[arg(long)]
+        reviewer: bool,
         #[command(flatten)]
         route: Route,
         /// The agent command, such as `claude`, `codex`, or `opencode`.
@@ -167,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Share {
             mode,
             ttl_minutes,
+            reviewer,
             route,
             agent,
         } => {
@@ -175,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,
+                reviewer,
                 agent,
             })
             .await?;

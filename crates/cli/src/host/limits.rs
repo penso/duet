@@ -62,6 +62,23 @@ impl Link {
         self.refuse(request_id, over.refusal).await
     }
 
+    /// A reviewer went over its requests a minute: its note is dropped
+    /// (a note has no answer to refuse), and the person told once a minute.
+    pub(super) fn review_over_rate(
+        &self,
+        guest: Option<&Guest>,
+        over: &rights::Over,
+        supervisor: &Supervisor,
+    ) {
+        if over.tell_host {
+            supervisor.note(format!(
+                "dropping {}'s review notes for now: over {}",
+                guests::who(guest),
+                rights::describe_refusal(&over.refusal)
+            ));
+        }
+    }
+
     /// Give a guest a mode of its own, or take it back, and tell the relay
     /// so it refuses early by the same mode. A time-boxed mode ends by
     /// itself, back to the share's mode.

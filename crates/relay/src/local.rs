@@ -15,7 +15,7 @@ use std::{
 use serde_json::Value;
 use tma_protocol::{
     Mode,
-    guest::Guest,
+    guest::{Guest, Role},
     wire::{HostMessage, RelayMessage, TermSize, View},
 };
 use tokio::{sync::mpsc, time::Instant};
@@ -166,6 +166,7 @@ impl LocalGuest {
             let (reply, joined) = match mcp::join_guest(
                 session,
                 Client::TUNNEL,
+                Role::Guest,
                 id.unwrap_or(Value::Null),
                 &params,
             ) {
@@ -373,6 +374,7 @@ mod tests {
             size: SIZE,
             label: String::new(),
             view: View::Screen,
+            reviewers: false,
             host_page: false,
         }));
     }

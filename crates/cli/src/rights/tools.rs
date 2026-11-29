@@ -10,7 +10,10 @@
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use tma_protocol::{Mode, guest::GuestStatus};
+use tma_protocol::{
+    Mode,
+    guest::{GuestStatus, Role},
+};
 use tokio::sync::mpsc;
 
 use super::{Budget, Rights, Rules, RulesSpec};
@@ -61,6 +64,15 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
     };
     let list = guests::list(share.events).await?;
     let guest = guests::find(&list, &query)?.clone();
+    // A reviewer never types, whatever its mode (`Mode::decide_as`): a
+    // mode would change nothing, so none is given, or asked for.
+    if guest.role == Role::Reviewer {
+        return Err(format!(
+            "{} ({}) is a reviewer: it reads and posts notes but never types, whatever its \
+             mode, so a mode would change nothing. share_kick removes it.",
+            guest.name, guest.id
+        ));
+    }
     let lasting = lasting(mode, args.minutes)?;
     let now = Instant::now();
     let current = share.rights.mode_of(Some(&guest), now);
@@ -213,11 +225,12 @@ pub(crate) fn describe_list(guests: &[GuestStatus], rights: &Rights) -> String {
     let rows: Vec<String> = guests
         .iter()
         .map(|status| {
-            format!(
-                "{}; {}",
-                guests::row(status),
-                rights.describe_guest(&status.guest.id, now)
-            )
+            let id = &status.guest.id;
+            let rights = match status.guest.role {
+                Role::Reviewer => rights.describe_reviewer(id, now),
+                Role::Guest => rights.describe_guest(id, now),
+            };
+            format!("{}; {rights}", guests::row(status))
         })
         .collect();
     format!(
@@ -309,6 +322,7 @@ mod tests {
                 id: "g1".into(),
                 name: "Alex".into(),
                 client: "codex".into(),
+                role: Role::Guest,
             },
             joined_secs: 5,
             idle_secs: 1,
@@ -544,6 +558,37 @@ mod tests {
             "other grants are asked on the page"
         );
         asking.abort();
+        Ok(())
+    }
+
+    /// A reviewer (#19) never types, so it is given no mode, and nobody is
+    /// asked; the list shows it as a reviewer, with its budget.
+    #[tokio::test]
+    async fn reviewers_get_no_mode_and_show_as_reviewers() -> anyhow::Result<()> {
+        let supervisor = Supervisor::default();
+        let rights = Rights::new(Mode::ReadOnly);
+        let mut status = alex();
+        status.guest.role = Role::Reviewer;
+        let (events, mut seen) = fake_share(vec![status.clone()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        for mode in ["read-only", "bypass"] {
+            let done = guest_mode(&share, args(Some("g1"), mode, None)).await;
+            assert!(done.is_err_and(|e| e.contains("is a reviewer")), "{mode}");
+        }
+        assert!(seen.try_recv().is_err(), "nothing reached the link");
+        rights.set_budget(Budget {
+            requests_per_minute: Some(6),
+            ..Budget::default()
+        });
+        let text = describe_list(&[status], &rights);
+        assert!(
+            text.contains("; a reviewer: never types; 0 of 6 requests this minute"),
+            "{text}"
+        );
         Ok(())
     }
 

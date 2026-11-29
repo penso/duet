@@ -41,6 +41,7 @@ async fn open(host_page: bool) -> Result<Share, Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        reviewers: false,
         host_page,
     };
     send(&mut host, &open).await?;

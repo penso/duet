@@ -106,6 +106,31 @@ impl Conversation {
     pub(crate) fn render(&self) -> String {
         render(&self.agent, self.items.iter(), self.status)
     }
+
+    pub(crate) fn rendered(&self) -> Rendered {
+        Rendered {
+            text: self.render(),
+            status: self.status,
+        }
+    }
+}
+
+/// A conversation rendered for guests, with what its agent was doing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Rendered {
+    pub(crate) text: String,
+    pub(crate) status: Option<Status>,
+}
+
+impl Rendered {
+    /// Whether the agent is done with its turn, when the source says: a
+    /// change from `false` to `true` is a turn's end.
+    pub(crate) fn idle(&self) -> Option<bool> {
+        self.status.map(|status| match status {
+            Status::Starting | Status::Working => false,
+            Status::Idle | Status::Failed | Status::Exited => true,
+        })
+    }
 }
 
 /// The conversation as plain text, newest entries kept when it is long.
@@ -194,6 +219,12 @@ mod tests {
         assert!(text.contains("prompt 6\n"), "{text}");
         assert!(text.contains("- [failed] Bash: ls\n"), "{text}");
         assert!(text.ends_with("(agent is working)\n"), "{text}");
+        assert_eq!(conversation.rendered().idle(), Some(false));
+        conversation.status = Some(Status::Idle);
+        assert_eq!(conversation.rendered().idle(), Some(true));
+        conversation.status = None;
+        conversation.push(Item::Agent("(agent is idle, waiting for a prompt)".into()));
+        assert_eq!(conversation.rendered().idle(), None, "text says nothing");
     }
 
     #[test]
