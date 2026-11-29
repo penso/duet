@@ -248,7 +248,8 @@ wants your agent to do something uses `send_prompt`, which you approve
 as always. Each guest may post a few messages at a time (a burst of 5,
 then one every 4 s), up to 280 characters and 8 lines of plain text (a
 character outside plain ASCII counts as its escape, as you see it), so
-every note shows a message whole;
+every note shows a message whole, and each note stays on the `tma share`
+bar at least two seconds before the next replaces it;
 the room keeps its last 100 messages, and the audit log records each
 call, never its text.
 
