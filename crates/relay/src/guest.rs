@@ -62,7 +62,7 @@ pub(crate) fn summary(session: &SharedSession) -> Summary {
         label: guard.label.clone(),
         mode: guard.mode,
         expires_in: guard.expires_at.saturating_duration_since(Instant::now()),
-        locked: guard.guests.locked,
+        locked: guard.guests.closed(),
         recorded: guard.recorded,
     }
 }
@@ -111,6 +111,9 @@ pub(crate) struct Guests {
     pub(crate) locked: bool,
     /// Guests connected at once.
     max: usize,
+    /// Admissions left, when the host capped them (`HostMessage::Open`'s
+    /// `admit`): at zero the share takes no newcomer.
+    pub(crate) admit: Option<u32>,
 }
 
 impl Default for Guests {
@@ -134,13 +137,19 @@ impl Guests {
             next_id: 0,
             locked: false,
             max,
+            admit: None,
         }
+    }
+
+    /// Closed to new guests: locked by the host, or every admission used.
+    pub(crate) fn closed(&self) -> bool {
+        self.locked || self.admit == Some(0)
     }
 
     /// Admit a new guest connecting with MCP client `client`, as `role`.
     /// Returns the guest and the token it must send on every later request.
     pub(crate) fn join(&mut self, client: &str, role: Role) -> Result<(Guest, String), JoinError> {
-        if self.locked {
+        if self.closed() {
             return Err(JoinError::Locked);
         }
         let max = match role {
@@ -154,6 +163,9 @@ impl Guests {
             return Err(JoinError::Full);
         }
         let token = random_hex(16).map_err(|_| JoinError::Token)?;
+        if let Some(left) = &mut self.admit {
+            *left -= 1;
+        }
         self.next_id += 1;
         let now = Instant::now();
         let entry = Entry {
@@ -340,6 +352,34 @@ mod tests {
         guests.join("x", Role::Guest)?;
         guests.join("x", Role::Guest)?;
         assert_eq!(guests.join("x", Role::Guest).err(), Some(JoinError::Full));
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_for_one_guest_closes_as_it_admits_it() -> Result<(), JoinError> {
+        let mut guests = Guests {
+            admit: Some(1),
+            ..Guests::default()
+        };
+        assert!(!guests.closed());
+        assert_eq!(guests.join("specialist", Role::Guest)?.0.id, "g1");
+        assert!(guests.closed(), "reported closed, as a locked share is");
+        assert_eq!(
+            guests.join("onlooker", Role::Guest).err(),
+            Some(JoinError::Locked)
+        );
+        guests.remove("g1");
+        assert_eq!(
+            guests.join("onlooker", Role::Guest).err(),
+            Some(JoinError::Locked),
+            "leaving does not give the place back"
+        );
+        guests.locked = false;
+        assert_eq!(
+            guests.join("x", Role::Guest).err(),
+            Some(JoinError::Locked),
+            "nor does unlocking"
+        );
         Ok(())
     }
 }

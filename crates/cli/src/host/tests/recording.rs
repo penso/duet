@@ -195,6 +195,7 @@ async fn recording_link(conn: Conn, name: &str) -> anyhow::Result<(Link, PathBuf
         reviews: ReviewLog::default(),
         idle: None,
         room: Room::default(),
+        watch: None,
         host_link: None,
         page: None,
         audit: AuditLog::default(),

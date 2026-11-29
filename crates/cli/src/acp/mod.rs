@@ -183,6 +183,7 @@ async fn serve(
         View::Conversation,
         host::Offer {
             reviewers: args.reviewer,
+            ..host::Offer::default()
         },
         args.record.then(Store::open).transpose()?,
     )

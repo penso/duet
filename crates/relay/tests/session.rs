@@ -115,10 +115,28 @@ async fn next_request(host: &mut Host) -> Result<RelayMessage, Error> {
 }
 
 async fn open_session(addr: &str, mode: Mode) -> Result<(Host, String), Error> {
-    open_recorded(addr, mode, false).await
+    open_with(addr, mode, None, false).await
+}
+
+/// Open a session that lets at most `admit` guests ever join.
+async fn open_admitting(
+    addr: &str,
+    mode: Mode,
+    admit: Option<u32>,
+) -> Result<(Host, String), Error> {
+    open_with(addr, mode, admit, false).await
 }
 
 async fn open_recorded(addr: &str, mode: Mode, recorded: bool) -> Result<(Host, String), Error> {
+    open_with(addr, mode, None, recorded).await
+}
+
+async fn open_with(
+    addr: &str,
+    mode: Mode,
+    admit: Option<u32>,
+    recorded: bool,
+) -> Result<(Host, String), Error> {
     let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
     let open = HostMessage::Open {
         mode,
@@ -126,6 +144,7 @@ async fn open_recorded(addr: &str, mode: Mode, recorded: bool) -> Result<(Host, 
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        admit,
         recorded,
         reviewers: false,
         host_page: false,
@@ -316,6 +335,7 @@ async fn guest_reads_host_screen_until_host_leaves() -> Result<(), Error> {
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view: Default::default(),
+        admit: None,
         recorded: false,
         reviewers: false,
         host_page: false,
@@ -551,6 +571,48 @@ async fn kicked_guests_lose_access_and_locked_shares_take_no_one() -> Result<(),
     assert!(
         bo.rpc("tools/list", json!({})).await.is_ok(),
         "locking keeps guests"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_share_for_one_guest_closes_as_it_admits_it() -> Result<(), Error> {
+    let addr = start_relay().await?;
+    let (_host, mcp_url) = open_admitting(&addr, Mode::ReadOnly, Some(1)).await?;
+    let invite = mcp_url.trim_end_matches(MCP_SUFFIX);
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client.get(invite).send().await?.status(),
+        reqwest::StatusCode::OK
+    );
+    let specialist = Guest::join(&mcp_url, "specialist").await?;
+    // At once, with no lock from the host to wait for.
+    let onlooker: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "onlooker" } },
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        onlooker.get("result").is_none(),
+        "a second guest got into an admit-1 share: {onlooker}"
+    );
+    assert!(
+        onlooker.to_string().contains("closed to new guests"),
+        "{onlooker}"
+    );
+    assert_eq!(
+        client.get(invite).send().await?.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "the invite page no longer invites"
+    );
+    assert!(
+        specialist.rpc("tools/list", json!({})).await.is_ok(),
+        "the one guest stays"
     );
     Ok(())
 }
