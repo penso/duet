@@ -630,7 +630,12 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   prefix that nobody waits for (late ones) are dropped, never passed on.
 - **Asking the person** (`acp/ask.rs`): every ACP client answers
   `session/request_permission`, the dialog the agent uses before a tool
-  runs, so tma asks there, in the shared session. It first sends a
+  runs, so tma asks there, in the session the guest's request is bound to
+  (the route runs in a task-local scope holding its pin, `Sink::scoped`).
+  A request whose session is no longer current is not asked about at all,
+  and an allow that comes after the person switched sessions marks the
+  card "allowed, but you switched sessions since: not sent" (failed),
+  never "allowed". It first sends a
   `tool_call` (`tma-...`, kind `other`, pending) whose title is the whole
   question ("guest Bob (codex, g2) via tma asks: ...", escaped as
   everywhere and starting with the injection warning when the scanner

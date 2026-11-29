@@ -88,6 +88,9 @@ impl Surface for ClientDialog {
 
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
         let (proxy, timeout, human_delay) = (self.proxy.clone(), self.timeout, self.human_delay);
+        // The session the guest request is bound to (see `Target`); the
+        // shared one now for a question outside a route.
+        let pin = Proxy::request_pin().or_else(|| proxy.pin());
         let automatic = self.automatic.clone();
         // Clients may render tool call titles as Markdown.
         let message = asked.message().map(|m| command::markdown_escaped(&m));
@@ -96,9 +99,15 @@ impl Surface for ClientDialog {
             Request::Input(_) => "Let it through to the agent",
         };
         Box::pin(async move {
-            let (Some(message), Some(session)) = (message, proxy.shared_session()) else {
+            let (Some(message), Some(pin)) = (message, pin) else {
                 return Answer::Unavailable;
             };
+            // The person switched sessions since the guest asked: it could
+            // not be delivered, so it is not asked about either.
+            if !proxy.current(&pin) {
+                return Answer::Unavailable;
+            }
+            let session = pin.session().to_owned();
             for attempt in 1..=ATTEMPTS {
                 let started = Instant::now();
                 let Some((answer, card)) =
@@ -109,7 +118,15 @@ impl Surface for ClientDialog {
                 // Whether it counts is decided first: the card then says
                 // what tma did with the answer, not what the client sent.
                 let counts = started.elapsed() >= human_delay;
+                // An allow that came after a switch of session delivers
+                // nothing: the card says so, never "allowed".
+                let moved = counts && answer == Answer::Once && !proxy.current(&pin);
+                let answer = if moved { Answer::Deny } else { answer };
                 let (status, outcome) = match (counts, answer) {
+                    _ if moved => (
+                        ToolCallStatus::Failed,
+                        "allowed, but you switched sessions since: not sent",
+                    ),
                     (true, Answer::Once) => (ToolCallStatus::Completed, "allowed"),
                     (true, Answer::Unavailable) => {
                         (ToolCallStatus::Failed, "not answered, refused")

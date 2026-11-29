@@ -15,6 +15,7 @@ use agent_client_protocol::v1::schema::{
     StopReason,
 };
 use anyhow::bail;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::{
     io::{AsyncRead, BufReader},
@@ -282,6 +283,16 @@ impl Proxy {
         self.inner.client.is_ours(id) || self.inner.agent.is_ours(id)
     }
 
+    /// The pin of the guest request this task's route handles, if any.
+    pub(crate) fn request_pin() -> Option<Pin> {
+        REQUEST.try_with(Clone::clone).ok()
+    }
+
+    /// Whether `pin`'s session is still the shared one, unswitched.
+    pub(crate) fn current(&self, pin: &Pin) -> bool {
+        lock(&self.inner.state).pinned(pin).is_some()
+    }
+
     /// The shared session now, to bind a guest request to.
     pub(crate) fn pin(&self) -> Option<Pin> {
         lock(&self.inner.state).pin()
@@ -374,6 +385,13 @@ impl Proxy {
     }
 }
 
+tokio::task_local! {
+    /// The pin of the guest request a route is handling: set around the
+    /// whole route (`Target::scoped`), so the client's dialog asks about
+    /// it in the session the delivery is bound to.
+    static REQUEST: Pin;
+}
+
 /// Where approved guest prompts go, for `Sink::Acp`: the proxy, and for
 /// one guest request, the session shared when it arrived.
 #[derive(Clone)]
@@ -392,6 +410,18 @@ impl Target {
         Self {
             proxy: self.proxy.clone(),
             pin: self.proxy.pin(),
+        }
+    }
+
+    /// Run a guest request's route with this target's pin known to the
+    /// client's dialog ([`Proxy::request_pin`]).
+    pub(crate) fn scoped(
+        &self,
+        route: impl Future<Output = ()> + Send + 'static,
+    ) -> BoxFuture<'static, ()> {
+        match self.pin.clone() {
+            Some(pin) => Box::pin(REQUEST.scope(pin, route)),
+            None => Box::pin(route),
         }
     }
 

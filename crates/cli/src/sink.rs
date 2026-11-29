@@ -46,6 +46,18 @@ impl Sink {
         }
     }
 
+    /// Run one guest request's route: an ACP target makes its pin known
+    /// to the client's dialog, which asks in that session.
+    pub(crate) fn scoped(
+        &self,
+        route: impl Future<Output = ()> + Send + 'static,
+    ) -> futures_util::future::BoxFuture<'static, ()> {
+        match self {
+            Self::Acp(target) => target.scoped(route),
+            _ => Box::pin(route),
+        }
+    }
+
     /// Conversation targets take prompts, never keys or interrupts.
     pub(crate) fn accepts(&self, input: &Input) -> bool {
         match self {

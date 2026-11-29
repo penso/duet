@@ -383,6 +383,84 @@ async fn a_waiting_guest_prompt_is_refused_when_the_session_changes() -> anyhow:
 }
 
 #[tokio::test]
+async fn a_waiting_guest_prompt_is_refused_as_soon_as_the_client_switches() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    open_session(&mut rig, 9, "s2").await?;
+    // Back to `s1`, busy with the person's turn; the guest asks there.
+    rig.client.send(&prompt(2, "fix the test")).await?;
+    rig.agent.next().await?;
+    let sending = tokio::spawn({
+        let target = Target::new(rig.proxy.clone()).for_request();
+        async move { target.deliver("then add one").await }
+    });
+    assert!(rig.agent.quiet().await);
+    // The person prompts `s2`: the switch comes from the client alone, and
+    // the waiting prompt is refused then, not at the turn's end.
+    let in_s2 = json!({ "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        "params": { "sessionId": "s2", "prompt": [{ "type": "text", "text": "hi" }] } });
+    rig.client.send(&in_s2).await?;
+    rig.agent.next().await?;
+    let sent = tokio::time::timeout(WAIT, sending).await??;
+    assert!(sent.is_err(), "sent after the person switched sessions");
+    Ok(())
+}
+
+/// Ask `dialog` about `text` as a route for `target`'s request does.
+fn ask_for(
+    target: &Target,
+    dialog: ClientDialog,
+    text: &str,
+) -> tokio::sync::oneshot::Receiver<Answer> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let asked = asked(text);
+    tokio::spawn(target.scoped(async move {
+        let _ = tx.send(dialog.ask(&asked).await);
+    }));
+    rx
+}
+
+#[tokio::test]
+async fn a_request_whose_session_changed_is_not_asked_about() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    let target = Target::new(rig.proxy.clone()).for_request();
+    open_session(&mut rig, 9, "s2").await?;
+    let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);
+    let answer = ask_for(&target, dialog, "delete the old fixtures");
+    assert_eq!(answer.await?, Answer::Unavailable);
+    assert!(
+        rig.client.quiet().await,
+        "asked in a session it cannot reach"
+    );
+    assert!(target.deliver("delete the old fixtures").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_dialog_asks_in_the_requests_session_and_never_marks_a_moved_one_allowed()
+-> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    let target = Target::new(rig.proxy.clone()).for_request();
+    let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);
+    let answer = ask_for(&target, dialog, "delete the old fixtures");
+    let request = question(&mut rig.client).await?;
+    assert_eq!(request["params"]["sessionId"], "s1");
+    // The person opens another thread, then allows in the first one.
+    open_session(&mut rig, 9, "s2").await?;
+    rig.client.send(&pick(&request, "tma-allow")).await?;
+    let card = rig.client.next().await?;
+    assert_eq!(card["params"]["sessionId"], "s1");
+    let update = &card["params"]["update"];
+    assert_eq!(update["status"], "failed");
+    let title = update["title"].as_str().unwrap_or_default();
+    assert!(
+        title.ends_with("(allowed, but you switched sessions since: not sent)"),
+        "{title}"
+    );
+    assert_eq!(answer.await?, Answer::Deny);
+    Ok(())
+}
+
+#[tokio::test]
 async fn without_a_session_guest_prompts_fail() {
     let rig = rig();
     assert!(

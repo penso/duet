@@ -101,6 +101,12 @@ pub(crate) struct Pin {
     generation: u64,
 }
 
+impl Pin {
+    pub(crate) fn session(&self) -> &str {
+        &self.session
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     agent: String,

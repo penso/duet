@@ -397,13 +397,14 @@ impl Link {
                 if decision == Decision::Deny {
                     return self.done(request_id, Outcome::NotAllowed).await;
                 }
+                let sink = sink.for_request();
                 let route = Route {
-                    sink: sink.for_request(),
+                    sink: sink.clone(),
                     events: events_tx.clone(),
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
                 };
-                tokio::spawn(route.run(request_id, decision, guest, input));
+                tokio::spawn(sink.scoped(route.run(request_id, decision, guest, input)));
             },
             RelayMessage::ModeRequest {
                 request_id,
