@@ -12,6 +12,7 @@ use anyhow::{Context, bail};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tma_protocol::{
     Mode,
+    code::CodeAccess,
     usage::Cap,
     wire::{TermSize, View},
 };
@@ -33,6 +34,7 @@ pub(crate) struct ShareArgs {
     pub(crate) via: host::Via,
     pub(crate) mode: Mode,
     pub(crate) ttl: Duration,
+    pub(crate) code: CodeAccess,
     /// Each guest's cap on what its prompts may spend.
     pub(crate) cap: Cap,
     pub(crate) record: bool,
@@ -82,6 +84,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
 
     let offer = host::Offer {
         reviewers: args.reviewer,
+        code: args.code,
         ..host::Offer::default()
     };
     let mut link = host::open(

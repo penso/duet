@@ -60,6 +60,11 @@ pub(crate) enum Request {
     /// The host's own agent asks to hand the task to `who`: this summary,
     /// already safe to print, of everything that would leave.
     Handoff(String),
+    /// Read this repository's code, read-only, for the rest of the share.
+    /// `repo` is its name, already safe to print.
+    Code {
+        repo: String,
+    },
     /// The host's own agent wants to give guests more: a mode, a looser
     /// budget or rule. Safe to print, already whole: "give guest Alex
     /// (codex, g2) mode auto for 10 min". The agent may have been asked by
@@ -93,6 +98,10 @@ impl Asked {
                     self.who
                 )
             },
+            Request::Code { repo } => format!(
+                "{} wants to read this repo's code ({repo}), read-only, for the share",
+                self.who
+            ),
             Request::Grant { change, .. } => {
                 let question = format!("{} wants to {change}", self.who);
                 if question.len() > REVIEW_LIMIT {
@@ -118,6 +127,11 @@ impl Asked {
             Request::Handoff(summary) => {
                 format!("tma: hand this task to {}? {summary}", self.who)
             },
+            Request::Code { repo } => format!(
+                "{} via tma wants to read this repo's code ({repo}), read-only, until the \
+                 share ends",
+                self.who
+            ),
             Request::Grant { change, .. } => format!("{} wants tma to {change}", self.who),
         };
         Some(self.warned(message))
@@ -129,7 +143,7 @@ impl Asked {
         match &self.request {
             Request::Mode(mode) => *mode == Mode::Bypass,
             Request::Grant { bypass, .. } => *bypass,
-            Request::Input(_) | Request::Handoff(_) => false,
+            Request::Input(_) | Request::Code { .. } | Request::Handoff(_) => false,
         }
     }
 
@@ -141,7 +155,10 @@ impl Asked {
                 let note = format!("delivering for {}: {}", self.who, what(input));
                 Some(self.warned(note))
             },
-            Request::Mode(_) | Request::Grant { .. } | Request::Handoff(_) => None,
+            Request::Mode(_)
+            | Request::Code { .. }
+            | Request::Grant { .. }
+            | Request::Handoff(_) => None,
         }
     }
 
@@ -153,7 +170,10 @@ impl Asked {
             Request::Input(input) => injection::warning(&input.injection_flags()),
             // The host's own agent asks, with a summary tma wrote: no
             // guest text is in it.
-            Request::Mode(_) | Request::Grant { .. } | Request::Handoff(_) => None,
+            Request::Mode(_)
+            | Request::Code { .. }
+            | Request::Grant { .. }
+            | Request::Handoff(_) => None,
         }
     }
 

@@ -1,42 +1,9 @@
 //! What a handoff never carries: files that look like secrets by their
-//! name, or by a key on any line of their patch.
+//! name (code access's rule, `tma_protocol::code::is_secret_path`), or by
+//! a key on any line of their patch.
 //!
 //! This is a backstop, not a guarantee: ignored files are never read at
 //! all, and the person reviews the summary before anything is sent.
-
-/// File names, or name prefixes and suffixes, that hold secrets.
-const NAMES: [&str; 13] = [
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
-    ".pgpass",
-    ".git-credentials",
-    ".dockercfg",
-    "credentials",
-    "credentials.json",
-    "secrets.json",
-    "secrets.yaml",
-    "secrets.yml",
-    "kubeconfig",
-    "service-account.json",
-];
-const PREFIXES: [&str; 5] = [".env", "id_rsa", "id_ecdsa", "id_ed25519", "id_dsa"];
-const SUFFIXES: [&str; 12] = [
-    ".pem",
-    ".key",
-    ".p12",
-    ".pfx",
-    ".p8",
-    ".der",
-    ".keystore",
-    ".jks",
-    ".kdbx",
-    ".gpg",
-    ".asc",
-    ".tfvars",
-];
-/// `.env` files that only describe what to set.
-const EXAMPLES: [&str; 3] = [".example", ".sample", ".template"];
 
 /// Key prefixes, as their issuers write them: GitHub, GitLab, Slack,
 /// Anthropic, OpenAI, Stripe, Google.
@@ -71,20 +38,50 @@ const WORDS: [&str; 3] = [
     "private key block",
 ];
 
-/// Whether a path (as git writes it) names a file that holds secrets.
+/// Whether a path (as git writes it, quoted) names a file that holds
+/// secrets: the rule code access uses too (`tma_protocol::code`), so a
+/// handoff never carries a file a guest could not read.
 pub(crate) fn is_secret_path(path: &str) -> bool {
-    let name = path
-        .rsplit('/')
-        .next()
-        .unwrap_or(path)
-        .trim_matches('"')
-        .to_ascii_lowercase();
-    if PREFIXES.iter().any(|prefix| name.starts_with(prefix)) {
-        let example = EXAMPLES.iter().any(|example| name.ends_with(example));
-        let public = name.ends_with(".pub");
-        return !(example || public);
+    tma_protocol::code::is_secret_path(&unquoted(path))
+}
+
+/// A path as git quotes it (`core.quotepath`: `caf\303\251`), as it is.
+/// git quotes any path with a backslash, so an unquoted one has none.
+pub(crate) fn unquoted(path: &str) -> String {
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut rest = path.trim_matches('"').as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        let octal = rest
+            .get(..3)
+            .filter(|digits| digits.iter().all(|d| (b'0'..=b'7').contains(d)));
+        if let Some(digits) = octal {
+            let value = digits.iter().fold(0u32, |n, d| n * 8 + u32::from(d - b'0'));
+            bytes.push(u8::try_from(value).unwrap_or(b'?'));
+            rest = &rest[3..];
+            continue;
+        }
+        let Some((&escaped, after)) = rest.split_first() else {
+            bytes.push(byte);
+            break;
+        };
+        rest = after;
+        bytes.push(match escaped {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            other => other,
+        });
     }
-    NAMES.contains(&name.as_str()) || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Whether any line of a patch holds something that looks like a key:
@@ -120,28 +117,34 @@ mod tests {
     fn secret_files_are_known_by_name() {
         for path in [
             ".env",
+            ".env.example",
             "app/.env.local",
             "deploy/server.pem",
             "certs/tls.key",
-            "~/.ssh/id_ed25519",
             "config/credentials.json",
             ".npmrc",
             ".git-credentials",
             "k8s/kubeconfig",
             "AuthKey_ABC.p8",
+            // Code access refuses these (#18), so a handoff does too.
+            "infra/terraform.tfstate",
+            "token.json",
+            "home/.ssh/config",
+            ".htpasswd",
             "\"we\\303\\251ird/.env\"",
         ] {
             assert!(is_secret_path(path), "{path}");
         }
         for path in [
-            ".env.example",
             "src/main.rs",
             "id_ed25519.pub",
-            "docs/keys.md",
+            "docs/design.md",
             "Cargo.toml",
         ] {
             assert!(!is_secret_path(path), "{path}");
         }
+        assert_eq!(unquoted("caf\\303\\251/a\\tb"), "caf\u{e9}/a\tb");
+        assert_eq!(unquoted("plain/path.rs"), "plain/path.rs");
     }
 
     #[test]

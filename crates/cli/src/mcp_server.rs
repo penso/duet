@@ -12,7 +12,7 @@ use std::{
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tma_protocol::Mode;
+use tma_protocol::{Mode, code::CodeAccess};
 use tokio::{io::BufReader, sync::mpsc, task::JoinHandle};
 
 use crate::{
@@ -55,6 +55,8 @@ struct Active {
     inbox: Option<Inbox>,
     /// The conversation an inbox share shows, written with `share_post`.
     posts: String,
+    /// Whether guests may read the repository's code.
+    code: CodeAccess,
     ttl: Duration,
     link: String,
     /// The recording file, when recording.
@@ -110,6 +112,7 @@ struct CreateArgs {
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
+    code: Option<CodeAccess>,
     max_guest_tokens: Option<u64>,
     max_guest_cost_usd: Option<f64>,
     record: Option<bool>,
@@ -328,9 +331,10 @@ async fn call(
         },
         "share_status" => ok(match active.as_ref() {
             Some(share) => format!(
-                "Shared as {} ({}) at {}{}\nHow it works: {}.{}{}\n{}",
+                "Shared as {} ({}, code {}) at {}{}\nHow it works: {}.{}{}\n{}",
                 share.label,
                 share.rights.share_mode(),
+                share.code,
                 share.link,
                 share
                     .review_link
@@ -662,6 +666,7 @@ async fn create(
     args: CreateArgs,
 ) -> anyhow::Result<Active> {
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
+    let code = agent_code_access(args.code);
     let cap = usage::tool::cap_of(args.max_guest_tokens, args.max_guest_cost_usd)
         .map_err(anyhow::Error::msg)?;
     let ledger = Ledger::new(cap);
@@ -674,6 +679,7 @@ async fn create(
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
     let offer = host::Offer {
         reviewers: args.reviewer,
+        code,
         ..host::Offer::default()
     };
     let mut link = host::open(
@@ -771,6 +777,7 @@ async fn create(
         approvals: approvals(source.kind, source.takes_input, elicits, pane),
         inbox: source.inbox(),
         posts: String::new(),
+        code,
         ttl,
         link: join_link,
         recording,
@@ -786,6 +793,17 @@ async fn create(
         closer,
         task,
     })
+}
+
+/// Code access a share started by the agent gets. The model asks for it,
+/// so a prompt injection could too: `on` is taken as `ask`, and the person
+/// still approves each guest's first read. Only `tma share --code on`, the
+/// person's own command line, lets every guest read unasked.
+fn agent_code_access(asked: Option<CodeAccess>) -> CodeAccess {
+    match asked {
+        Some(CodeAccess::Off) => CodeAccess::Off,
+        Some(CodeAccess::Ask | CodeAccess::On) | None => CodeAccess::Ask,
+    }
 }
 
 /// The host page, while open, is asked alongside `surfaces`; never for a
@@ -864,6 +882,20 @@ mod tests {
         page::Page,
         surface::{Asked, Request as Asking},
     };
+
+    #[test]
+    fn an_agent_cannot_open_the_code_without_the_person() -> anyhow::Result<()> {
+        assert_eq!(agent_code_access(None), CodeAccess::Ask);
+        assert_eq!(agent_code_access(Some(CodeAccess::Off)), CodeAccess::Off);
+        assert_eq!(
+            agent_code_access(Some(CodeAccess::On)),
+            CodeAccess::Ask,
+            "a prompt injection asking for on still asks the person"
+        );
+        let args: CreateArgs = serde_json::from_value(json!({ "code": "off" }))?;
+        assert_eq!(args.code, Some(CodeAccess::Off));
+        Ok(())
+    }
 
     #[test]
     fn opencode_1_shares_say_guests_cannot_send() {

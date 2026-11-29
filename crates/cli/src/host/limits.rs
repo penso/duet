@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tma_protocol::{
     Mode,
+    code::CodeResult,
     guest::Guest,
     wire::{Delivery, HostMessage, Outcome, Refusal},
 };
@@ -70,6 +71,31 @@ impl Link {
             self.guest_note(text, supervisor).await;
         }
         self.refuse(request_id, over.refusal, supervisor).await
+    }
+
+    /// A guest went over its requests a minute with a code read: refused
+    /// with the budget's reason, and the person told once a minute.
+    pub(super) async fn code_over_rate(
+        &mut self,
+        request_id: u64,
+        guest: &Guest,
+        over: rights::Over,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        let reason = rights::describe_refusal(&over.refusal);
+        if over.tell_host {
+            let text = format!(
+                "refusing {}'s code reads for now: over {reason}",
+                guests::who(Some(guest))
+            );
+            self.guest_note(text, supervisor).await;
+        }
+        let result = CodeResult::Error {
+            message: format!("Refused by the host's limits: over {reason}; try again later."),
+        };
+        self.conn
+            .send(&HostMessage::CodeResult { request_id, result })
+            .await
     }
 
     /// A reviewer went over its requests a minute: its note is dropped

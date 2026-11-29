@@ -106,6 +106,7 @@ async fn open_as(
     ))
 }
 
+#[derive(Clone)]
 struct Guest {
     client: reqwest::Client,
     url: String,
@@ -402,6 +403,62 @@ async fn the_reviewer_link_never_opens_the_host_page() -> Result<(), Error> {
         .ok_or("no event")?;
     let text = String::from_utf8_lossy(&chunk);
     assert!(text.contains(r#""role":"reviewer""#), "{text}");
+    Ok(())
+}
+
+/// A reviewer reads code as a guest does: the code tools only once the
+/// host shares code, and each read goes to the host, which decides, with
+/// the reviewer's role on it.
+#[tokio::test]
+async fn reviewers_read_code_through_the_host() -> Result<(), Error> {
+    use tma_protocol::code::{CodeAccess, CodeCall, CodeResult};
+
+    let addr = start_relay().await?;
+    let (mut host, _link, review_link) = open(&addr, Mode::ReadOnly, View::Screen, true).await?;
+    let reviewer = Guest::join(&review_link.ok_or("no reviewer link")?).await?;
+    let tools = reviewer.tools().await?;
+    assert!(!tools.iter().any(|tool| tool == "read_diff"), "{tools:?}");
+
+    send(
+        &mut host,
+        &HostMessage::SetCode {
+            code: CodeAccess::Ask,
+        },
+    )
+    .await?;
+    let tools = reviewer.tools().await?;
+    for tool in ["read_diff", "list_files", "read_file"] {
+        assert!(tools.iter().any(|name| name == tool), "{tools:?}");
+    }
+    let pending = tokio::spawn({
+        let reviewer = reviewer.clone();
+        async move {
+            reviewer
+                .call("read_diff", json!({ "scope": "working" }))
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    let RelayMessage::Code {
+        request_id,
+        call,
+        guest,
+    } = next(&mut host).await?
+    else {
+        return Err("the read did not reach the host".into());
+    };
+    assert_eq!(guest.role, Role::Reviewer);
+    assert!(matches!(call, CodeCall::ReadDiff { .. }), "{call:?}");
+    let result = CodeResult::Ok {
+        text: "+fn reviewed() {}".into(),
+    };
+    send(&mut host, &HostMessage::CodeResult { request_id, result }).await?;
+    let read = pending.await??;
+    assert_eq!(read["isError"], false, "{read}");
+    assert!(
+        text(&read).starts_with("<tma-untrusted source=\"diff\">\n+fn reviewed() {}"),
+        "{read}"
+    );
     Ok(())
 }
 

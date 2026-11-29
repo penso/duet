@@ -91,11 +91,14 @@ impl Surface for ClientDialog {
         let (proxy, timeout, human_delay) = (self.proxy.clone(), self.timeout, self.human_delay);
         // The session the guest request is bound to (see `Target`); the
         // shared one now for a question outside a route.
-        // (only a mode request, the host agent's grant of more rights, or a
-        // handoff is asked outside a route: none is delivered to the agent,
-        // so the shared session will do).
+        // (only a mode or code request, the host agent's grant of more
+        // rights, or a handoff is asked outside a route: none is delivered
+        // to the agent, so the shared session will do).
         let pin = Proxy::request_pin().or_else(|| match asked.request {
-            Request::Mode(_) | Request::Grant { .. } | Request::Handoff(_) => proxy.pin(),
+            Request::Mode(_)
+            | Request::Code { .. }
+            | Request::Grant { .. }
+            | Request::Handoff(_) => proxy.pin(),
             Request::Input(_) => None,
         });
         let automatic = self.automatic.clone();
@@ -106,6 +109,7 @@ impl Surface for ClientDialog {
             Request::Grant { .. } => "Give guests this",
             Request::Input(_) => "Let it through to the agent",
             Request::Handoff(_) => "Send it to the guest",
+            Request::Code { .. } => "Let this guest read the code",
         };
         Box::pin(async move {
             let (Some(message), Some(pin)) = (message, pin) else {

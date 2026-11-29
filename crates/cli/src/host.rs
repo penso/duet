@@ -10,6 +10,7 @@ use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 
 use tma_protocol::{
     Action, Decision, Input, Mode,
+    code::CodeResult,
     guest::{Guest, GuestStatus, Role},
     usage::GuestUsage,
     visibility::{self, Gate},
@@ -24,6 +25,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::{
     audit::AuditLog,
+    code::{self, SharedCode},
     conn::Conn,
     guests::{self, Kicked},
     page::Page,
@@ -133,6 +135,11 @@ pub(crate) enum Event {
         outcome: Outcome,
         delivery: Delivery,
     },
+    /// The answer to a guest's code read.
+    CodeResult {
+        request_id: u64,
+        result: CodeResult,
+    },
     /// Ask the relay who is connected.
     ListGuests(oneshot::Sender<Vec<GuestStatus>>),
     /// End one guest's access, by id.
@@ -207,6 +214,8 @@ pub(crate) struct Link {
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
     handoff: handoff::State,
+    /// Whether and what guests may read of the repository.
+    code: SharedCode,
     /// Where what guests are sent, and what they do, is recorded.
     recorder: Option<Recorder>,
     pub(crate) recording: Option<PathBuf>,
@@ -474,6 +483,11 @@ impl Link {
                     })
                     .await?;
             },
+            Event::CodeResult { request_id, result } => {
+                self.conn
+                    .send(&HostMessage::CodeResult { request_id, result })
+                    .await?;
+            },
             Event::ListGuests(reply) => {
                 self.lists.push_back(reply);
                 self.conn.send(&HostMessage::ListGuests).await?;
@@ -682,7 +696,12 @@ impl Link {
                 if change == GuestChange::Left {
                     self.rights.forget(&guest.id);
                 }
-                self.guest_note(format!("{who} {what}"), supervisor).await;
+                let code = match change {
+                    GuestChange::Joined => self.code.on_join(),
+                    _ => "",
+                };
+                self.guest_note(format!("{who} {what}{code}"), supervisor)
+                    .await;
             },
             RelayMessage::Guests { guests } => {
                 if let Some(reply) = self.lists.pop_front() {
@@ -702,6 +721,46 @@ impl Link {
             },
             RelayMessage::HandoffOffered { kept } => self.handoff_offered(kept, supervisor).await,
             RelayMessage::HandoffTaken { guest } => self.took(guest, events_tx, supervisor).await?,
+            RelayMessage::Code {
+                request_id,
+                call,
+                guest,
+            } => {
+                // A read can ask the person, and runs git: it counts
+                // against the guest's requests a minute like input does.
+                if let Err(over) = self.rights.request(Some(&guest), std::time::Instant::now()) {
+                    return self
+                        .code_over_rate(request_id, &guest, over, supervisor)
+                        .await;
+                }
+                let Some(admitted) = self.code.admit(&guest) else {
+                    let result = CodeResult::Error {
+                        message: code::BUSY.to_owned(),
+                    };
+                    return self
+                        .conn
+                        .send(&HostMessage::CodeResult { request_id, result })
+                        .await;
+                };
+                let (code, kicked) = (self.code.clone(), self.kicked.clone());
+                let (supervisor, events_tx) = (supervisor.clone(), events_tx.clone());
+                tokio::spawn(async move {
+                    let _admitted = admitted;
+                    let summary = call.clone();
+                    let served = code.serve(&guest, call, &supervisor, &kicked).await;
+                    let result = served.result;
+                    // Recorded like the audit log: the path, never the code.
+                    let who = guests::who(Some(&guest));
+                    let read = events::code_read(&who, &summary, &result);
+                    let _ = events_tx.send(Event::Recorded(read)).await;
+                    let _ = events_tx
+                        .send(Event::CodeResult { request_id, result })
+                        .await;
+                    if served.end_share {
+                        let _ = events_tx.send(Event::Stop).await;
+                    }
+                });
+            },
             RelayMessage::Error { message } => {
                 supervisor.guest_note(format!("relay says: {}", printable(&message, 200)));
             },

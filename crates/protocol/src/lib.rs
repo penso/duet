@@ -3,6 +3,7 @@
 //! See `docs/design.md` for the session model these types describe.
 
 mod access;
+pub mod code;
 pub mod guest;
 pub mod handoff;
 pub mod injection;

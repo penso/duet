@@ -2,12 +2,13 @@
 //! started first and kept only where guests are told, and reaching the
 //! relay.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use futures_util::{SinkExt, StreamExt};
 use tma_protocol::{
     Mode,
+    code::CodeAccess,
     wire::{HOST_PATH, HostMessage, MAX_FRAME_BYTES, RelayMessage, TermSize, View},
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
@@ -18,6 +19,7 @@ use super::{
 };
 use crate::{
     audit::AuditLog,
+    code::{Code, Place},
     conn::Conn,
     e2e,
     guests::Kicked,
@@ -29,10 +31,15 @@ use crate::{
 };
 
 /// What a share offers, besides its mode.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Offer {
     /// Also a reviewer link.
     pub(crate) reviewers: bool,
+    /// Whether guests may read code, read-only. Off unless asked for.
+    pub(crate) code: CodeAccess,
+    /// Where that code is: by default the git repository this process
+    /// runs in.
+    pub(crate) code_place: Place,
     /// At most this many guests ever join: the last one admitted closes
     /// the share in the same step (`HostMessage::Open`'s `admit`).
     pub(crate) admit: Option<u32>,
@@ -60,8 +67,10 @@ pub(crate) async fn open(
         None => None,
     };
     let recording = recorder.as_ref().map(|recorder| recorder.path().to_owned());
+    let dir = std::env::current_dir().unwrap_or_default();
+    let code = Arc::new(Code::at(offer.code, &dir, offer.code_place.clone()).await);
     let opened = open_session(via, mode, ttl, size, label, view, offer, recorder.is_some()).await;
-    let session = match opened {
+    let mut session = match opened {
         Ok(opened) => opened,
         Err(error) => {
             if let Some(recorder) = recorder {
@@ -70,6 +79,17 @@ pub(crate) async fn open(
             return Err(error);
         },
     };
+    // Code access last, so the relay offers the code tools only to a host
+    // that answers them; one that never says counts as off.
+    let set_code = HostMessage::SetCode {
+        code: code.access(),
+    };
+    if let Err(error) = session.conn.send(&set_code).await {
+        if let Some(recorder) = recorder {
+            recorder.discard().await;
+        }
+        return Err(error);
+    }
     // Only a share that opened makes room: one that did not records
     // nothing, so it removes nothing either.
     let made_room = match (&record, &recording) {
@@ -92,6 +112,7 @@ pub(crate) async fn open(
         kicked: Kicked::default(),
         idle: None,
         room: Room::default(),
+        code,
         watch: None,
         recorder,
         recording,

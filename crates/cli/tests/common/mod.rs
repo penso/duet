@@ -231,8 +231,24 @@ pub struct Share {
 
 /// `tma share` with no terminal, running `script` under `sh`.
 pub async fn share(relay: &Relay, mode: &str, ttl_minutes: &str, script: &str) -> Result<Share> {
-    let mut child = tma()
-        .args(["share", "--mode", mode, "--ttl-minutes", ttl_minutes])
+    let options = ["--mode", mode, "--ttl-minutes", ttl_minutes];
+    share_in(relay, &options, None, script).await
+}
+
+/// `tma share` with these options, started in `dir`.
+pub async fn share_in(
+    relay: &Relay,
+    options: &[&str],
+    dir: Option<&std::path::Path>,
+    script: &str,
+) -> Result<Share> {
+    let mut command = tma();
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let mut child = command
+        .arg("share")
+        .args(options)
         .args(["--relay", &relay.url, "--", "sh", "-c", script])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

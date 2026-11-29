@@ -6,10 +6,13 @@
 use super::*;
 use crate::host::opening::local_session;
 
-const ONE: Offer = Offer {
-    reviewers: false,
-    admit: Some(1),
-};
+fn one() -> Offer {
+    Offer {
+        reviewers: false,
+        admit: Some(1),
+        ..Offer::default()
+    }
+}
 
 #[tokio::test]
 async fn an_offer_for_one_guest_reaches_the_relay() -> anyhow::Result<()> {
@@ -43,7 +46,7 @@ async fn an_offer_for_one_guest_reaches_the_relay() -> anyhow::Result<()> {
         size,
         "claude",
         View::Conversation,
-        ONE,
+        one(),
         None,
     )
     .await?;
@@ -65,7 +68,7 @@ async fn an_end_to_end_session_for_one_guest_takes_no_second() {
         size,
         "claude",
         View::Conversation,
-        ONE,
+        one(),
         false,
     );
     let first = opened

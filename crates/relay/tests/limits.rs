@@ -298,6 +298,7 @@ async fn guests_beyond_the_limit_are_turned_away_and_audited() -> Result<(), Err
         outcome: CallOutcome::Ok,
         request_bytes,
         response_bytes,
+        path: None,
     } = entries[1].event
     else {
         return Err(format!("unexpected {:?}", entries[1]).into());

@@ -20,7 +20,7 @@ use tokio::{
     process::Command,
 };
 
-use super::secrets::{holds_secret, is_secret_path};
+use super::secrets::{holds_secret, is_secret_path, unquoted};
 
 /// Most untracked files a handoff reads.
 const MAX_UNTRACKED: usize = 200;
@@ -206,6 +206,7 @@ pub(crate) async fn collect(dir: &Path) -> anyhow::Result<Option<GitState>> {
     }
     let mut uncommitted = diff(&git, &["HEAD"]).await?;
     untracked(&git, &mut uncommitted, &mut state.withheld).await?;
+    filtered(&git, &[&committed, &uncommitted], &mut state.withheld).await?;
     let kept = keep(&[&committed, &uncommitted], &mut state.withheld);
     [state.committed, state.uncommitted] = kept;
     state.withheld.truncate(MAX_WITHHELD);
@@ -337,6 +338,46 @@ async fn untracked(
     Ok(())
 }
 
+/// Files the patches touch that have a git filter (git-crypt, LFS): their
+/// working copy may be a decrypted secret, so, as for code access (#18),
+/// they are named in `withheld` and never leave.
+async fn filtered(git: &Git, patches: &[&[u8]], withheld: &mut Vec<String>) -> anyhow::Result<()> {
+    let paths: Vec<String> = patches
+        .iter()
+        .flat_map(|patch| chunks(patch))
+        .map(|chunk| chunk_path(&String::from_utf8_lossy(chunk)))
+        .filter(|path| !path.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let input: Vec<u8> = paths
+        .iter()
+        .flat_map(|path| unquoted(path).into_bytes().into_iter().chain([0]))
+        .collect();
+    let ran = git
+        .run(
+            &["check-attr", "--stdin", "-z", "filter"],
+            Some(&input),
+            MAX_LISTING,
+        )
+        .await?;
+    if !ran.ok() {
+        bail!("git check-attr failed: {}", ran.stderr);
+    }
+    // `-z` answers `<path> NUL filter NUL <value> NUL`, in the order asked.
+    let fields: Vec<&[u8]> = ran.stdout.split(|byte| *byte == 0).collect();
+    for (path, answer) in paths.iter().zip(fields.chunks(3)) {
+        let set = answer
+            .get(2)
+            .is_some_and(|value| !matches!(*value, b"unspecified" | b"unset"));
+        if set && !withheld.contains(path) {
+            withheld.push(path.clone());
+        }
+    }
+    Ok(())
+}
+
 /// The patches minus every file that must not leave, decided per file
 /// across all of them: a file withheld from one is left out of every one,
 /// so what is kept still applies. The others are named in `withheld`:
@@ -451,6 +492,78 @@ mod tests {
         );
         assert_eq!((committed.as_str(), uncommitted.as_str()), ("", ""));
         assert_eq!(withheld, ["cfg.rs"]);
+    }
+
+    /// A repository at `dir`, git run without the user's configuration.
+    fn repo(dir: &Path, steps: &[&[&str]]) -> anyhow::Result<()> {
+        for args in steps {
+            let ran = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(*args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()?;
+            anyhow::ensure!(ran.status.success(), "git {args:?}: {ran:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn files_with_a_git_filter_or_code_access_secret_names_are_withheld() -> anyhow::Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!("tma-handoff-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join(".gitattributes"),
+            "vault.txt filter=git-crypt diff=git-crypt\n",
+        )?;
+        std::fs::write(dir.join("vault.txt"), "old\n")?;
+        std::fs::write(dir.join("lib.rs"), "fn a() {}\n")?;
+        repo(
+            &dir,
+            &[
+                &["init", "-q", "-b", "main"],
+                &["add", "."],
+                &["commit", "-qm", "init"],
+            ],
+        )?;
+        // Decrypted in the working tree, as git-crypt leaves it.
+        std::fs::write(dir.join("vault.txt"), "DECRYPTED_SECRET\n")?;
+        std::fs::write(dir.join("lib.rs"), "fn a() {}\nfn b() {}\n")?;
+        std::fs::write(dir.join("token.json"), "{}\n")?;
+        let state = collect(&dir).await?.context("no repository")?;
+        assert!(
+            state.withheld.contains(&"vault.txt".to_owned()),
+            "{:?}",
+            state.withheld
+        );
+        assert!(
+            state.withheld.contains(&"token.json".to_owned()),
+            "{:?}",
+            state.withheld
+        );
+        assert!(
+            !state.uncommitted.contains("DECRYPTED_SECRET"),
+            "{}",
+            state.uncommitted
+        );
+        assert!(
+            state.uncommitted.contains("+fn b() {}"),
+            "{}",
+            state.uncommitted
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

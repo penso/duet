@@ -39,6 +39,9 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         lists: VecDeque::new(),
         kicked: Kicked::default(),
         idle: None,
+        code: Arc::new(
+            code::Code::new(tma_protocol::code::CodeAccess::Off, &std::env::temp_dir()).await,
+        ),
         recorder: None,
         recording: None,
         made_room: Vec::new(),
@@ -470,5 +473,81 @@ async fn a_taken_handoff_drops_every_guest_to_read_only() -> anyhow::Result<()> 
         }),
         "{messages:?}"
     );
+    Ok(())
+}
+
+/// Code reads count against a guest's requests a minute, as input does:
+/// past the limit each is refused at once, never asked, and the person
+/// is told once.
+#[tokio::test]
+async fn code_reads_count_against_the_requests_a_minute() -> anyhow::Result<()> {
+    let (mut link, mut sent) = fake_link(Mode::ReadOnly).await?;
+    link.code = Arc::new(
+        code::Code::new(
+            tma_protocol::code::CodeAccess::Ask,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        )
+        .await,
+    );
+    link.rights.set_budget(crate::rights::Budget {
+        requests_per_minute: Some(1),
+        ..crate::rights::Budget::default()
+    });
+    let (surface, mut asked, mut notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let (events_tx, _events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    for request_id in 1..=3 {
+        let read = RelayMessage::Code {
+            request_id,
+            call: tma_protocol::code::CodeCall::ReadFile {
+                path: "src/main.rs".into(),
+                start_line: None,
+                end_line: Some(1),
+            },
+            guest: bo(),
+        };
+        link.on_relay(
+            read,
+            &events_tx,
+            &sink,
+            &supervisor,
+            &Ledger::new(Cap::default()),
+        )
+        .await?;
+    }
+    // The first read is asked; the person is not there.
+    let question = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the first read was not asked"))?;
+    let _ = question.reply.send(Answer::Unavailable);
+    // Reads 2 and 3 are refused at once by the rate; read 1 then, nobody
+    // having answered.
+    let mut over = Vec::new();
+    while over.len() < 2 {
+        let message = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the relay hung up"))?;
+        if let HostMessage::CodeResult {
+            request_id,
+            result: CodeResult::Error { message },
+        } = message
+            && message.contains("limits")
+        {
+            over.push(request_id);
+        }
+    }
+    assert_eq!(over, [2, 3], "the reads past a rate of one, refused");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(asked.try_recv().is_err(), "a read past the rate was asked");
+    let mut shown = Vec::new();
+    while let Ok(note) = notes.try_recv() {
+        shown.push(note.text);
+    }
+    let warnings = shown
+        .iter()
+        .filter(|text| text.contains("code reads for now: over"))
+        .count();
+    assert_eq!(warnings, 1, "told once: {shown:?}");
     Ok(())
 }

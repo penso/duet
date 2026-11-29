@@ -63,6 +63,9 @@ pub(crate) struct AcpArgs {
     pub(crate) ttl: Duration,
     /// Also a reviewer link (#19).
     pub(crate) reviewer: bool,
+    /// Whether guests may read the repository's code: the person's own
+    /// command line chose it, as with `tma share --code`.
+    pub(crate) code: tma_protocol::code::CodeAccess,
     /// Record the share on this machine; guests are told.
     pub(crate) record: bool,
     pub(crate) agent: Vec<OsString>,
@@ -185,6 +188,13 @@ async fn serve(
         View::Conversation,
         host::Offer {
             reviewers: args.reviewer,
+            code: args.code,
+            // Each ACP session has its own working directory, and the
+            // share follows the person between sessions: so do reads.
+            code_place: {
+                let proxy = proxy.clone();
+                crate::code::Place::Follow(Arc::new(move || proxy.shared_cwd()))
+            },
             ..host::Offer::default()
         },
         args.record.then(Store::open).transpose()?,
