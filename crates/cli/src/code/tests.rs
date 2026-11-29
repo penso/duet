@@ -413,3 +413,121 @@ async fn a_pending_question_does_not_block_other_reads() -> TestResult {
     }
     Ok(())
 }
+
+/// A repository `outer` on branch `feature` with a submodule `sub` (from
+/// `inner`) holding a `.env` and a filtered `prod.yml`, whose clean command
+/// leaves the mark `FILTER-RAN` in the outer root. The submodule has a
+/// committed bump on `feature`, and local changes on top.
+fn submodule_fixture(name: &str) -> Result<(Fixture, Fixture), Box<dyn std::error::Error>> {
+    let base = std::env::temp_dir().join(format!("tma-code-{name}-{}", std::process::id()));
+    let (inner, outer) = (base.join("inner"), base.join("outer"));
+    let _ = std::fs::remove_dir_all(&base);
+    let fixtures = (
+        Fixture {
+            root: outer.clone(),
+        },
+        Fixture { root: base },
+    );
+    std::fs::create_dir_all(&inner)?;
+    std::fs::create_dir_all(&outer)?;
+    git(&inner, &["init", "-q", "-b", "main"])?;
+    std::fs::write(inner.join(".env"), "API=old\n")?;
+    std::fs::write(inner.join(".gitattributes"), "prod.yml filter=crypt\n")?;
+    std::fs::write(inner.join("prod.yml"), "password: hunter2\n")?;
+    git(&inner, &["add", "-A"])?;
+    git(&inner, &["commit", "-qm", "inner"])?;
+    git(&outer, &["init", "-q", "-b", "main"])?;
+    std::fs::write(outer.join("lib.rs"), "fn one() {}\n")?;
+    git(&outer, &["add", "-A"])?;
+    git(&outer, &["commit", "-qm", "base"])?;
+    let inner_url = inner.to_string_lossy().into_owned();
+    git(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &inner_url,
+            "sub",
+        ],
+    )?;
+    git(&outer, &["commit", "-qm", "add sub"])?;
+    git(&outer, &["checkout", "-qb", "feature"])?;
+    let sub = outer.join("sub");
+    std::fs::write(sub.join(".env"), "API=committed-SECRET\n")?;
+    git(&sub, &["commit", "-qam", "bump"])?;
+    git(&outer, &["commit", "-qam", "bump sub"])?;
+    // Local changes in the submodule, and its filter set up only now so
+    // the setup itself never ran it.
+    std::fs::write(sub.join(".env"), "API=sk-live-SECRET\n")?;
+    std::fs::write(sub.join("prod.yml"), "password: hunter2\n")?;
+    let mark = outer.join("FILTER-RAN");
+    let clean = format!("touch '{}'; cat", mark.display());
+    git(&sub, &["config", "filter.crypt.clean", &clean])?;
+    Ok(fixtures)
+}
+
+/// Submodules are compared by commit only: their secrets never reach a
+/// diff, even when the host's git config asks for submodule diffs inline,
+/// and their filters never run.
+#[tokio::test]
+async fn submodules_keep_their_secrets_and_filters_out_of_diffs() -> TestResult {
+    for inline in [false, true] {
+        let (outer, _base) = submodule_fixture(if inline { "sub-inline" } else { "sub" })?;
+        if inline {
+            git(&outer.root, &["config", "diff.submodule", "diff"])?;
+        }
+        let repo = Repo::find(&outer.root).await.ok_or("no repo found")?;
+        for scope in [DiffScope::Working, DiffScope::Branch, DiffScope::All] {
+            let diff = repo.diff(scope, 0).await?;
+            assert!(
+                !diff.contains("SECRET"),
+                "{scope:?}, inline {inline}: {diff}"
+            );
+            assert!(!diff.contains(".env"), "{scope:?}, inline {inline}: {diff}");
+            if scope != DiffScope::Working {
+                assert!(
+                    diff.contains("Subproject commit"),
+                    "the bump shows as a commit: {diff}"
+                );
+            }
+        }
+        assert!(
+            !outer.root.join("FILTER-RAN").exists(),
+            "a diff ran the submodule's clean filter (inline {inline})"
+        );
+        let refused = repo.read("sub/.env", None, None).await;
+        assert!(refused.is_err(), "{refused:?}");
+        let refused = repo.read("sub/prod.yml", None, None).await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    Ok(())
+}
+
+/// A guest removed while the person is being asked reads nothing, even if
+/// the answer is yes.
+#[tokio::test]
+async fn kicked_while_asked_reads_nothing() -> TestResult {
+    let fixture = fixture("kick-asked")?;
+    let code = Arc::new(Code::new(CodeAccess::Ask, &fixture.root).await);
+    let (surface, mut questions, _notes, _live) = live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let kicked = Kicked::default();
+    let read = tokio::spawn({
+        let (code, supervisor, kicked) = (code.clone(), supervisor.clone(), kicked.clone());
+        async move {
+            code.serve(&guest("g1"), read_lib(), &supervisor, &kicked)
+                .await
+        }
+    });
+    let question = questions.recv().await.ok_or("not asked")?;
+    kicked.insert("g1".into());
+    let _ = question.reply.send(Answer::Once);
+    assert!(
+        !is_ok(&read.await?),
+        "a kicked guest read code after the yes"
+    );
+    Ok(())
+}

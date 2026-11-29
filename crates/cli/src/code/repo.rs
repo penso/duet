@@ -10,8 +10,11 @@
 //! one would run the driver's clean command. Every git call names
 //! [`UNFILTERED`] as its pathspec, so git skips them before running
 //! anything; external diff drivers, text conversion, and `core.fsmonitor`
-//! are off as well. With those, a read runs no program the repository
-//! configures.
+//! are off as well. Submodules are compared by their recorded commit only
+//! (`--ignore-submodules=dirty`, `--submodule=short`): their files fall
+//! under none of these rules, and checking a submodule for local changes
+//! would run its filters. With those, a read runs no program the
+//! repository configures.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -225,7 +228,16 @@ impl Repo {
         };
         let mut revs = vec![from.as_str()];
         revs.extend(to);
-        let mut names = vec!["diff", "--name-only", "-z", "--no-renames"];
+        // Submodules: only their recorded commit is compared. Their own
+        // files are outside every rule here (secret names, filters), and
+        // checking whether one is dirty runs its filters.
+        let mut names = vec![
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+        ];
         names.extend(&revs);
         names.extend(["--", UNFILTERED]);
         let changed = self.git(&names).await?;
@@ -236,6 +248,8 @@ impl Repo {
             "--no-textconv",
             "--no-color",
             "--no-renames",
+            "--ignore-submodules=dirty",
+            "--submodule=short",
         ]
         .iter()
         .chain(&revs)

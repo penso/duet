@@ -64,6 +64,14 @@ mod tests {
         }
     }
 
+    /// An agent's share never opens the code without the person (`on`
+    /// means `ask` there), so pi neither offers nor parses `code:on`.
+    #[test]
+    fn the_usage_offers_only_the_code_options_it_parses() {
+        assert!(!SOURCE.contains("code:on"));
+        assert!(SOURCE.contains("[code:off|code:ask]"));
+    }
+
     #[test]
     fn install_fills_in_the_binary_and_relay_as_string_literals() -> anyhow::Result<()> {
         let text = extension("/opt/my \"tma\"/tma", Some("https://relay.example"))?;

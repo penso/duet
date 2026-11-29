@@ -413,7 +413,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask|code:on] | status | stop | guests | kick <guest> | lock | unlock | audit";
+		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] | status | stop | guests | kick <guest> | lock | unlock | audit";
 
 	pi.registerCommand("tma", {
 		description: "Share this session with tma: share, status, stop, guests, kick, lock, audit",

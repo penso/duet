@@ -505,12 +505,18 @@ nothing is read from anywhere but the host's own disk, by the host.
   driver) are never read, listed, or diffed: the working copy of a
   git-crypt file is its plaintext. Every git call is limited to the
   pathspec `:(attr:!filter)`, so git skips them before running any
-  driver; `read_file` names the reason. Secret-looking paths
+  driver; `read_file` names the reason. Submodules are compared by their
+  recorded commit only (`--ignore-submodules=dirty`, `--submodule=short`,
+  whatever the host's `diff.submodule`): their files fall under none of
+  these rules, and checking one for local changes would run its filters.
+  Their files are not listed or read either. Secret-looking paths
   (`tma_protocol::code::is_secret_path`: `.env*`, key and certificate
   extensions, `*.tfstate`, `*.tfvars`, `*.ppk`, names holding `key`,
   `secret`, `credential`, or `password`, names holding `token` unless
   they are source or docs (`token.rs` is code, `token.json` a token),
-  `.ssh`, `.aws`, `.kube`, `kubeconfig`, `.netrc`, ...) are refused with a clear message, left
+  `.ssh`, `.aws`, `.kube`, `.docker`, `kubeconfig`, `.netrc`, `.s3cfg`,
+  `.my.cnf`, `.dev.vars`, `service-account*`, `id_rsa*` but not `*.pub`,
+  ...) are refused with a clear message, left
   out of listings, and excluded from diffs by pathspec (the diff header
   counts them). The match is on names only, never content: a secret
   in an ordinarily named file is read like any other, which the README

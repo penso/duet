@@ -292,8 +292,9 @@ inside the repository: no `..`, absolute paths, or symbolic links; never
 `.git`, files git ignores, files with a git `filter` attribute (git-crypt,
 LFS: their working copy may be the decrypted form of a secret), or
 secret-looking paths (`.env*`, `*.pem`, `*key*`, `*.tfstate`,
-`kubeconfig`, token files, credentials files, and the like), all of which
-are also left out of listings and diffs. Secrets are recognized by name only: a secret in a
+`kubeconfig`, `.docker/`, token files, credentials files, and the like),
+all of which are also left out of listings and diffs. A submodule shows
+only as its commit changing: its files are never diffed, listed, or read. Secrets are recognized by name only: a secret in a
 file with an ordinary name is shared like any other file, so keep code
 access off for repositories that hold such files. Diffs and files come in bounded pages (64 KiB; files
 up to 4 MiB). The audit log records which paths guests read, never their

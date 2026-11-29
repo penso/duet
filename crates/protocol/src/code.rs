@@ -168,10 +168,12 @@ fn is_secret_name(name: &str) -> bool {
         ".htpasswd",
         ".git-credentials",
         ".dockercfg",
-        "id_rsa",
-        "id_dsa",
-        "id_ecdsa",
-        "id_ed25519",
+        ".docker",
+        ".dev.vars",
+        ".s3cfg",
+        ".boto",
+        ".my.cnf",
+        ".mylogin.cnf",
         ".ssh",
         ".gnupg",
         ".aws",
@@ -199,7 +201,14 @@ fn is_secret_name(name: &str) -> bool {
         ".tfvars",
     ];
     const WORDS: &[&str] = &["key", "secret", "credential", "password", "passwd"];
+    // Private keys, also as copies (`id_rsa.bak`); `.pub` is the public half.
+    const KEYS: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+    // Cloud service account keys (`service-account.json`, `gcp-sa-key.json`
+    // is caught by "key").
+    const ACCOUNTS: &[&str] = &["service-account", "service_account", "serviceaccount"];
     name.starts_with(".env")
+        || (KEYS.iter().any(|key| name.starts_with(key)) && !name.ends_with(".pub"))
+        || (ACCOUNTS.iter().any(|word| name.contains(word)) && !is_source(&name))
         || EXACT.contains(&name.as_str())
         || EXTENSIONS.iter().any(|ext| name.ends_with(ext))
         || WORDS.iter().any(|word| name.contains(word))
@@ -262,6 +271,16 @@ mod tests {
             "ops/kubeconfig",
             "home/.kube/config",
             "putty/server.ppk",
+            ".docker/config.json",
+            "gcp/service-account.json",
+            "gcp/my_service_account.json",
+            ".dev.vars",
+            ".s3cfg",
+            ".my.cnf",
+            ".mylogin.cnf",
+            ".boto",
+            "id_rsa.bak",
+            "home/id_ed25519.old",
         ] {
             assert!(is_secret_path(path), "{path}");
         }
@@ -273,6 +292,9 @@ mod tests {
             "crates/relay/src/token.rs",
             "src/tokenizer.py",
             "docs/tokens.md",
+            "home/.ssh-notes.md",
+            "id_rsa.pub",
+            "src/service_account.rs",
         ] {
             assert!(!is_secret_path(path), "{path}");
         }
