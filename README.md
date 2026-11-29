@@ -297,7 +297,8 @@ minutes; in Codex, `$tma share`), or just say *"share this with
 Alex"*: the agent calls tma's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/tma status`,
 `/tma stop`, and `/tma inbox` do what they say; `/tma audit` shows who
-joined and every call guests made; `/tma reviews` and `/tma forward <n>`
+joined and every call guests made; `/tma handoff` hands the task to a guest
+(see [Hand off a task](#hand-off-a-task)); `/tma reviews` and `/tma forward <n>`
 read and forward reviewers' notes; `/tma cap` caps what guests cost (see
 [What guests cost you](#what-guests-cost-you)). In Codex every one of these is `$tma`
 (`$tma inbox`, ...), and tma names them that way in its dialogs and in
@@ -379,6 +380,32 @@ but not send. An answer faster than a person could give (under 0.6 s) is
 never taken as yours: tma asks once more, and a harness that keeps
 answering by itself is no longer asked. The inbox only holds prompts you approved, for harnesses that
 cannot take them directly.
+
+### Hand off a task
+
+`/tma handoff [guest] [note]` (or *"let Alex take over"*) passes the task
+your agent works on to a guest's agent, to continue on its own machine. tma
+builds a package: the share's conversation, the git branch with its commits
+not on the base and the uncommitted changes as patches, and the note. It
+never reads ignored files, leaves out files that look like secrets (the same
+paths code access refuses: `.env`, keys, `.tfstate`, ...), files with a git
+filter (git-crypt, LFS), files whose changes touch a token, and binary files,
+and refuses work over
+256 KiB of patches (or 1 MiB as sent) rather than cut it (push the branch first: pushed commits are not carried).
+You see its summary in your harness's dialog, the `tma approve` pane, or your
+ACP client, and say yes before anything leaves (never on the host page: the
+relay serves it, and could answer for you). The guest calls `take_handoff`, saves the
+git block it returns (a file with two blocks is refused, so text planted in
+the conversation never passes for yours), and runs:
+
+```bash
+tma handoff apply handoff.txt   # in a clean clone: makes branch handoff/<branch>
+```
+
+It checks each patch's checksum, refuses a dirty tree, starts from your
+commit (or your base, with your commits applied as one), and applies your
+uncommitted changes. Once taken, guests drop to read-only so you can
+follow along (`then: stop` ends the share instead).
 
 Every guest has a name (its MCP client's, or one it sets), shown on each
 approval and note. `/tma guests` lists who is connected, `/tma kick <name>`
@@ -582,6 +609,7 @@ Guest tools:
 | `send_message` | A note to the human, never typed |
 | `post_review` | Reviewers only: a review note for the human, never typed |
 | `set_name` | Tell the host who you are |
+| `take_handoff` | Take the task the host handed you, with its git state |
 | `read_diff` | The host's changes as a unified diff: uncommitted, the branch's commits, or both |
 | `list_files` | Paths in the host's repository |
 | `read_file` | One text file of the repository, with line numbers |
@@ -741,6 +769,7 @@ and opencode as guests:
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
 - [x] Structured sharing of any ACP session (`tma acp`, Zed and others)
 - [x] Named guests: list, kick one, lock the link to newcomers
+- [x] Handoffs: a guest's agent takes over the task, git state included
 - [x] What guests cost: tokens and cost per guest, with caps
 - [x] Per-guest modes (time-boxed), budgets, and rules on guest prompts
 - [x] Recording and replay: `--record`, `tma replay`, `tma recordings`
@@ -755,7 +784,7 @@ and opencode as guests:
 |---|---|
 | [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
 | [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints, and the same session served in-process (`local`) for encrypted shares |
-| [`tma`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `relay`, `replay`, `recordings`, `specialist` |
+| [`tma`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `handoff`, `relay`, `replay`, `recordings`, `specialist` |
 
 [docs/design.md](docs/design.md) holds the design, decisions, and open
 questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.

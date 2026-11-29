@@ -245,6 +245,12 @@ fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, 
             ),
         ),
         Request::Input(_) => ("Let it through to your agent", FROM.into()),
+        Request::Handoff(_) => (
+            "Send it to the guest",
+            "Your agent asks to hand this task over. A yes sends that guest the conversation, \
+             the git branch, and the patches above; nothing leaves on a no."
+                .into(),
+        ),
     }
 }
 

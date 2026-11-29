@@ -183,9 +183,14 @@ impl Surface for Page {
 
     /// Never bypass: it turns supervision off, so only a surface on this
     /// machine may grant it, never a link that could leak (or the relay
-    /// that serves the page).
+    /// that serves the page). Never a handoff either: it sends the host's
+    /// uncommitted work, which the relay never sees otherwise, and the
+    /// relay serves this page and says whether it is open, so it could
+    /// answer yes itself.
     fn can_ask(&self, asked: &Asked) -> bool {
-        self.reach().asks && !asked.gives_bypass()
+        self.reach().asks
+            && !asked.gives_bypass()
+            && !matches!(asked.request, crate::surface::Request::Handoff(_))
     }
 
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
@@ -329,6 +334,23 @@ mod tests {
         // A late second answer changes nothing.
         assert_eq!(page.answered(id, true), None);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_handoff_is_never_asked_on_the_page() {
+        // The relay serves the page and reports it open: it could say yes
+        // to a handoff the person refused, and get the host's patches.
+        let (page, mut out) = Page::new();
+        page.set_open(true);
+        let supervisor = Supervisor::new(Vec::new()).with_companion(Some(Arc::new(page.clone())));
+        let asked = Asked {
+            who: "the first guest to take it".into(),
+            request: Request::Handoff("branch feat-x, 2 files 1 KB (a.rs, b.rs)".into()),
+        };
+        assert!(!page.can_ask(&asked));
+        assert!(!supervisor.can_ask(&asked), "nobody else to ask");
+        assert_eq!(supervisor.ask(&asked).await, Answer::Unavailable);
+        assert!(out.try_recv().is_err(), "the page was never asked");
     }
 
     #[tokio::test]

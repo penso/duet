@@ -40,6 +40,7 @@ use crate::{
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+pub(crate) mod handoff;
 mod opening;
 mod record;
 
@@ -145,6 +146,8 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
+    /// A handoff's snapshot or offer (`host::handoff`).
+    Handoff(handoff::Ask),
     /// Tell the supervisor something, on every surface. Safe to print.
     Note(String),
     /// Refuse a guest's input for its cap, found before anyone is asked or
@@ -210,6 +213,7 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
+    handoff: handoff::State,
     /// Whether and what guests may read of the repository.
     code: SharedCode,
     /// Where what guests are sent, and what they do, is recorded.
@@ -400,6 +404,7 @@ impl Link {
                 self.conn.output(bytes).await?;
             },
             Event::Conversation { text, idle } => {
+                self.handoff.conversation.clone_from(&text);
                 self.record(Entry::Conversation(&text), supervisor).await;
                 self.conn.send(&HostMessage::Conversation { text }).await?;
                 if turn_ended(self.idle, idle) {
@@ -425,6 +430,7 @@ impl Link {
                     }
                 });
             },
+            Event::Handoff(ask) => self.on_handoff(ask).await?,
             Event::Resize(size) => {
                 self.record(Entry::Resize(size), supervisor).await;
                 self.conn.send(&HostMessage::Resize { size }).await?;
@@ -713,6 +719,8 @@ impl Link {
                     self.guest_note(note, supervisor).await;
                 }
             },
+            RelayMessage::HandoffOffered { kept } => self.handoff_offered(kept, supervisor).await,
+            RelayMessage::HandoffTaken { guest } => self.took(guest, events_tx, supervisor).await?,
             RelayMessage::Code {
                 request_id,
                 call,

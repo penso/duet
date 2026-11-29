@@ -113,6 +113,7 @@ fn field(request: &Request) -> &'static str {
         Request::Grant { .. } => {
             "Give guests this? Your agent asks, but a guest may have asked it to."
         },
+        Request::Handoff(_) => "Send it to the guest? Nothing leaves on a no.",
         Request::Code { .. } => {
             "Let this guest read the code, read-only, until the share ends? It comes from a \
              guest of your shared session, not from you."

@@ -38,6 +38,8 @@ pub(crate) enum Change {
     Conversation,
     Mode,
     GuestNote,
+    /// The host offered a handoff (`take_handoff`).
+    Handoff,
     /// A room message was posted, or the host opened or closed the room.
     Room,
     /// The host's agent finished a turn: it went from working to idle.
@@ -46,12 +48,13 @@ pub(crate) enum Change {
     Ended,
 }
 
-const KINDS: [Change; 8] = [
+const KINDS: [Change; 9] = [
     Change::Screen,
     Change::Size,
     Change::Conversation,
     Change::Mode,
     Change::GuestNote,
+    Change::Handoff,
     Change::Room,
     Change::TurnEnded,
     Change::Ended,

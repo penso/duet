@@ -118,6 +118,7 @@ pub(crate) async fn open(
         recording,
         made_room,
         close_by: None,
+        handoff: super::handoff::State::default(),
     })
 }
 

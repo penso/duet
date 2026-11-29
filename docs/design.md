@@ -209,8 +209,9 @@ Hosts: `tma share -- <cmd>` wraps any CLI agent. Sharing a session that is
    `share_wait`, `share_post`, `share_audit`, the guest tools
    (`share_guests`, `share_kick`, `share_lock`, `share_guest_mode`,
    `share_limits`, `share_rules`, `share_cap`), the room's `share_room_*`
-   tools (see [Room](#room)), `specialists`, and `ask_specialist` (see
-   [Specialists](#specialists)), plus a `/tma` slash command per harness.
+   tools (see [Room](#room)), `share_handoff` (see [Handoff](#handoff)),
+   `specialists`, and `ask_specialist` (see [Specialists](#specialists)),
+   plus a `/tma` slash command per harness.
 2. The agent calls `share` when asked (or on `/tma share`) ("share this with Alex") or
    when it decides to. The harness's own tool approval is the human check;
    `tma install` must not auto-allow it.
@@ -654,6 +655,7 @@ code-access questions (`Request::Code`), whole, like the bar.
 | `send_keys`       | mode  | Named keys or characters; critical       |
 | `interrupt`       | mode  | Escape; always critical                  |
 | `set_name`        | any   | Tell the host who you are                |
+| `take_handoff`    | any   | The task the host handed this guest      |
 | `read_diff`       | code  | Unified diff: working, branch, or all    |
 | `list_files`      | code  | Repository paths, paged                  |
 | `read_file`       | code  | One text file, numbered, by line range   |
@@ -774,7 +776,7 @@ nothing is read from anywhere but the host's own disk, by the host.
 Each relay session keeps a change sequence (`crates/relay/src/changes.rs`,
 a `tokio::sync::watch`), bumped on every screen output, resize,
 conversation update, mode change, guest note, room message or room
-opening and closing (`room`), and when the session ends.
+opening and closing (`room`), handoff offer, and when the session ends.
 `read_screen` and `read_conversation` report it as `seq`.
 `wait_for_change { since?, timeout_secs? }` answers at once if the sequence
 differs from `since` (omitted: wait for the next change), else when it
@@ -835,6 +837,121 @@ Each MCP connection is a guest with its own identity:
   only guest prompts, and its contract has no withdraw, so the person can
   still allow it there. tma checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
+
+## Handoff
+
+The host passes the task its agent works on to a guest's agent ("take the
+wheel"), which continues it on its own machine. Only `tma mcp` shares offer
+it (`share_handoff { guest?, note?, then? }`, `/tma handoff [guest]`); `tma
+share` and `tma acp` shares have no handoff command yet, though the ACP
+client's dialog can ask one (in the shared session, like a mode request).
+
+- **Package** (`tma_protocol::handoff::Package`): the share's label, the
+  host's note (200 characters at most), the conversation the share last sent
+  (its last 64 KiB; empty for a screen share, which guests read live), and
+  the git state (`GitState`): branch, head, a remote branch that has it
+  (`pushed`), the base (the remote's default branch, else `main` or
+  `master`) and the merge base, the commits not on it (100 at most), and two
+  patches: `committed` (base to head, left out when pushed) and
+  `uncommitted` (head to the working tree, plus untracked files that are not
+  ignored, 200 at most). Both together are at most 256 KiB, the rendered
+  block at most `MAX_BLOCK_BYTES` (hex-carried lines and long commit
+  subjects grow it past the patches; `parse` reads files up to 4 MiB,
+  room for a whole saved result around it), and the whole
+  package at most 1 MiB less 16 KiB as JSON (`MAX_WIRE_BYTES`: control
+  characters take six bytes there, and an oversized frame would end the
+  share), else the handoff is refused before the person is asked: never
+  cut.
+- **Collecting** (`crates/cli/src/handoff/git.rs`): `git` as a subprocess,
+  output bounded, every diff with `--binary --no-renames --no-ext-diff
+  --no-textconv` and fixed prefixes whatever the user's config says.
+  Ignored files are never read; files with secret names, by the rule code
+  access uses (`tma_protocol::code::is_secret_path`, so a handoff never
+  carries a file a guest could not read: `.env*`, keys, certificates,
+  credential stores, `.tfstate`, `token.json`, ...), files with a git
+  filter (git-crypt, LFS: their working copy may be decrypted, as for
+  code access), files with a key marker on
+  any patch line, added, removed, or context (armored private keys of any
+  kind and `aws_secret_access_key` in any case; GitHub, GitLab, Slack,
+  Anthropic, OpenAI, Stripe, npm, Google, and AWS key prefixes), files
+  that are not UTF-8, binary files (their content cannot be checked),
+  symlinks, and large files are left out and named as withheld. No
+  environment is ever read. Withholding is per file across both patches:
+  a file withheld from one is left out of the other too, so the rest still
+  applies.
+- **Visibility**: the person reviews the summary before it leaves, as a
+  question on the share's surfaces (`Request::Handoff`), never the host
+  page: the relay serves the page and reports whether it is open, so a
+  dishonest one could answer yes itself and receive patches it never sees
+  otherwise (`Page::can_ask`, as for bypass). The summary: branch, commit
+  count, files by name when they fit the surface (else counted), sizes,
+  withheld files, what happens once taken, and the note, escaped. With no
+  surface that can show it whole, nothing is sent. A yes sends
+  `HostMessage::Handoff { guest, package }`. The relay answers
+  `RelayMessage::HandoffOffered { kept }`; the agent hears success only
+  with `kept`, and a relay that predates handoffs (no answer by its next
+  guest list) or refuses the package is reported as not handed off.
+- **Relay**: keeps one offer per session (a new one replaces it; one it
+  refuses drops the earlier one), bounded again (`Package::check`), bumps `wait_for_change` with
+  `handoff`, and `session_info` tells the guest it is for. `take_handoff`
+  answers the guest it names, or the first guest to take it, which then
+  becomes the only one. Reviewers never take one (`Action::TakeHandoff`,
+  denied to `Role::Reviewer` by `Mode::decide_as`): the tool is hidden
+  from them, their take neither succeeds nor binds the offer, and the host
+  refuses to name one as the target before the person is asked; it returns instructions (untrusted data, review
+  before running, what was withheld), the note and conversation, and the
+  git block. The instructions are fixed text; everything the host wrote
+  (branch, withheld names, note, conversation) comes as
+  `<tma-untrusted source="handoff">`, and the git block as
+  `<tma-untrusted source="handoff git state">`
+  (see [Into guest agents](#into-guest-agents)), with every line of the note and conversation that could start
+  a block quoted (`> tma handoff 1`, `handoff::quoted`, which defuses
+  first, so a hidden character cannot hide such a line until the frame
+  strips it), and `parse`
+  refuses header values with control or invisible characters, since
+  `apply` prints them. The first take sends `RelayMessage::HandoffTaken`; the take is
+  in the audit log like any call, and the relay logs the offer. Relays and
+  hosts that predate these messages ignore them.
+- **After** (the link's side: `crates/cli/src/host/handoff.rs`): once
+  taken, the host notes it, and with `then: read-only` (the
+  default) drops guests to read-only, every one of them: the share's mode,
+  and each guest's own mode (`Rights::cap`, #23), even when the share's
+  was read-only already, keeping the share open to follow the
+  new driver; `then: stop` ends the share. A recorded share (`--record`)
+  keeps the offer, a refusal, and the take as events in its audit trail,
+  never the package: the host's patches stay out of recordings. The instructions ask the new
+  driver to say so with `send_message` and to share its own session back.
+- **Text block** (`GitState::render` and `parse`): a `tma handoff 1` line,
+  header fields, each patch after a `patch <name> <sha256>` line, and `end`.
+  Patch lines never look like those markers (checked on both sides), so no
+  lengths are needed, and text around the block is ignored. The block
+  starts at a line that is exactly `tma handoff 1`, and a file with more
+  than one such line is refused, so a block planted in the host's text
+  never passes for the host's (the relay quotes such lines). A patch that
+  misses its checksum is refused, except for the one change agents make
+  when they save text (below). The block never holds markup a frame would
+  defuse: header values are defused, and a patch line `defuse` would change
+  (tma's or a harness's tags, `[tma`, hidden characters, a `<` or `[` at
+  its end the next line could complete, or a leading `~`) is carried as `~`
+  and its bytes in hex, decoded before the checksum. So the framed block
+  is the block, byte for byte. The other change agents make when they
+  save text: a blank line inside a text hunk lost its space,
+  which is put back and checked again.
+- **Applying** (`tma handoff apply <file> [--branch]`): refuses a dirty
+  tree (untracked files included, whatever `status.showUntrackedFiles`
+  says) and an existing branch; checks out
+  `handoff/<branch>` at the host's head when this clone has it, else at the
+  merge base, applying `committed` with `git apply --index` and committing
+  it as one commit listing the host's; then `git apply` of `uncommitted`,
+  left unstaged. `git apply` refuses paths outside the repository and in
+  `.git`. Every git command tma runs has `core.hooksPath=/dev/null`: a
+  repository whose hooks are tracked files would otherwise run what the
+  patch wrote there on checkout or commit. On any failure it resets, checks
+  out the previous branch, and deletes the new one. What it prints is
+  tma's, except the host's names for things, which come framed since the
+  guest agent reads its output: withheld files as
+  `<tma-untrusted source="handoff withheld">`, and the remote branches an
+  error names (`pushed`, the base) as `source="handoff remote"`.
 
 ## Guest usage and caps
 
@@ -1210,8 +1327,8 @@ session, reviews each turn, and posts notes; it never types.
   refuses reviewers for now: a second secret, dial key, and tunnel key
   would do it.
 - **Policy.** `Mode::decide_as(Role::Reviewer, ..)` allows reads,
-  `send_message`, and `Action::Review`, and denies input and mode requests
-  in every mode; `Action::Review` is denied to plain guests. The relay
+  `send_message`, and `Action::Review`, and denies input, mode requests,
+  and taking a handoff (`Action::TakeHandoff`) in every mode; `Action::Review` is denied to plain guests. The relay
   checks it and hides the tools a role cannot use, and the host checks it
   again on every `Input` and `ModeRequest`, so a reviewer's input is
   refused even in bypass. A dishonest relay could still forge a plain
@@ -1761,7 +1878,8 @@ person for the guest.
   escapes, with a line before the block counting them, instead of being
   dropped, since in code they change meaning (`isAdmin` and `isAdmin`
   plus a zero-width joiner are two variables) and a review must see
-  them. `tma join`'s human viewer
+  them. `take_handoff` frames the host's note and conversation and its git
+  block ([Handoff](#handoff)). `tma join`'s human viewer
   unwraps it (`untrusted_body`); it shows the defused text (`&lt;`,
   `(tma`) in the rare places the screen held such markup. The browser
   viewer at the join link is for people: it puts the screen in the page as
@@ -1834,7 +1952,7 @@ sequenceDiagram
 | Crate          | Role                                         |
 |----------------|----------------------------------------------|
 | `tma-protocol` | Wire types and access policy                 |
-| `tma` (cli)    | `share`, `acp`, `join`, `mcp`, `install`, `doctor`, `relay`, `specialist` |
+| `tma` (cli)    | `share`, `acp`, `join`, `mcp`, `install`, `doctor`, `handoff`, `relay`, `specialist` |
 | `tma-relay`    | axum, WSS for hosts, HTTP MCP, local session |
 
 Dependencies include `tokio`, `portable-pty`, `vt100`, `axum`, and

@@ -24,6 +24,7 @@ use crate::{
     changes::{Change, Changes},
     code::Waiters,
     guest::Guests,
+    handoff::Offer,
     room::Room,
     token::TokenHash,
     web::Desk,
@@ -73,6 +74,8 @@ pub(crate) struct Session {
     /// What guests wait on with `wait_for_change`.
     pub(crate) changes: Changes,
     pub(crate) guests: Guests,
+    /// The task the host offers a guest to continue.
+    pub(crate) handoff: Option<Offer>,
     /// The chat among the host and its guests.
     pub(crate) room: Room,
     /// Its guests and what they did.
@@ -124,6 +127,7 @@ impl Session {
             conversation: String::new(),
             changes: Changes::default(),
             guests: Guests::default(),
+            handoff: None,
             room: Room::default(),
             screen: {
                 let (rows, cols) = dims(size);
@@ -258,6 +262,16 @@ impl Session {
             HostMessage::PageAsk { id, who, text } => self.desk.ask(id, who, text),
             HostMessage::PageForget { id } => self.desk.forget(id),
             HostMessage::PageNote { text, confirm } => self.desk.note(text, confirm),
+            HostMessage::Handoff { guest, package } => {
+                let bytes = package.size();
+                self.audit.handoff_offered(guest.as_deref(), bytes);
+                self.handoff = Offer::new(guest, *package);
+                let kept = self.handoff.is_some();
+                if kept {
+                    self.changes.bump(Change::Handoff);
+                }
+                return Applied::Reply(RelayMessage::HandoffOffered { kept });
+            },
             HostMessage::SetCode { code } => self.code = code,
             HostMessage::CodeResult { request_id, result } => {
                 self.code_waiters.resolve(request_id, result);

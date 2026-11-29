@@ -322,7 +322,8 @@ fn initialize(session: &SharedSession, guest: &Guest, params: &Value) -> Value {
              Call session_info, then read what it says to read. To follow along, call \
              wait_for_change with the seq you last read instead of sleeping between reads. \
              If you know whose agent you are, call set_name with that person's name, so \
-             the host knows who you are. room_read and room_post are a chat with the host \
+             the host knows who you are. If session_info or wait_for_change says the host \
+             handed you its task, call take_handoff. room_read and room_post are a chat with the host \
              and the other guests, apart from the host's agent. {UNTRUSTED_READS} A human \
              supervises this session and approves input your mode does not allow \
              outright.{recorded}",

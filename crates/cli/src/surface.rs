@@ -57,6 +57,9 @@ use crate::host::{Answer, Note, Question, REVIEW_LIMIT, describe, escaped, what}
 pub(crate) enum Request {
     Input(Input),
     Mode(Mode),
+    /// The host's own agent asks to hand the task to `who`: this summary,
+    /// already safe to print, of everything that would leave.
+    Handoff(String),
     /// Read this repository's code, read-only, for the rest of the share.
     /// `repo` is its name, already safe to print.
     Code {
@@ -89,6 +92,12 @@ impl Asked {
         let line = match &self.request {
             Request::Input(input) => describe(&self.who, input)?,
             Request::Mode(mode) => format!("{} asks for mode {mode}", self.who),
+            Request::Handoff(summary) => {
+                format!(
+                    "your agent asks to hand this task to {}: {summary}",
+                    self.who
+                )
+            },
             Request::Code { repo } => format!(
                 "{} wants to read this repo's code ({repo}), read-only, for the share",
                 self.who
@@ -115,6 +124,9 @@ impl Asked {
             },
             Request::Input(input) => format!("{} via tma wants to {}", self.who, what(input)),
             Request::Mode(mode) => format!("{} via tma asks for mode {mode}", self.who),
+            Request::Handoff(summary) => {
+                format!("tma: hand this task to {}? {summary}", self.who)
+            },
             Request::Code { repo } => format!(
                 "{} via tma wants to read this repo's code ({repo}), read-only, until the \
                  share ends",
@@ -131,7 +143,7 @@ impl Asked {
         match &self.request {
             Request::Mode(mode) => *mode == Mode::Bypass,
             Request::Grant { bypass, .. } => *bypass,
-            Request::Input(_) | Request::Code { .. } => false,
+            Request::Input(_) | Request::Code { .. } | Request::Handoff(_) => false,
         }
     }
 
@@ -143,7 +155,10 @@ impl Asked {
                 let note = format!("delivering for {}: {}", self.who, what(input));
                 Some(self.warned(note))
             },
-            Request::Mode(_) | Request::Code { .. } | Request::Grant { .. } => None,
+            Request::Mode(_)
+            | Request::Code { .. }
+            | Request::Grant { .. }
+            | Request::Handoff(_) => None,
         }
     }
 
@@ -153,7 +168,12 @@ impl Asked {
     pub(crate) fn warning(&self) -> Option<String> {
         match &self.request {
             Request::Input(input) => injection::warning(&input.injection_flags()),
-            Request::Mode(_) | Request::Code { .. } | Request::Grant { .. } => None,
+            // The host's own agent asks, with a summary tma wrote: no
+            // guest text is in it.
+            Request::Mode(_)
+            | Request::Code { .. }
+            | Request::Grant { .. }
+            | Request::Handoff(_) => None,
         }
     }
 
@@ -258,6 +278,12 @@ impl Supervisor {
             shown |= surface.show_input(text).await;
         }
         shown
+    }
+
+    /// Whether a surface, the companion included, can ask this question
+    /// whole now: [`Self::ask`] asks there.
+    pub(crate) fn can_ask(&self, asked: &Asked) -> bool {
+        self.all().any(|surface| surface.can_ask(asked))
     }
 
     /// Ask on the first surface that can ask this question whole, and on

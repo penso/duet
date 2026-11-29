@@ -18,6 +18,7 @@ use crate::{
     changes::{Change, DEFAULT_WAIT, MAX_WAIT, QUIET, Until},
     code,
     guest::summary,
+    handoff,
     mcp::INVALID_PARAMS,
     room,
     session::{HostAnswer, SharedSession, lock},
@@ -121,6 +122,7 @@ pub(crate) fn list(role: Role) -> Value {
                 },
                 Some("request_mode") => Action::RequestMode { mode: Mode::Bypass },
                 Some("post_review") => Action::Review,
+                Some("take_handoff") => Action::TakeHandoff,
                 Some("room_post") => Action::RoomPost,
                 _ => return true,
             };
@@ -162,7 +164,7 @@ fn all_tools() -> Value {
         },
         {
             "name": "wait_for_change",
-            "description": "Wait until the session changes, instead of sleeping and polling: returns as soon as the change sequence moves past `since`, or after the timeout. Answers the new seq and what changed (screen, size, conversation, mode, guest_note, room, ended); then read again and call this with the new seq.",
+            "description": "Wait until the session changes, instead of sleeping and polling: returns as soon as the change sequence moves past `since`, or after the timeout. Answers the new seq and what changed (screen, size, conversation, mode, guest_note, room, handoff, ended); then read again and call this with the new seq.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -214,6 +216,12 @@ fn all_tools() -> Value {
             "name": "send_message",
             "description": "Show a short note to the human supervisor. It is not typed into the agent.",
             "inputSchema": text("The note."),
+        },
+        {
+            "name": "take_handoff",
+            "description": "Take the task the host handed you to continue, once session_info or wait_for_change says a handoff waits: the host's note, the conversation, and its git state as patches, with how to apply them.",
+            "inputSchema": no_args,
+            "annotations": { "readOnlyHint": true },
         },
         {
             "name": "post_review",
@@ -380,6 +388,10 @@ pub(crate) async fn call(
                 change: GuestChange::Renamed,
             });
             Ok(ok(format!("The host now sees you as `{name}`.")))
+        },
+        "take_handoff" => {
+            args::<NoArgs>(name, call.arguments)?;
+            Ok(handoff::take(session, guest))
         },
         code if code::TOOLS.contains(&code) => {
             code::call(session, guest, code, call.arguments).await
@@ -685,8 +697,17 @@ fn session_info(session: &SharedSession, guest: &Guest) -> String {
         View::Screen => ("terminal screen", "read_screen"),
         View::Conversation => ("agent conversation", "read_conversation"),
     };
+    let handoff = {
+        let guard = lock(session);
+        guard
+            .handoff
+            .as_ref()
+            .filter(|offer| offer.is_for(guard.mode, guest))
+            .map(|_| "The host handed this task to you: call take_handoff.")
+    };
     json!({
         "shared": info.label,
+        "handoff": handoff,
         "you": { "id": guest.id, "name": guest.name, "client": guest.client, "role": guest.role },
         "view": view,
         "read_with": read_with,

@@ -22,7 +22,7 @@ use crate::{
     channel,
     client_source::{self, Feed},
     elicit::Elicitation,
-    guests, harness,
+    guests, handoff, harness,
     host::{self, Event},
     inbox::Inbox,
     invite,
@@ -488,6 +488,23 @@ async fn call(
                 "Open to new guests again: the link works for anyone who has it."
             }
             .into())
+        },
+        "share_handoff" => {
+            let Some(share) = active.as_ref() else {
+                return error_result("Not shared: share first, then hand off to a guest.".into());
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let args: handoff::Args = match serde_json::from_value(arguments) {
+                Ok(args) => args,
+                Err(error) => return error_result(format!("bad arguments: {error}")),
+            };
+            match handoff::offer(&share.events, &share.supervisor, &share.label, args).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
         },
         "share_room_post" | "share_room_read" | "share_room_mute" | "share_room_close" => {
             let Some(share) = active.as_ref() else {

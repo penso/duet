@@ -70,6 +70,18 @@ impl Audit {
         self.record(Some(guest), client, event);
     }
 
+    /// The host offered a handoff: logged here; the host knows already,
+    /// and the take is a tool call like any other.
+    pub(crate) fn handoff_offered(&self, guest: Option<&str>, bytes: usize) {
+        info!(
+            target: "tma_relay::audit",
+            session_id = %self.session_id,
+            guest = guest.unwrap_or("-"),
+            bytes,
+            "handoff offered",
+        );
+    }
+
     fn record(&mut self, guest: Option<&Guest>, client: Client, event: AuditEvent) {
         self.seq += 1;
         let entry = AuditEntry {

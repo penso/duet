@@ -207,6 +207,7 @@ async fn recording_link(conn: Conn, name: &str) -> anyhow::Result<(Link, PathBuf
         recording: Some(path.clone()),
         made_room: Vec::new(),
         close_by: None,
+        handoff: handoff::State::default(),
     };
     Ok((link, path))
 }
@@ -421,6 +422,76 @@ async fn room_posts_and_the_hosts_room_actions_are_recorded() -> anyhow::Result<
     ] {
         assert!(recorded.contains(line), "missing {line:?} in {recorded}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A handoff is in the audit trail of a recorded share, as events: the
+/// offer and its take, never the package with the host's patches.
+#[tokio::test]
+async fn a_handoff_is_recorded_without_its_patches() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("tma-host-handoff-rec-{}", std::process::id()));
+    let (link, mut relay) = fake_relay_recording(Some(Store::at(dir.clone()))).await?;
+    let path = link.recording.clone().context("not recording")?;
+    let (events_tx, events) = mpsc::channel(8);
+    let (typed, _keys) = std::sync::mpsc::channel();
+    let run = tokio::spawn(link.run(
+        events,
+        events_tx.clone(),
+        Sink::Pty(typed),
+        Supervisor::new(Vec::new()),
+        Ledger::new(Cap::default()),
+    ));
+    let package = tma_protocol::handoff::Package {
+        from: "claude".into(),
+        git: Some(tma_protocol::handoff::GitState {
+            head: "a".repeat(40),
+            uncommitted: "diff --git a/a b/a\n+UNPUSHED_WORK\n".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (kept, offered) = oneshot::channel();
+    events_tx
+        .send(Event::Handoff(handoff::Ask::Offer {
+            guest: None,
+            package: Box::new(package),
+            then: crate::handoff::Then::ReadOnly,
+            kept,
+        }))
+        .await?;
+    // The relay keeps it, then a guest takes it.
+    loop {
+        let message = relay.next().await.context("the link closed")??;
+        if message
+            .to_text()
+            .is_ok_and(|text| text.contains("\"handoff\""))
+        {
+            break;
+        }
+    }
+    for reply in [
+        RelayMessage::HandoffOffered { kept: true },
+        RelayMessage::HandoffTaken { guest: alex() },
+    ] {
+        relay
+            .send(Message::Text(serde_json::to_string(&reply)?.into()))
+            .await?;
+    }
+    assert!(offered.await?, "the relay's answer reached the offer");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    events_tx.send(Event::Stop).await?;
+    run.await??;
+    let recorded = std::fs::read_to_string(&path)?;
+    for line in [
+        "handoff offered; it waits for the guest to take it",
+        "guest Alex (codex, g1) took the handoff",
+        "guests are now in mode read-only",
+        "the share ended",
+    ] {
+        assert!(recorded.contains(line), "missing {line:?} in {recorded}");
+    }
+    assert!(!recorded.contains("UNPUSHED_WORK"), "{recorded}");
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

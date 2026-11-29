@@ -622,6 +622,31 @@ async fn the_client_dialog_asks_and_only_allow_lets_through() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn the_client_dialog_asks_for_a_handoff_whole() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);
+    let asked = Asked {
+        who: "the first guest to take it".into(),
+        request: Request::Handoff("branch feat-x, 2 files 1 KB (a.rs, b.rs)".into()),
+    };
+    // Asked outside any guest's route, in the shared session.
+    let answer = tokio::spawn({
+        let dialog = dialog.clone();
+        async move { dialog.ask(&asked).await }
+    });
+    let request = question(&mut rig.client).await?;
+    assert_eq!(request["params"]["sessionId"], "s1");
+    assert_eq!(
+        request["params"]["toolCall"]["title"],
+        "tma: hand this task to the first guest to take it? branch feat-x, 2 files 1 KB (a.rs, \
+         b.rs)"
+    );
+    rig.client.send(&pick(&request, "tma-allow")).await?;
+    assert_eq!(answer.await?, Answer::Once);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_client_dialog_flags_a_prompt_that_looks_like_an_injection() -> anyhow::Result<()> {
     let mut rig = with_session().await?;
     let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);

@@ -46,6 +46,7 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         recording: None,
         made_room: Vec::new(),
         close_by: None,
+        handoff: handoff::State::default(),
     };
     Ok((link, sent))
 }
@@ -440,6 +441,38 @@ async fn a_recorded_share_records_refusals_by_rule() -> anyhow::Result<()> {
         assert!(recorded.contains(line), "missing {line:?} in {recorded}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Once a guest takes the handoff, every guest is read-only: those with a
+/// mode of their own (#23) too, even when the share's was already.
+#[tokio::test]
+async fn a_taken_handoff_drops_every_guest_to_read_only() -> anyhow::Result<()> {
+    let (mut link, mut sent) = fake_link(Mode::ReadOnly).await?;
+    let supervisor = Supervisor::default();
+    let (events_tx, _events) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let now = Instant::now();
+    link.rights.grant("g1", Mode::Auto, None, now);
+    link.handoff.after = Some(crate::handoff::Then::ReadOnly);
+    let taken = RelayMessage::HandoffTaken { guest: bo() };
+    link.on_relay(
+        taken,
+        &events_tx,
+        &sink,
+        &supervisor,
+        &Ledger::new(Cap::default()),
+    )
+    .await?;
+    assert_eq!(link.rights.mode_of(Some(&alex()), now), Mode::ReadOnly);
+    let messages = sent_so_far(&mut link, &mut sent, &events_tx, &supervisor).await?;
+    assert!(
+        messages.contains(&HostMessage::GuestMode {
+            guest: "g1".into(),
+            mode: None,
+        }),
+        "{messages:?}"
+    );
     Ok(())
 }
 

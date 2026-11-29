@@ -154,6 +154,9 @@ pub enum Action {
     RoomPost,
     /// A review note for the supervisor (`post_review`); never typed.
     Review,
+    /// Take the task the host handed off (`take_handoff`) and drive it on
+    /// the guest's own machine.
+    TakeHandoff,
     /// Ask the supervisor for a higher mode.
     RequestMode {
         mode: Mode,
@@ -183,9 +186,9 @@ impl Mode {
 
     /// The policy for a guest joined as `role`. A reviewer reads and posts
     /// reviews in every mode (it reads the room too), and never types, asks
-    /// for a mode, or posts to the room: the
-    /// share's mode is for guests, not for reviewers. Review notes are a
-    /// reviewer's alone.
+    /// for a mode, posts to the room, or takes a handoff: the share's mode
+    /// is for guests, not for reviewers, and a reviewer never drives.
+    /// Review notes are a reviewer's alone.
     #[must_use]
     pub fn decide_as(self, role: Role, action: &Action) -> Decision {
         match (role, action) {
@@ -195,7 +198,10 @@ impl Mode {
             // never the room, which other guests' agents read.
             (
                 Role::Reviewer,
-                Action::RequestMode { .. } | Action::SendInput { .. } | Action::RoomPost,
+                Action::RequestMode { .. }
+                | Action::SendInput { .. }
+                | Action::RoomPost
+                | Action::TakeHandoff,
             )
             | (Role::Guest, Action::Review) => Decision::Deny,
             (Role::Guest, action) => self.decide_guest(action),
@@ -208,6 +214,9 @@ impl Mode {
                 Decision::Allow
             },
             Action::Review => Decision::Deny,
+            // The person approved the offer; taking it is a read, in any
+            // mode, and the host drops guests to read-only after.
+            Action::TakeHandoff => Decision::Allow,
             Action::RequestMode { mode } if *mode <= self => Decision::Allow,
             Action::RequestMode { .. } => Decision::AskSupervisor,
             Action::SendInput { input } => match self {
@@ -346,8 +355,10 @@ mod tests {
             Action::RequestMode {
                 mode: Mode::ReadOnly,
             },
+            Action::TakeHandoff,
         ];
         for mode in [Mode::ReadOnly, Mode::Ask, Mode::Auto, Mode::Bypass] {
+            assert_eq!(mode.decide(&Action::TakeHandoff), Decision::Allow, "{mode}");
             for action in &inputs {
                 assert_eq!(
                     mode.decide_as(Role::Reviewer, action),

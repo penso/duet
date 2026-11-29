@@ -9,6 +9,7 @@ use crate::{
     Input, Mode,
     code::{CodeAccess, CodeCall, CodeResult},
     guest::{Guest, GuestStatus},
+    handoff::Package,
     review::Review,
     room::RoomMessage,
     usage::GuestUsage,
@@ -119,6 +120,13 @@ pub enum HostMessage {
     /// keep their access.
     Lock {
         locked: bool,
+    },
+    /// Offer this task to a guest to continue: to the guest with this
+    /// [`Guest::id`], or to the first guest that takes it. It replaces an
+    /// earlier offer. Relays that predate it ignore it.
+    Handoff {
+        guest: Option<String>,
+        package: Box<Package>,
     },
     /// Whether guests may read the repository's code. Sent after
     /// [`HostMessage::Open`]; until then, and from older hosts, it is off.
@@ -327,6 +335,17 @@ pub enum RelayMessage {
     Audit {
         entry: AuditEntry,
     },
+    /// The answer to [`HostMessage::Handoff`]: whether the relay kept the
+    /// offer for guests (a package over its limits is dropped, along with
+    /// any earlier offer). Hosts that predate it ignore it; a host that
+    /// hears nothing knows the relay predates handoffs.
+    HandoffOffered {
+        kept: bool,
+    },
+    /// A guest took the host's handoff. Hosts that predate it ignore it.
+    HandoffTaken {
+        guest: Guest,
+    },
     /// A guest reads code. The host decides on its own (its code access,
     /// the person's answer, its path rules) and answers
     /// [`HostMessage::CodeResult`]. Sent only to hosts that sent
@@ -423,6 +442,7 @@ pub enum GuestTool {
     RequestMode,
     SendMessage,
     SetName,
+    TakeHandoff,
     ReadDiff,
     ListFiles,
     ReadFile,

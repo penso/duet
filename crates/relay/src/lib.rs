@@ -11,6 +11,7 @@ mod client;
 mod code;
 mod guard;
 mod guest;
+mod handoff;
 mod host;
 mod invite;
 mod limits;

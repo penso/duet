@@ -183,6 +183,7 @@ fn is_secret_name(name: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
         ".pem",
         ".key",
+        ".p8",
         ".p12",
         ".pfx",
         ".jks",
@@ -281,6 +282,7 @@ mod tests {
             ".boto",
             "id_rsa.bak",
             "home/id_ed25519.old",
+            "AuthKey_ABC123.p8",
         ] {
             assert!(is_secret_path(path), "{path}");
         }
