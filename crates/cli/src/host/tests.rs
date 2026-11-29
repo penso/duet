@@ -95,7 +95,7 @@ fn sheprd_route(
     Ok((route, asked, reported, commands))
 }
 
-fn alex() -> Guest {
+pub(crate) fn alex() -> Guest {
     Guest {
         id: "g1".into(),
         name: "Alex".into(),
@@ -744,7 +744,7 @@ fn a_turn_ends_only_from_working_to_done() {
 
 /// A fake relay on loopback: it opens the session (with a reviewer link)
 /// and hands back its side of the host's socket.
-async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
+pub(crate) async fn fake_relay() -> anyhow::Result<(Link, WebSocketStream<TcpStream>)> {
     fake_relay_recording(None).await
 }
 
@@ -790,7 +790,9 @@ async fn fake_relay_recording(
 }
 
 /// The next message the host sent the relay.
-async fn from_host(socket: &mut WebSocketStream<TcpStream>) -> anyhow::Result<HostMessage> {
+pub(crate) async fn from_host(
+    socket: &mut WebSocketStream<TcpStream>,
+) -> anyhow::Result<HostMessage> {
     let next = tokio::time::timeout(Duration::from_secs(5), socket.next());
     match next.await?.context("the host hung up")?? {
         Message::Text(text) => Ok(serde_json::from_str(&text)?),
