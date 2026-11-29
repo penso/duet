@@ -1,0 +1,84 @@
+{
+ "data": [
+  {
+   "id": "msg_6",
+   "type": "idle"
+  },
+  {
+   "id": "msg_5",
+   "type": "assistant",
+   "agent": "build",
+   "finish": "stop",
+   "cost": 0.003,
+   "tokens": {
+    "input": 50,
+    "output": 30,
+    "reasoning": 0,
+    "cache": {
+     "read": 2100,
+     "write": 0
+    }
+   },
+   "content": [
+    {
+     "type": "text",
+     "text": "Added."
+    }
+   ]
+  },
+  {
+   "id": "msg_4",
+   "type": "assistant",
+   "agent": "build",
+   "finish": "tool-calls",
+   "cost": 0.002,
+   "tokens": {
+    "input": 200,
+    "output": 20,
+    "reasoning": 10,
+    "cache": {
+     "read": 2000,
+     "write": 100
+    }
+   },
+   "content": [
+    {
+     "type": "text",
+     "text": "Adding it."
+    }
+   ]
+  },
+  {
+   "id": "msg_3",
+   "type": "user",
+   "text": "@GUEST_PROMPT@"
+  },
+  {
+   "id": "msg_2",
+   "type": "assistant",
+   "agent": "build",
+   "finish": "stop",
+   "cost": 0.01,
+   "tokens": {
+    "input": 100,
+    "output": 10,
+    "reasoning": 5,
+    "cache": {
+     "read": 1000,
+     "write": 0
+    }
+   },
+   "content": [
+    {
+     "type": "text",
+     "text": "Done."
+    }
+   ]
+  },
+  {
+   "id": "msg_1",
+   "type": "user",
+   "text": "clean up the build"
+  }
+ ]
+}

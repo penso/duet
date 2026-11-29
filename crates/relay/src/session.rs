@@ -240,6 +240,7 @@ impl Session {
                 self.guests.locked = locked;
                 self.desk.bump();
             },
+            HostMessage::Usage { guest, usage } => self.guests.set_usage(&guest, usage),
             HostMessage::RoomPost { text } => return self.host_post(&text),
             HostMessage::RoomMute { guest, muted } => {
                 let guests = &self.guests;

@@ -1,0 +1,15 @@
+{"type": "session_meta", "payload": {"id": "s", "cwd": "/repo"}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "task_started"}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "look around"}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 990, "output_tokens": 50, "reasoning_output_tokens": 1, "total_tokens": 1050}}}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "task_complete"}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "task_started"}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "add a test for parse()"}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "id": "i1", "content": [{"type": "text", "text": "add a test for parse()"}]}}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "token_count", "info": null}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 3000, "cached_input_tokens": 2990, "output_tokens": 150, "reasoning_output_tokens": 1, "total_tokens": 3150}}}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 3000, "cached_input_tokens": 2990, "output_tokens": 150, "reasoning_output_tokens": 1, "total_tokens": 3150}}}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 5500, "cached_input_tokens": 5490, "output_tokens": 300, "reasoning_output_tokens": 1, "total_tokens": 5800}}}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "task_complete"}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "ok"}}
+{"timestamp": "2026-11-28T10:00:00Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 6000, "cached_input_tokens": 5990, "output_tokens": 320, "reasoning_output_tokens": 1, "total_tokens": 6320}}}}

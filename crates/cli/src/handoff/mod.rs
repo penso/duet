@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     guests,
-    host::{Answer, Event, escaped},
+    host::{Answer, Event, escaped, handoff::Ask},
     surface::{Asked, Request, Supervisor},
 };
 
@@ -122,12 +122,12 @@ pub(crate) async fn offer(
     }
     let (kept, mut offered) = oneshot::channel();
     events
-        .send(Event::Handoff {
+        .send(Event::Handoff(Ask::Offer {
             guest: target,
             package: Box::new(package.clone()),
             then,
             kept,
-        })
+        }))
         .await
         .map_err(|_| "The share ended.".to_owned())?;
     // The relay answers in order: by its guest list, it said whether it
@@ -150,7 +150,7 @@ pub(crate) async fn offer(
 async fn snapshot(events: &mpsc::Sender<Event>) -> Result<String, String> {
     let (tx, rx) = oneshot::channel();
     events
-        .send(Event::Snapshot(tx))
+        .send(Event::Handoff(Ask::Snapshot(tx)))
         .await
         .map_err(|_| "The share ended.".to_owned())?;
     rx.await.map_err(|_| "The share ended.".to_owned())

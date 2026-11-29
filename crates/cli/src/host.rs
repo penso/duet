@@ -11,6 +11,7 @@ use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 use tma_protocol::{
     Action, Decision, Input, Mode,
     guest::{Guest, GuestStatus, Role},
+    usage::GuestUsage,
     visibility::{self, Gate},
     wire::{Delivery, GuestChange, HostMessage, Outcome, PageCommand, RelayMessage, TermSize},
 };
@@ -25,7 +26,6 @@ use crate::{
     audit::AuditLog,
     conn::Conn,
     guests::{self, Kicked},
-    handoff::Then,
     page::Page,
     recording::{Entry, Recorder, events},
     reviews::{self, ReviewLog},
@@ -33,10 +33,12 @@ use crate::{
     room::Room,
     sink::Sink,
     surface::{Asked, Request, Supervisor, Surface},
+    usage::{self, Form, Ledger},
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+pub(crate) mod handoff;
 mod opening;
 mod record;
 
@@ -137,16 +139,18 @@ pub(crate) enum Event {
     Kick(String),
     /// Close the share to new guests, or open it again.
     Lock(bool),
-    /// The conversation the share shows now, for a handoff.
-    Snapshot(oneshot::Sender<String>),
-    /// Offer the person-approved handoff, then do `then` once it is taken.
-    /// `kept` hears whether the relay kept it; a relay that predates
-    /// handoffs never says.
-    Handoff {
+    /// A handoff's snapshot or offer (`host::handoff`).
+    Handoff(handoff::Ask),
+    /// Tell the supervisor something, on every surface. Safe to print.
+    Note(String),
+    /// Refuse a guest's input for its cap, found before anyone is asked or
+    /// right before delivery: the relay hears the guest's usage first, so
+    /// it can say why.
+    CapRefused {
+        request_id: u64,
         guest: Option<String>,
-        package: Box<tma_protocol::handoff::Package>,
-        then: Then,
-        kept: oneshot::Sender<bool>,
+        usage: GuestUsage,
+        note: String,
     },
     /// Post to the room as the host, text already checked.
     RoomPost(String),
@@ -202,12 +206,7 @@ pub(crate) struct Link {
     /// Guest list requests, answered by the relay in order.
     lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
     kicked: Kicked,
-    /// The last conversation sent, for a handoff.
-    conversation: String,
-    /// What to do once the offered handoff is taken.
-    after_handoff: Option<Then>,
-    /// Waits for the relay to say it kept the handoff.
-    offered: Option<oneshot::Sender<bool>>,
+    handoff: handoff::State,
     /// Where what guests are sent, and what they do, is recorded.
     recorder: Option<Recorder>,
     pub(crate) recording: Option<PathBuf>,
@@ -240,6 +239,7 @@ struct Route {
     events: mpsc::Sender<Event>,
     supervisor: Supervisor,
     kicked: Kicked,
+    ledger: Ledger,
 }
 
 impl Route {
@@ -273,6 +273,7 @@ pub(crate) fn take_input(
         events,
         supervisor,
         kicked: Kicked::default(),
+        ledger: Ledger::new(tma_protocol::usage::Cap::default()),
     };
     route.spawn(1, decision, guest, input);
 }
@@ -298,12 +299,14 @@ impl Link {
     }
 
     /// Serve the session until `Event::Stop`, the relay closes, or a revoke.
+    /// `ledger` counts what guests' prompts cost and holds their caps.
     pub(crate) async fn run(
         mut self,
         mut events: mpsc::Receiver<Event>,
         events_tx: mpsc::Sender<Event>,
         sink: Sink,
         supervisor: Supervisor,
+        ledger: Ledger,
     ) -> anyhow::Result<()> {
         self.tell_made_room(&supervisor);
         let close_by = self.close_by.take();
@@ -312,7 +315,7 @@ impl Link {
         let served = tokio::select! {
             biased;
             () = record::deadline(close_by) => None,
-            served = self.serve(&mut events, &events_tx, &sink, &supervisor) => Some(served),
+            served = self.serve(&mut events, &events_tx, &sink, &supervisor, &ledger) => Some(served),
         };
         // However the share ended, the recording keeps its tail.
         self.finish_recording(served.as_ref(), &supervisor).await;
@@ -326,9 +329,19 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         sink: &Sink,
         supervisor: &Supervisor,
+        ledger: &Ledger,
     ) -> anyhow::Result<()> {
+        let mut usage = ledger.subscribe();
+        // What changed before this link subscribed is told now, not at the
+        // next change.
+        self.report_usage(ledger, supervisor).await?;
         loop {
             tokio::select! {
+                changed = usage.changed() => {
+                    if changed.is_ok() {
+                        self.report_usage(ledger, supervisor).await?;
+                    }
+                },
                 event = events.recv() => {
                     let Some(event) = event else { break };
                     if !self.on_event(event, events_tx, sink, supervisor).await? {
@@ -338,7 +351,7 @@ impl Link {
                 Some(message) = page_out(&mut self.page) => self.conn.send(&message).await?,
                 incoming = self.conn.recv() => match incoming {
                     Some(message) => {
-                        self.on_relay(message, events_tx, sink, supervisor).await?;
+                        self.on_relay(message, events_tx, sink, supervisor, ledger).await?;
                     },
                     None => {
                         let ended = self.conn.ended();
@@ -382,7 +395,7 @@ impl Link {
                 self.conn.output(bytes).await?;
             },
             Event::Conversation { text, idle } => {
-                self.conversation.clone_from(&text);
+                self.handoff.conversation.clone_from(&text);
                 self.record(Entry::Conversation(&text), supervisor).await;
                 self.conn.send(&HostMessage::Conversation { text }).await?;
                 if turn_ended(self.idle, idle) {
@@ -408,21 +421,7 @@ impl Link {
                     }
                 });
             },
-            Event::Snapshot(reply) => {
-                let _ = reply.send(self.conversation.clone());
-            },
-            Event::Handoff {
-                guest,
-                package,
-                then,
-                kept,
-            } => {
-                self.after_handoff = Some(then);
-                self.offered = Some(kept);
-                self.conn
-                    .send(&HostMessage::Handoff { guest, package })
-                    .await?;
-            },
+            Event::Handoff(ask) => self.on_handoff(ask).await?,
             Event::Resize(size) => {
                 self.record(Entry::Resize(size), supervisor).await;
                 self.conn.send(&HostMessage::Resize { size }).await?;
@@ -496,6 +495,16 @@ impl Link {
                 };
                 self.note(note, supervisor).await;
             },
+            Event::Note(text) => self.note(text, supervisor).await,
+            Event::CapRefused {
+                request_id,
+                guest,
+                usage,
+                note,
+            } => {
+                self.refuse_for_cap(request_id, guest, usage, note, supervisor)
+                    .await?;
+            },
             Event::RoomPost(text) => self.conn.send(&HostMessage::RoomPost { text }).await?,
             Event::RoomMute { guest, muted } => {
                 let note = format!(
@@ -528,6 +537,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         sink: &Sink,
         supervisor: &Supervisor,
+        ledger: &Ledger,
     ) -> anyhow::Result<()> {
         match message {
             RelayMessage::Input {
@@ -570,6 +580,7 @@ impl Link {
                     events: events_tx.clone(),
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
+                    ledger: ledger.clone(),
                 };
                 route.spawn(request_id, decision, guest, input);
             },
@@ -664,9 +675,9 @@ impl Link {
                 }
                 let who = guests::who(Some(&guest));
                 let what = match change {
-                    GuestChange::Joined => "joined",
-                    GuestChange::Renamed => "renamed itself",
-                    GuestChange::Left => "left",
+                    GuestChange::Joined => "joined".to_owned(),
+                    GuestChange::Renamed => "renamed itself".to_owned(),
+                    GuestChange::Left => costs::left(ledger, &guest.id),
                 };
                 if change == GuestChange::Left {
                     self.rights.forget(&guest.id);
@@ -689,49 +700,8 @@ impl Link {
                     self.guest_note(note, supervisor).await;
                 }
             },
-            RelayMessage::HandoffOffered { kept } => {
-                // Recorded as events only: the package (the host's patches)
-                // never goes into a recording.
-                if kept {
-                    self.note(
-                        "handoff offered; it waits for the guest to take it",
-                        supervisor,
-                    )
-                    .await;
-                } else {
-                    self.after_handoff = None;
-                    self.note(
-                        "the relay refused the handoff as over its limits",
-                        supervisor,
-                    )
-                    .await;
-                }
-                if let Some(offered) = self.offered.take() {
-                    let _ = offered.send(kept);
-                }
-            },
-            RelayMessage::HandoffTaken { guest } => {
-                let took = format!("{} took the handoff", guests::who(Some(&guest)));
-                self.note(took, supervisor).await;
-                match self.after_handoff.take() {
-                    Some(Then::ReadOnly) => {
-                        if self.rights.share_mode() != Mode::ReadOnly {
-                            self.set_mode(Mode::ReadOnly, supervisor).await?;
-                        }
-                        // Every guest, those with a mode of their own too
-                        // (#23), even when the share's was read-only already.
-                        for guest in self.rights.cap(Mode::ReadOnly) {
-                            self.conn
-                                .send(&HostMessage::GuestMode { guest, mode: None })
-                                .await?;
-                        }
-                    },
-                    Some(Then::Stop) => {
-                        let _ = events_tx.try_send(Event::Stop);
-                    },
-                    _ => {},
-                }
-            },
+            RelayMessage::HandoffOffered { kept } => self.handoff_offered(kept, supervisor).await,
+            RelayMessage::HandoffTaken { guest } => self.took(guest, events_tx, supervisor).await?,
             RelayMessage::Error { message } => {
                 supervisor.guest_note(format!("relay says: {}", printable(&message, 200)));
             },
@@ -860,6 +830,10 @@ impl Route {
     /// approves it, and deliver it. `decision` is the host's, already not
     /// `Deny`.
     async fn run(self, request_id: u64, decision: Decision, guest: Option<Guest>, input: Input) {
+        // Past its cap, nobody is asked: the guest is refused.
+        if let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger) {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        }
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for tma's supervisor.
         // An older chat answers `unsupported`, and tma's own approval runs.
@@ -878,8 +852,17 @@ impl Route {
                     "WARNING {warning}: {who} sent Sheprd a prompt to approve"
                 ));
             }
-            if let Some(outcome) = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await
+            // Checked and recorded at once, as below; the chat names the
+            // guest on the turn, which counts it as seen.
+            if let Err((usage, note)) = self.ledger.admit(guest.as_ref(), &input, Form::Named, text)
             {
+                return self.refuse_for_cap(request_id, guest, usage, note).await;
+            }
+            let outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await;
+            if outcome != Some(Outcome::Done) {
+                self.ledger.withdraw(guest.as_ref(), &input, text);
+            }
+            if let Some(outcome) = outcome {
                 return self.done(request_id, outcome).await;
             }
         }
@@ -922,7 +905,19 @@ impl Route {
         if self.kicked.contains(guest.as_ref()) {
             return self.done(request_id, Outcome::Denied).await;
         }
+        // Checked again now, the approval may have taken a while, and
+        // recorded in the same step, as the words the agent will read, so
+        // prompts sent at once cannot all pass the cap before one is
+        // counted.
+        let written = self.sink.written(&input, &asked.who);
+        if let Err((usage, note)) =
+            self.ledger
+                .admit(guest.as_ref(), &input, self.sink.form(), &written)
+        {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        }
         if let Err(error) = self.sink.deliver(&input, &asked.who).await {
+            self.ledger.withdraw(guest.as_ref(), &input, &written);
             // Every surface's record says so, not just the guest's answer.
             let why = printable(&format!("{error:#}"), 200);
             self.supervisor
@@ -999,6 +994,7 @@ pub(crate) fn escaped(text: &str) -> String {
     out
 }
 
+mod costs;
 mod limits;
 #[cfg(test)]
 pub(crate) mod tests;

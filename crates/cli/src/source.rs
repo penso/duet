@@ -40,6 +40,7 @@ use crate::{
     sheprd::{self, SheprdChat},
     sink::Sink,
     transcript::{self, claude::Claude, codex::Codex},
+    usage::{Ledger, Measures, Meter},
 };
 
 const SCREEN_POLL: Duration = Duration::from_millis(500);
@@ -54,6 +55,9 @@ pub(crate) struct Context {
     pub(crate) notifications: mpsc::Sender<Value>,
     /// The client's own conversation, when it declared that it feeds it.
     pub(crate) client_feed: Option<client_source::Connected>,
+    /// The share's guest accounts: the source says what it measures and
+    /// charges what the agent spends to them.
+    pub(crate) ledger: Ledger,
 }
 
 /// A source ready to share.
@@ -88,9 +92,22 @@ enum Feed {
 }
 
 impl Source {
+    /// Find the source, and set what it measures on the share's ledger.
+    /// A terminal's harness transcript sets it once found (see
+    /// [`transcript::meter`]): until then usage is unknown.
     pub(crate) async fn detect(context: &Context) -> anyhow::Result<Self> {
+        let (source, measures) = Self::find(context).await?;
+        if source.kind == Kind::Pane {
+            context.ledger.expect(measures);
+        } else {
+            context.ledger.set_measures(measures);
+        }
+        Ok(source)
+    }
+
+    async fn find(context: &Context) -> anyhow::Result<(Self, Measures)> {
         if let Some(client) = context.client_feed.clone() {
-            return Ok(Self {
+            let source = Self {
                 kind: Kind::Transcript,
                 reading: format!(
                     "this {} session's conversation, sent by its tma extension",
@@ -102,12 +119,14 @@ impl Source {
                 sink: Sink::Client(client.prompts),
                 takes_input: true,
                 feed: Feed::Conversation(client.conversation),
-            });
+            };
+            return Ok((source, Measures::NOTHING));
         }
+        let meter = Meter::new(&context.ledger);
         Ok(match find().await {
             Found::Sheprd(id) => {
-                let connected = SheprdChat::connect(&id)?;
-                Self {
+                let connected = SheprdChat::connect(&id, meter)?;
+                let source = Self {
                     kind: Kind::SheprdChat,
                     label: connected.agent,
                     view: View::Conversation,
@@ -116,11 +135,13 @@ impl Source {
                     takes_input: true,
                     reading: "this Sheprd chat's conversation".into(),
                     feed: Feed::Conversation(connected.conversation),
-                }
+                };
+                (source, Measures::TOKENS)
             },
             Found::Pane(found) => {
                 let size = found.pane.size().await?;
-                Self {
+                let measures = meter_pane_harness(harness::detect().as_ref(), meter);
+                let source = Self {
                     kind: Kind::Pane,
                     label: found.label.unwrap_or_else(|| "agent".into()),
                     view: View::Screen,
@@ -129,13 +150,14 @@ impl Source {
                     takes_input: true,
                     reading: "this terminal pane's screen".into(),
                     feed: Feed::Screen(found.pane),
-                }
+                };
+                (source, measures)
             },
-            Found::Harness(found) => match Self::harness(&found, context).await {
-                Some(source) => source,
-                None => Self::inbox_source(),
+            Found::Harness(found) => match Self::harness(&found, context, meter).await {
+                Some(found) => found,
+                None => (Self::inbox_source(), Measures::NOTHING),
             },
-            Found::Inbox => Self::inbox_source(),
+            Found::Inbox => (Self::inbox_source(), Measures::NOTHING),
         })
     }
 
@@ -152,8 +174,14 @@ impl Source {
         }
     }
 
-    /// The session of the harness that started `tma mcp`, if it is found.
-    async fn harness(found: &harness::Found, context: &Context) -> Option<Self> {
+    /// The session of the harness that started `tma mcp`, if it is found,
+    /// and what it measures: only turns a guest's prompt starts can be
+    /// charged, so a share whose prompts wait in the inbox measures none.
+    async fn harness(
+        found: &harness::Found,
+        context: &Context,
+        meter: Meter,
+    ) -> Option<(Self, Measures)> {
         let cwd = std::env::current_dir().ok()?;
         let name = found.harness.name();
         let transcript = |following: transcript::Following, sink: Sink| Self {
@@ -168,25 +196,32 @@ impl Source {
         };
         match found.harness {
             Harness::ClaudeCode => {
-                let following = transcript::follow(Claude::new(found.pid, cwd)?, name)?;
-                let sink = if channel::enabled(&found.args, context.client_version.as_deref()) {
-                    Sink::Channel(Channel::new(context.notifications.clone()))
+                let following = transcript::follow(Claude::new(found.pid, cwd)?, name, meter)?;
+                if channel::enabled(&found.args, context.client_version.as_deref()) {
+                    let sink = Sink::Channel(Channel::new(context.notifications.clone()));
+                    Some((transcript(following, sink), Measures::TOKENS))
                 } else {
-                    Sink::Inbox(Inbox::default())
-                };
-                Some(transcript(following, sink))
+                    let sink = Sink::Inbox(Inbox::default());
+                    Some((transcript(following, sink), Measures::NOTHING))
+                }
             },
             Harness::Codex => {
-                let following = transcript::follow(Codex::new(cwd)?, name)?;
-                Some(transcript(following, Sink::Inbox(Inbox::default())))
+                let following = transcript::follow(Codex::new(cwd)?, name, Meter::none())?;
+                let sink = Sink::Inbox(Inbox::default());
+                Some((transcript(following, sink), Measures::NOTHING))
             },
-            Harness::Opencode if opencode::is_v1(context.client_version.as_deref()) => Some(Self {
-                takes_input: false,
-                ..Self::inbox_source()
-            }),
+            Harness::Opencode if opencode::is_v1(context.client_version.as_deref()) => {
+                let source = Self {
+                    takes_input: false,
+                    ..Self::inbox_source()
+                };
+                Some((source, Measures::NOTHING))
+            },
             Harness::Opencode => {
-                let connected = Opencode::connect(&cwd.to_string_lossy()).await.ok()?;
-                Some(Self {
+                let connected = Opencode::connect(&cwd.to_string_lossy(), meter)
+                    .await
+                    .ok()?;
+                let source = Self {
                     kind: Kind::Transcript,
                     label: name.into(),
                     view: View::Conversation,
@@ -195,7 +230,8 @@ impl Source {
                     takes_input: true,
                     reading: "this opencode session, through opencode's local server".into(),
                     feed: Feed::Conversation(connected.conversation),
-                })
+                };
+                Some((source, Measures::TOKENS_AND_COST))
             },
         }
     }
@@ -234,6 +270,32 @@ impl Source {
             Feed::Posts => {},
         }
     }
+}
+
+/// For a share of a terminal pane: what the harness running in it spends,
+/// from its own transcript when it writes one (Claude Code, Codex). Guest
+/// prompts are typed into the pane as written, so their turns are found
+/// by their words.
+fn meter_pane_harness(found: Option<&harness::Found>, meter: Meter) -> Measures {
+    let Some(found) = found else {
+        return Measures::NOTHING;
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return Measures::NOTHING;
+    };
+    let measures = Measures::TOKENS;
+    match found.harness {
+        Harness::ClaudeCode => match Claude::new(found.pid, cwd) {
+            Some(format) => transcript::meter(format, meter, measures),
+            None => return Measures::NOTHING,
+        },
+        Harness::Codex => match Codex::new(cwd) {
+            Some(format) => transcript::meter(format, meter, measures),
+            None => return Measures::NOTHING,
+        },
+        Harness::Opencode => return Measures::NOTHING,
+    }
+    measures
 }
 
 /// Which source this process would share, in the order above, without

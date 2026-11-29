@@ -97,9 +97,7 @@ pub(crate) async fn open(
         recording,
         made_room,
         close_by: None,
-        conversation: String::new(),
-        after_handoff: None,
-        offered: None,
+        handoff: super::handoff::State::default(),
     })
 }
 
