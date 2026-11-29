@@ -63,6 +63,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
 
     let offer = host::Offer {
         reviewers: args.reviewer,
+        ..host::Offer::default()
     };
     let mut link = host::open(
         &args.via,

@@ -218,6 +218,19 @@ pub(crate) struct Link {
     close_by: Option<oneshot::Receiver<Instant>>,
     /// Whether the agent was done with its turn, as its source last said.
     idle: Option<bool>,
+    /// Who also hears about guests joining and their notes, whole: a
+    /// specialist's share waits there for its answer.
+    watch: Option<mpsc::Sender<Watched>>,
+}
+
+/// What a share's watcher hears (see [`Link::watch`]).
+#[derive(Debug)]
+pub(crate) enum Watched {
+    /// A guest joined: its id.
+    Joined(String),
+    /// A guest's `send_message` (the guest's id, when the relay names it),
+    /// whole and not yet made safe to print.
+    Note(Option<String>, String),
 }
 
 /// What a guest request handled in its own task needs from the link.
@@ -265,6 +278,17 @@ pub(crate) fn take_input(
 }
 
 impl Link {
+    /// Also tell `to` when a guest joins or sends a note.
+    pub(crate) fn watch(&mut self, to: mpsc::Sender<Watched>) {
+        self.watch = Some(to);
+    }
+
+    fn tell_watcher(&self, watched: Watched) {
+        if let Some(watch) = &self.watch {
+            let _ = watch.try_send(watched);
+        }
+    }
+
     /// The host page as a surface, when the relay serves one: the
     /// supervisor's companion, asked alongside the other surfaces.
     pub(crate) fn page_surface(&self) -> Option<Arc<dyn Surface>> {
@@ -610,6 +634,10 @@ impl Link {
                 let who = guests::who(guest.as_ref());
                 self.guest_note(format!("{who} says: {}", printable(&text, 200)), supervisor)
                     .await;
+                self.tell_watcher(Watched::Note(
+                    guest.as_ref().map(|guest| guest.id.clone()),
+                    text,
+                ));
             },
             RelayMessage::Review { review, guest } => {
                 // Only a share that asked for reviewers takes their notes.
@@ -631,6 +659,9 @@ impl Link {
                 }
             },
             RelayMessage::GuestChanged { guest, change } => {
+                if change == GuestChange::Joined {
+                    self.tell_watcher(Watched::Joined(guest.id.clone()));
+                }
                 let who = guests::who(Some(&guest));
                 let what = match change {
                     GuestChange::Joined => "joined",

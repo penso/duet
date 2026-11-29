@@ -52,6 +52,12 @@ pub enum HostMessage {
         label: String,
         #[serde(default)]
         view: View,
+        /// At most this many guests ever join: the one that makes the
+        /// count is admitted and the share closes to newcomers in the same
+        /// step, so nobody slips in between. For a share meant for one
+        /// guest (a specialist). Relays that predate it ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admit: Option<u32>,
         /// The host records the session locally; guests are told. Left
         /// out when false, so older relays read the message as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -547,6 +553,7 @@ mod tests {
             size: TermSize { cols: 80, rows: 24 },
             label: "claude".into(),
             view: View::Conversation,
+            admit: None,
             recorded: false,
             reviewers: false,
             host_page: false,
@@ -558,12 +565,27 @@ mod tests {
         );
         assert!(json.contains("\"type\":\"open\""));
         assert!(json.contains("\"mode\":\"auto\""));
+        assert!(!json.contains("admit"), "left out unless set: {json}");
         assert!(!json.contains("recorded"), "left out when false: {json}");
         assert!(
             !json.contains("reviewers"),
             "older relays see what they know"
         );
         assert_eq!(serde_json::from_str::<HostMessage>(&json)?, open);
+        let once = HostMessage::Open {
+            mode: Mode::ReadOnly,
+            ttl_secs: 60,
+            size: TermSize { cols: 80, rows: 24 },
+            label: "claude".into(),
+            view: View::Screen,
+            admit: Some(1),
+            recorded: false,
+            host_page: false,
+            reviewers: false,
+        };
+        let json = serde_json::to_string(&once)?;
+        assert!(json.contains("\"admit\":1"), "{json}");
+        assert_eq!(serde_json::from_str::<HostMessage>(&json)?, once);
         let recorded = HostMessage::Open {
             mode: Mode::Auto,
             ttl_secs: 60,
@@ -571,6 +593,7 @@ mod tests {
             label: "claude".into(),
             view: View::Screen,
             recorded: true,
+            admit: None,
             reviewers: false,
             host_page: false,
         };

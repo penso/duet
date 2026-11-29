@@ -35,6 +35,7 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         audit: AuditLog::default(),
         rights: Rights::new(mode),
         room: Room::default(),
+        watch: None,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
         idle: None,

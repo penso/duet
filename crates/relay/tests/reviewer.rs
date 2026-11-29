@@ -82,6 +82,7 @@ async fn open_as(
         size: TermSize { cols: 40, rows: 5 },
         label: "claude".into(),
         view,
+        admit: None,
         reviewers,
         host_page,
         recorded,
