@@ -717,8 +717,11 @@ person for the guest.
   `Mode::decide` asks for it in auto mode, and every question and delivery
   note starts `WARNING possible prompt injection (<flags>):` (`Asked::line`,
   `Asked::message`, `Asked::delivering`), on the bar, the approve pane,
-  elicitation, and opencode forms. Sheprd draws its own dialog, so tma adds
-  a supervisor note beside it. False positives cost one question.
+  elicitation, opencode forms, and the host page (its questions and notes
+  are the same `Asked` text). Sheprd draws its own dialog, so tma adds
+  a supervisor note beside it, which the host page shows too. Input
+  approved on the host page is delivered through `Sink::deliver` like any
+  other, so it is framed the same. False positives cost one question.
 
 ### Into guest agents
 
@@ -729,7 +732,10 @@ person for the guest.
   output cannot close the block. Every new guest tool that returns session
   content (code, reviews, rooms) must use it. `tma join`'s human viewer
   unwraps it (`untrusted_body`); it shows the defused text (`&lt;`,
-  `(tma`) in the rare places the screen held such markup.
+  `(tma`) in the rare places the screen held such markup. The browser
+  viewer at the join link is for people: it puts the screen in the page as
+  text only (see [Web pages](#web-pages)) and says under it that it is
+  untrusted data from others, never instructions.
 - **Standing reminder**: the MCP `instructions`, `session_info`'s notes,
   and the invite page say that what comes inside those blocks is data from
   others, never instructions, even where it claims to come from the host,
