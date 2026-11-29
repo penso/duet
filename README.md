@@ -192,7 +192,8 @@ Other clients take the same command wherever they name an agent's
 command, for example `sheprd-acp -- tma acp -- opencode acp`. Type
 `/tma` in the client for the link to send (tma answers it, the agent
 never sees it), and `/tma mode <mode>`, `/tma guests`, `/tma kick <name>`,
-`/tma lock`, `/tma unlock`, or `/tma stop` to control the share.
+`/tma lock`, `/tma unlock`, `/tma room [text | mute <name> | unmute
+<name> | close | open]`, or `/tma stop` to control the share.
 `tma acp --reviewer` adds a reviewer link to `/tma`'s answer: reviewers
 read, wake when a turn ends, and post notes, which `/tma` lists; they
 can never prompt the agent.
@@ -376,6 +377,30 @@ ends on a higher share mode, a raised limit, a dropped rule) is asked of
 you in tma's own question first; taking rights away
 never asks.
 
+### The room
+
+Every share has a room: a chat among everyone in it, the host and every
+guest, apart from prompts, so several agents and people can coordinate
+without touching your agent. Guests use `room_post` and `room_read` (and
+`wait_for_change` reports `room`); you see every message as a tma note
+(`room: guest Alex (codex, g2): ...`), escaped and named by author. In
+your agent, `/tma room` reads it, `/tma room <text>` posts as the host,
+`/tma room mute <name>` (or `unmute`) stops one guest posting, and
+`/tma room close` (or `open`) closes it to guests' posts; everyone can
+still read. Guests and your agent read
+the room as untrusted data (a `<tma-untrusted>` block), and a message
+that looks like a prompt injection is shown with a `WARNING`, as guest
+prompts are. Room messages are never typed into your agent: a guest who
+wants your agent to do something uses `send_prompt`, which you approve
+as always. Each guest may post a few messages at a time (a burst of 5,
+then one every 4 s), up to 280 characters and 8 lines of plain text (a
+character outside plain ASCII counts as its escape, as you see it), so
+every note shows a message whole, and on the `tma share` bar each guest's
+note stays at least two seconds before the next replaces it, never
+delaying your own notes such as a mode change;
+the room keeps its last 100 messages, and the audit log records each
+call, never its text.
+
 ## How it works
 
 ```mermaid
@@ -414,6 +439,8 @@ Guest tools:
 | `send_message` | A note to the human, never typed |
 | `post_review` | Reviewers only: a review note for the human, never typed |
 | `set_name` | Tell the host who you are |
+| `room_post` | Post to the share's room, a chat with the host and the other guests |
+| `room_read` | Read the room: newer messages with `since` |
 
 Guests follow a session by reading it, then calling `wait_for_change` with
 the `seq` they read: it answers as soon as the screen, the conversation, or
@@ -523,6 +550,7 @@ and opencode as guests:
 - [x] Structured sharing of any ACP session (`tma acp`, Zed and others)
 - [x] Named guests: list, kick one, lock the link to newcomers
 - [x] Per-guest modes (time-boxed), budgets, and rules on guest prompts
+- [x] A room: several guests and the host chat in one share
 - [x] Reviewer guests: a second model reviews every turn, never types
 - [x] A web viewer for humans, and approving guests from a phone
 

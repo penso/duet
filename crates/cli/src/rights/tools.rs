@@ -241,6 +241,33 @@ pub(crate) fn describe_list(guests: &[GuestStatus], rights: &Rights) -> String {
     )
 }
 
+/// The room tools (#21) that give guests more, called by the host's agent:
+/// unmuting a guest the person muted, or opening a closed room. A guest's
+/// prompt may have asked the agent to, so the person is asked first; with
+/// nobody to ask, nothing changes. Muting and closing never ask, and the
+/// person's own `/tma room` in an ACP client does not come here.
+pub(crate) async fn room_change(
+    share: &Share<'_>,
+    room: &crate::room::Room,
+    name: &str,
+    arguments: &serde_json::Value,
+) -> Result<(), String> {
+    let change = match name {
+        "share_room_mute" if arguments["muted"].as_bool() == Some(false) && room.has_muted() => {
+            let guest = arguments["guest"].as_str().unwrap_or_default();
+            format!(
+                "let guest `{}` post in the room again",
+                crate::host::escaped(guest)
+            )
+        },
+        "share_room_close" if arguments["closed"].as_bool() == Some(false) && room.is_closed() => {
+            "open the room to guests' posts again".into()
+        },
+        _ => return Ok(()),
+    };
+    confirm(share, change, false).await
+}
+
 /// Ask the person to allow a change that gives guests more; `bypass`
 /// when it gives a guest bypass, which the host page never may.
 async fn confirm(share: &Share<'_>, change: String, bypass: bool) -> Result<(), String> {
@@ -589,6 +616,58 @@ mod tests {
             text.contains("; a reviewer: never types; 0 of 6 requests this minute"),
             "{text}"
         );
+        Ok(())
+    }
+
+    /// Unmuting a guest or opening a closed room (#21) gives guests more:
+    /// with nobody to ask, the host's agent cannot; muting and closing
+    /// never ask.
+    #[tokio::test]
+    async fn the_agent_cannot_unmute_or_reopen_the_room_unasked() -> anyhow::Result<()> {
+        let supervisor = Supervisor::default();
+        let rights = Rights::new(Mode::ReadOnly);
+        let (events, _seen) = fake_share(vec![alex()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        let room = crate::room::Room::default();
+        let call = |name: &'static str, arguments: serde_json::Value| {
+            let (share, room) = (&share, &room);
+            async move {
+                room_change(share, room, name, &arguments).await?;
+                crate::room::tool(name, share.events, room, &arguments).await
+            }
+        };
+        let unmute = serde_json::json!({ "guest": "Alex", "muted": false });
+        let open = serde_json::json!({ "closed": false });
+        // Nothing to loosen yet: no question.
+        assert!(
+            room_change(&share, &room, "share_room_mute", &unmute)
+                .await
+                .is_ok()
+        );
+        assert!(
+            room_change(&share, &room, "share_room_close", &open)
+                .await
+                .is_ok()
+        );
+        let muted = call(
+            "share_room_mute",
+            serde_json::json!({ "guest": "Alex", "muted": true }),
+        );
+        assert!(muted.await.is_ok(), "muting never asks");
+        let closed = call("share_room_close", serde_json::json!({ "closed": true }));
+        assert!(closed.await.is_ok(), "closing never asks");
+        for (name, arguments) in [("share_room_mute", unmute), ("share_room_close", open)] {
+            let done = call(name, arguments).await;
+            assert!(
+                done.is_err_and(|e| e.contains("needs the user's yes")),
+                "{name}"
+            );
+        }
+        assert!(room.has_muted() && room.is_closed(), "nothing changed");
         Ok(())
     }
 

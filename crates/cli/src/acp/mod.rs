@@ -219,6 +219,7 @@ async fn serve(
         review_link: link.review_link.clone(),
         rights: link.rights.clone(),
         events: events_tx.clone(),
+        room: link.room.clone(),
     });
     tokio::spawn(feed(proxy.conversation(), events_tx.clone()));
     link.run(

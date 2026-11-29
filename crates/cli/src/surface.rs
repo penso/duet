@@ -155,8 +155,15 @@ impl Asked {
 pub(crate) trait Surface: Send + Sync {
     /// What it can do right now.
     fn reach(&self) -> Reach;
-    /// Show a note, safe to print, without waiting: joins, mode changes.
+    /// Show a note, safe to print, without waiting: mode changes, the
+    /// share ending.
     fn show(&self, text: &str);
+    /// Show a note guests or the relay caused: joins, room posts, audit
+    /// lines. A surface that would replace one note with the next queues
+    /// these behind the person's own.
+    fn show_from_guest(&self, text: &str) {
+        self.show(text);
+    }
     /// Show the note that guest input is about to be delivered, and say
     /// whether it really was shown whole, where the person sees it. Only a
     /// `true` lets the input through unasked.
@@ -211,11 +218,21 @@ impl Supervisor {
             })
     }
 
-    /// A note for every surface: joins, leaves, mode changes.
+    /// A note for every surface from the person's side or tma: mode
+    /// changes, the share ending.
     pub(crate) fn note(&self, text: impl Into<String>) {
         let text = text.into();
         for surface in self.all() {
             surface.show(&text);
+        }
+    }
+
+    /// A note for every surface that guests or the relay caused: joins,
+    /// leaves, room posts, audit lines.
+    pub(crate) fn guest_note(&self, text: impl Into<String>) {
+        let text = text.into();
+        for surface in &self.surfaces {
+            surface.show_from_guest(&text);
         }
     }
 
@@ -303,11 +320,15 @@ impl Surface for ChannelSurface {
         let _ = self.notes.try_send(Note::plain(text.to_owned()));
     }
 
+    fn show_from_guest(&self, text: &str) {
+        let _ = self.notes.try_send(Note::from_guest(text.to_owned()));
+    }
+
     fn show_input(&self, text: &str) -> BoxFuture<'static, bool> {
         let (reply, shown) = oneshot::channel();
         let note = Note {
-            text: text.to_owned(),
             shown: Some(reply),
+            ..Note::plain(text.to_owned())
         };
         // A full channel means it was not shown: never assume it was.
         let sent = self.notes.try_send(note).is_ok();

@@ -143,6 +143,7 @@ async fn review_notes_and_the_reviewer_link_show_in_tma_as_text() -> anyhow::Res
         review_link: Some("http://r.example/j/s/review\n![](http://evil.example/x)".into()),
         rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
+        room: crate::room::Room::default(),
     });
     // A note as the host shows it to every surface.
     let dialog = ClientDialog::for_tests(rig.proxy.clone(), WAIT, Duration::ZERO);

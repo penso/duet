@@ -30,6 +30,7 @@ use crate::{
     opencode::FormSurface,
     reviews::{self, ReviewLog},
     rights::{self, Rights},
+    room::{self, Room},
     sink::Sink,
     source::{self, Context, Kind, Source},
     surface::{ChannelSurface, Supervisor, Surface},
@@ -65,6 +66,7 @@ struct Active {
     rights: Rights,
     /// Where the person is asked before guests get more rights.
     supervisor: Supervisor,
+    room: Room,
     events: mpsc::Sender<Event>,
     task: JoinHandle<anyhow::Result<()>>,
 }
@@ -417,6 +419,21 @@ async fn call(
             }
             .into())
         },
+        "share_room_post" | "share_room_read" | "share_room_mute" | "share_room_close" => {
+            let Some(share) = active.as_ref() else {
+                return ok("Not shared.".into());
+            };
+            let arguments = &params["arguments"];
+            if let Err(message) =
+                rights::tools::room_change(&share.rights(), &share.room, name, arguments).await
+            {
+                return error_result(message);
+            }
+            match room::tool(name, &share.events, &share.room, arguments).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
+        },
         "share_stop" => match active.take() {
             Some(share) => {
                 let _ = share.events.send(Event::Stop).await;
@@ -572,6 +589,7 @@ async fn create(
     };
     let audit = link.audit.clone();
     let rights = link.rights.clone();
+    let room = link.room.clone();
 
     let (events_tx, events_rx) = mpsc::channel(256);
     // The person is asked in the harness's own dialog when it has one
@@ -648,6 +666,7 @@ async fn create(
         audit,
         rights,
         supervisor,
+        room,
         events: events_tx,
         task,
     })

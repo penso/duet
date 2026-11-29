@@ -60,6 +60,7 @@ async fn tma_guests_shows_each_guests_rights() -> anyhow::Result<()> {
         host_link: None,
         review_link: None,
         rights,
+        room: crate::room::Room::default(),
         events,
     });
     tokio::spawn(async move {
