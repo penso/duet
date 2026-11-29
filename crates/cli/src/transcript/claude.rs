@@ -324,9 +324,14 @@ mod tests {
             let usage = ledger.budget(Some(guest)).1;
             (usage.tokens.map(|tokens| tokens.total()), usage.waiting)
         };
-        // A task notification or a sub-agent's message is no new prompt;
-        // the person's own queued words end Bo's part.
-        assert_eq!(total(&alex), (Some(1_010), false), "Alex paid for Bo");
+        // A task notification or a sub-agent's queued message is no new
+        // prompt: what follows them is still Alex's turn. The person's own
+        // queued words end Bo's part.
+        assert_eq!(
+            total(&alex),
+            (Some(1_010 + 2_020 + 3_030), false),
+            "Alex's turn goes on through a task notification and a sub-agent"
+        );
         assert_eq!(total(&bo), (Some(55_000), false));
     }
 
