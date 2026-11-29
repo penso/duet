@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::host::{Answer, Question};
+use crate::host::{self, Answer, Question};
 
 /// Ctrl-], the tma prefix key.
 pub(crate) const PREFIX: u8 = 0x1d;
@@ -107,6 +107,19 @@ impl Overlay {
         }
         self.questions.push_back(question);
         self.draw(out)
+    }
+
+    /// A note from the surface: a delivery note to confirm, a guest's
+    /// note to queue, or one of the person's to show at once.
+    pub(crate) fn take(&mut self, out: &mut impl Write, note: host::Note) -> std::io::Result<()> {
+        match note.shown {
+            Some(shown) => {
+                let _ = shown.send(self.show_whole(out, note.text)?);
+                Ok(())
+            },
+            None if note.from_guest => self.guest_note(out, note.text),
+            None => self.note(out, note.text),
+        }
     }
 
     /// A note from the person's side or tma: a mode change, the link, the
@@ -772,6 +785,63 @@ mod tests {
         overlay.key(&mut out, b"n")?;
         overlay.tick(&mut out)?;
         assert_eq!(overlay.text().as_deref(), Some("tma > room: up first"));
+        Ok(())
+    }
+
+    #[test]
+    fn notes_from_the_surface_go_where_they_belong() -> std::io::Result<()> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        overlay.take(&mut out, host::Note::from_guest("room: first".into()))?;
+        overlay.take(&mut out, host::Note::from_guest("room: second".into()))?;
+        // A guest's note waits; the person's shows at once.
+        assert_eq!(overlay.text().as_deref(), Some("tma > room: first"));
+        overlay.take(
+            &mut out,
+            host::Note::plain("guests are now in mode ask".into()),
+        )?;
+        assert_eq!(
+            overlay.text().as_deref(),
+            Some("tma > guests are now in mode ask")
+        );
+        let (reply, shown) = oneshot::channel();
+        overlay.take(
+            &mut out,
+            host::Note {
+                shown: Some(reply),
+                ..host::Note::plain("delivering for guest: x".into())
+            },
+        )?;
+        assert_eq!(shown.blocking_recv().ok(), Some(true));
+        assert_eq!(
+            shown_until_empty(&mut overlay, &mut out)?,
+            [
+                "tma > delivering for guest: x",
+                "tma > guests are now in mode ask",
+                "tma > room: first",
+                "tma > room: second",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_question_answered_on_the_host_page_frees_the_notes_it_hid() -> std::io::Result<()> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        overlay.guest_note(&mut out, "room: up first".into())?;
+        let answer = question(&mut overlay, &mut out)?;
+        overlay.guest_note(&mut out, "room: then this".into())?;
+        overlay.age_note(NOTE_FOR);
+        overlay.tick(&mut out)?;
+        assert!(overlay.text().is_some_and(|text| text.contains("y once")));
+        // Answered elsewhere: the bar drops the question at the next tick.
+        drop(answer);
+        overlay.tick(&mut out)?;
+        assert_eq!(
+            shown_until_empty(&mut overlay, &mut out)?,
+            ["tma > room: up first", "tma > room: then this"]
+        );
         Ok(())
     }
 

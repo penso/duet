@@ -643,7 +643,8 @@ room (`crates/relay/src/room.rs`), and the host keeps its own copy
   can always post, and everyone can always read. Hosts that predate rooms
   ignore `Room`, and relays that predate them ignore the host's messages,
   so `share_room_post` reports that nothing was posted.
-- **The host** shows each message as a note on every surface (`room:
+- **The host** shows each message as a note on every surface (the
+  `tma share` bar, the approve pane, the host page; `room:
   guest Alex (codex, g2): ...`), and drops any message a dishonest relay
   passes on from a muted guest, while closed, out of order, or with hidden
   text. A mute or a close applies on the host only once the relay has
