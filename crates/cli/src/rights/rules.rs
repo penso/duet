@@ -7,9 +7,9 @@
 //! Rules are a tripwire, not a sandbox: they see each input alone, and the
 //! person still sees (or approves) everything that passes.
 
+use duet_protocol::{Input, Key, guest::clean_name, is_invisible};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
-use tma_protocol::{Input, Key, guest::clean_name, is_invisible};
 
 /// Rules a share holds at most, and the longest pattern, in bytes.
 const MAX_RULES: usize = 32;

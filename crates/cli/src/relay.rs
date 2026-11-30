@@ -1,4 +1,4 @@
-//! `tma relay`: run a relay, on this machine or in public.
+//! `duet relay`: run a relay, on this machine or in public.
 
 use std::{io::IsTerminal, time::Duration};
 
@@ -6,63 +6,63 @@ use anyhow::Context;
 use clap::Args;
 use tokio::net::TcpListener;
 
-fn defaults() -> tma_relay::Limits {
-    tma_relay::Limits::default()
+fn defaults() -> duet_relay::Limits {
+    duet_relay::Limits::default()
 }
 
 #[derive(Args)]
 pub(crate) struct RelayArgs {
-    #[arg(long, env = "TMA_LISTEN", default_value = "127.0.0.1:7878")]
+    #[arg(long, env = "DUET_LISTEN", default_value = "127.0.0.1:7878")]
     listen: String,
     /// Base URL guests use to reach this relay, for invite pages, such as
-    /// `https://tma.example.com`. Set it whenever the relay is public.
-    #[arg(long, env = "TMA_PUBLIC_URL")]
+    /// `https://duet.example.com`. Set it whenever the relay is public.
+    #[arg(long, env = "DUET_PUBLIC_URL")]
     public_url: Option<String>,
     /// Header a trusted reverse proxy sets to the client address, such as
     /// `x-forwarded-for` or `fly-client-ip`. Only set it when clients cannot
     /// reach the relay except through that proxy.
-    #[arg(long, env = "TMA_CLIENT_IP_HEADER")]
+    #[arg(long, env = "DUET_CLIENT_IP_HEADER")]
     client_ip_header: Option<String>,
     /// Serve Prometheus metrics at `/metrics` on this address; keep it
     /// private.
-    #[arg(long, env = "TMA_METRICS_LISTEN")]
+    #[arg(long, env = "DUET_METRICS_LISTEN")]
     metrics_listen: Option<String>,
     /// Live sessions on the whole relay.
-    #[arg(long, env = "TMA_MAX_SESSIONS", default_value_t = defaults().max_sessions)]
+    #[arg(long, env = "DUET_MAX_SESSIONS", default_value_t = defaults().max_sessions)]
     max_sessions: usize,
     /// Live sessions opened from one address (one IPv6 /64).
-    #[arg(long, env = "TMA_MAX_SESSIONS_PER_IP", default_value_t = defaults().max_sessions_per_ip)]
+    #[arg(long, env = "DUET_MAX_SESSIONS_PER_IP", default_value_t = defaults().max_sessions_per_ip)]
     max_sessions_per_ip: usize,
     /// Sessions one address may open per minute.
-    #[arg(long, env = "TMA_SESSIONS_PER_MINUTE", default_value_t = defaults().sessions_per_minute,
+    #[arg(long, env = "DUET_SESSIONS_PER_MINUTE", default_value_t = defaults().sessions_per_minute,
           value_parser = clap::value_parser!(u32).range(1..))]
     sessions_per_minute: u32,
     /// Guest requests (invite pages, MCP calls) per address per minute.
-    #[arg(long, env = "TMA_GUEST_CALLS_PER_MINUTE", default_value_t = defaults().guest_calls_per_minute,
+    #[arg(long, env = "DUET_GUEST_CALLS_PER_MINUTE", default_value_t = defaults().guest_calls_per_minute,
           value_parser = clap::value_parser!(u32).range(1..))]
     guest_calls_per_minute: u32,
     /// Guests connected to one session at once.
-    #[arg(long, env = "TMA_MAX_GUESTS", default_value_t = defaults().max_guests)]
+    #[arg(long, env = "DUET_MAX_GUESTS", default_value_t = defaults().max_guests)]
     max_guests: usize,
     /// Largest guest request, in bytes.
-    #[arg(long, env = "TMA_MAX_BODY_BYTES", default_value_t = defaults().max_body_bytes)]
+    #[arg(long, env = "DUET_MAX_BODY_BYTES", default_value_t = defaults().max_body_bytes)]
     max_body_bytes: usize,
     /// Host output per session, in bytes per second; faster hosts are slowed.
-    #[arg(long, env = "TMA_HOST_BYTES_PER_SEC", default_value_t = defaults().host_bytes_per_sec)]
+    #[arg(long, env = "DUET_HOST_BYTES_PER_SEC", default_value_t = defaults().host_bytes_per_sec)]
     host_bytes_per_sec: u64,
     /// Close a session after this many minutes with no host output and no
     /// guest call.
-    #[arg(long, env = "TMA_IDLE_TIMEOUT_MINUTES", default_value_t = defaults().idle_timeout.as_secs() / 60,
+    #[arg(long, env = "DUET_IDLE_TIMEOUT_MINUTES", default_value_t = defaults().idle_timeout.as_secs() / 60,
           value_parser = clap::value_parser!(u64).range(1..))]
     idle_timeout_minutes: u64,
 }
 
 impl RelayArgs {
-    fn config(self) -> tma_relay::Config {
-        tma_relay::Config {
+    fn config(self) -> duet_relay::Config {
+        duet_relay::Config {
             public_url: self.public_url,
             client_ip_header: self.client_ip_header,
-            limits: tma_relay::Limits {
+            limits: duet_relay::Limits {
                 max_sessions: self.max_sessions,
                 max_sessions_per_ip: self.max_sessions_per_ip,
                 sessions_per_minute: self.sessions_per_minute,
@@ -87,7 +87,7 @@ pub(crate) async fn run(args: RelayArgs) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&listen)
         .await
         .with_context(|| format!("could not listen on {listen}"))?;
-    eprintln!("tma relay listening on http://{}", listener.local_addr()?);
+    eprintln!("duet relay listening on http://{}", listener.local_addr()?);
     let metrics = match &args.metrics_listen {
         Some(address) => {
             let listener = TcpListener::bind(address)
@@ -98,7 +98,7 @@ pub(crate) async fn run(args: RelayArgs) -> anyhow::Result<()> {
         },
         None => None,
     };
-    Ok(tma_relay::serve_with_metrics(listener, metrics, args.config()).await?)
+    Ok(duet_relay::serve_with_metrics(listener, metrics, args.config()).await?)
 }
 
 #[cfg(test)]
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn flags_reach_the_relay_config() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from([
-            "tma",
+            "duet",
             "--max-guests",
             "2",
             "--idle-timeout-minutes",
@@ -132,7 +132,7 @@ mod tests {
             config.limits.max_sessions_per_ip,
             defaults().max_sessions_per_ip
         );
-        assert!(Cli::try_parse_from(["tma", "--sessions-per-minute", "0"]).is_err());
+        assert!(Cli::try_parse_from(["duet", "--sessions-per-minute", "0"]).is_err());
         Ok(())
     }
 }

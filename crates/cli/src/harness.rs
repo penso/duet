@@ -1,17 +1,17 @@
-//! Which agent harness started `tma mcp`, found from the process tree.
+//! Which agent harness started `duet mcp`, found from the process tree.
 //!
 //! Harnesses start MCP servers as children, sometimes through a shell or
 //! a launcher such as `npx` or `mise`, so ancestors are checked closest
 //! first, through shells and launchers only: any other program in between
-//! (a test runner, an editor) means `tma mcp` was not started by the
+//! (a test runner, an editor) means `duet mcp` was not started by the
 //! harness, and none is found.
 
 use std::path::Path;
 
-/// Ancestors checked above `tma mcp`.
+/// Ancestors checked above `duet mcp`.
 const MAX_DEPTH: usize = 4;
 
-/// Programs a harness may start `tma mcp` through.
+/// Programs a harness may start `duet mcp` through.
 const LAUNCHERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "fish", "env", "node", "bun", "deno", "npx", "npm", "pnpm",
     "bunx", "mise", "uv", "uvx",
@@ -139,7 +139,7 @@ pub(crate) fn detect() -> Option<Found> {
     None
 }
 
-/// The name of the program that started `tma mcp`.
+/// The name of the program that started `duet mcp`.
 pub(crate) fn parent_name() -> Option<String> {
     let process = Process::read(std::os::unix::process::parent_id())?;
     let name = Path::new(&process.comm)
@@ -202,7 +202,7 @@ mod tests {
         for program in ["/bin/zsh", "-zsh", "node", "/opt/homebrew/bin/npx"] {
             assert!(is_launcher(program), "{program}");
         }
-        for program in ["cargo", "e2e-1234abcd", "nvim", "tma"] {
+        for program in ["cargo", "e2e-1234abcd", "nvim", "duet"] {
             assert!(!is_launcher(program), "{program}");
         }
     }

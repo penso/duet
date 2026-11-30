@@ -5,10 +5,10 @@
 //! `docs/chat-guests.md` in Sheprd): Sheprd asks the person on desktop and
 //! phone, tells the agent the words are a guest's, and acknowledges only
 //! once the person decides. A chat program older than that answers
-//! `unsupported`; only then does tma fall back to a framed plain prompt,
+//! `unsupported`; only then does duet fall back to a framed plain prompt,
 //! behind its own approval.
 //!
-//! `tma mcp` runs as the chat agent's child, so it inherits
+//! `duet mcp` runs as the chat agent's child, so it inherits
 //! `SHEPRD_CHAT_ENDPOINT`, the id of the chat it serves.
 
 use std::{
@@ -22,12 +22,12 @@ use std::{
 };
 
 use anyhow::{Context, bail};
+use duet_protocol::wire::Outcome;
 use sheprd_chat_protocol::{
     AGENT_CHAT_ENV, ClientKind, ClientMessage, Command, CommandId, EndpointId, EntryKind,
     MAX_GUEST_PROMPT_SIZE, REVISION, Rejection, ServerMessage, Status, ToolStatus, Transcript,
     VERSION, endpoint_address, read_frame, shows_as_written, write_frame,
 };
-use tma_protocol::wire::Outcome;
 use tokio::sync::{oneshot, watch};
 
 use crate::{
@@ -40,7 +40,7 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a guest prompt waits for the person to decide in Sheprd. The
 /// guest stops waiting sooner (the relay's own limit); this only bounds
-/// what tma keeps.
+/// what duet keeps.
 const GUEST_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Entries of a chat's transcript read for usage, newest first.
@@ -50,8 +50,8 @@ const _: () = assert!(
     "the meter must remember every entry read again"
 );
 
-/// What tma calls itself in Sheprd's guest labels: "Alex via tma".
-const TOOL: &str = "tma";
+/// What duet calls itself in Sheprd's guest labels: "Alex via duet".
+const TOOL: &str = "duet";
 
 /// What the chat did with a guest prompt.
 #[derive(Debug, PartialEq, Eq)]
@@ -112,7 +112,7 @@ impl SheprdChat {
         let mut reader = stream.try_clone()?;
         let agent = match read_frame::<_, ServerMessage>(&mut reader)? {
             Some(ServerMessage::Welcome { agent, .. }) => agent,
-            Some(ServerMessage::Bye { reason }) => bail!("the chat refused tma: {reason:?}"),
+            Some(ServerMessage::Bye { reason }) => bail!("the chat refused duet: {reason:?}"),
             other => bail!("unexpected first message from the chat: {other:?}"),
         };
         let (updates, conversation) = watch::channel(Rendered::default());
@@ -159,7 +159,7 @@ impl SheprdChat {
     /// For chats older than guest prompts: send `text`, already framed as
     /// a guest's (`framing::block`), as a plain prompt queued behind a
     /// running turn. The
-    /// caller has had tma's supervisor approve it first when needed.
+    /// caller has had duet's supervisor approve it first when needed.
     pub(crate) async fn prompt(&self, text: &str) -> anyhow::Result<()> {
         let command = Command::Prompt {
             text: text.to_owned(),
@@ -199,7 +199,7 @@ impl SheprdChat {
     }
 }
 
-/// A chat program for tests: it welcomes tma, then answers every command
+/// A chat program for tests: it welcomes duet, then answers every command
 /// with `answer`, reporting each command it got.
 #[cfg(test)]
 pub(crate) fn fake_chat(
@@ -255,7 +255,7 @@ fn outcome(rejection: Option<Rejection>) -> Outcome {
         Some(Rejection::InvalidGuest) => Outcome::InvalidName,
         Some(Rejection::PromptTooLong) => Outcome::TooLong,
         Some(Rejection::QueueFull) => Outcome::Busy,
-        // `guest_only` means tma sent the person's command on its guest
+        // `guest_only` means duet sent the person's command on its guest
         // connection: a bug here, never the guest's doing.
         Some(_) => Outcome::Failed,
     }
@@ -306,9 +306,9 @@ fn follow(
 }
 
 /// Charge each finished turn's tokens to the guest whose prompt started
-/// it, as Sheprd names it ("Alex (g1)" relayed by tma): the chat records
+/// it, as Sheprd names it ("Alex (g1)" relayed by duet): the chat records
 /// who wrote each prompt, so no words need matching (but a chat too old
-/// for guest prompts shows tma's framed text, matched as elsewhere). Each snapshot holds
+/// for guest prompts shows duet's framed text, matched as elsewhere). Each snapshot holds
 /// the turns again: each is charged once, by entry id. Sheprd gives turn
 /// tokens but no per-turn cost.
 fn meter_turns(transcript: &Transcript, meter: &mut Meter) {
@@ -320,7 +320,7 @@ fn meter_turns(transcript: &Transcript, meter: &mut Meter) {
         match &entry.kind {
             EntryKind::User {
                 guest: Some(guest), ..
-            } => meter.prompt_by(&format!("user-{}", entry.id.0), tma_guest_id(guest)),
+            } => meter.prompt_by(&format!("user-{}", entry.id.0), duet_guest_id(guest)),
             // A chat older than guest prompts got them framed, as text.
             EntryKind::User { text, .. } => {
                 meter.prompt_once(&format!("user-{}", entry.id.0), text)
@@ -331,7 +331,7 @@ fn meter_turns(transcript: &Transcript, meter: &mut Meter) {
                 };
                 let total = tokens.total.max(tokens.input.saturating_add(tokens.output));
                 let spent = Spent {
-                    tokens: tma_protocol::usage::Tokens {
+                    tokens: duet_protocol::usage::Tokens {
                         input: total.saturating_sub(tokens.output),
                         output: tokens.output,
                     },
@@ -344,14 +344,14 @@ fn meter_turns(transcript: &Transcript, meter: &mut Meter) {
     }
 }
 
-/// The tma guest id in a Sheprd guest's name, `Alex (g1)`, for prompts
-/// tma relayed; another tool's guests are none of tma's.
-fn tma_guest_id(guest: &sheprd_chat_protocol::Guest) -> Option<&str> {
+/// The duet guest id in a Sheprd guest's name, `Alex (g1)`, for prompts
+/// duet relayed; another tool's guests are none of duet's.
+fn duet_guest_id(guest: &sheprd_chat_protocol::Guest) -> Option<&str> {
     if guest.tool != TOOL {
         return None;
     }
     let id = guest.name.strip_suffix(')')?.rsplit_once(" (")?.1;
-    tma_protocol::guest::looks_like_id(id).then_some(id)
+    duet_protocol::guest::looks_like_id(id).then_some(id)
 }
 
 /// The conversation as plain text for guests: what was asked, answered,
@@ -456,7 +456,7 @@ mod tests {
         assert!(text.contains("### Claude\nDone.[2J\n"), "{text}");
         assert!(!text.contains("secret reasoning"), "{text}");
         assert!(
-            text.contains("### Guest Alex (g1) via tma\nadd a test"),
+            text.contains("### Guest Alex (g1) via duet\nadd a test"),
             "{text}"
         );
         assert!(!text.contains("sheprd note"), "{text}");
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn charges_turns_to_the_guest_sheprd_names() -> Result<(), serde_json::Error> {
-        use tma_protocol::{
+        use duet_protocol::{
             guest::Guest,
             usage::{Cap, Tokens},
         };
@@ -478,14 +478,14 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         let capped = Cap {
             tokens: Some(1_000_000),
             cost_micros: None,
         };
         assert!(ledger.set_cap(None, capped).is_ok());
-        let add = tma_protocol::Input::Prompt {
+        let add = duet_protocol::Input::Prompt {
             text: "add a test".into(),
         };
         assert!(
@@ -516,19 +516,19 @@ mod tests {
             note: None,
             guest,
         };
-        let tma = |name: &str| Some(sheprd_chat_protocol::Guest::new(name, TOOL));
+        let duet = |name: &str| Some(sheprd_chat_protocol::Guest::new(name, TOOL));
         let entries = [
             user("mine", None),
             turn(100, 10)?,
-            user("add a test", tma("Alex (g1)")),
+            user("add a test", duet("Alex (g1)")),
             turn(2_000, 50)?,
-            // Another tool's guest, and a tma guest with no prompts here.
+            // Another tool's guest, and a duet guest with no prompts here.
             user(
                 "theirs",
                 Some(sheprd_chat_protocol::Guest::new("Alex (g1)", "other")),
             ),
             turn(7, 7)?,
-            user("spoof", tma("Bo (g9)")),
+            user("spoof", duet("Bo (g9)")),
             turn(9, 9)?,
             // From a chat too old for guest prompts: framed text.
             user(&docs, None),
@@ -577,7 +577,7 @@ mod tests {
             anyhow::bail!("not a guest prompt");
         };
         assert_eq!(text, "add a test", "sent as written, not framed");
-        assert_eq!(guest.label(), "Alex (g1) via tma");
+        assert_eq!(guest.label(), "Alex (g1) via duet");
         assert!(chat.takes_guests());
         Ok(())
     }

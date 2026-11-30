@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use tma_protocol::code::is_secret_path;
+use duet_protocol::code::is_secret_path;
 
 /// Why a path was refused, worded for the guest.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]

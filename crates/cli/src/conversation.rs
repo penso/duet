@@ -26,7 +26,7 @@ pub(crate) enum ToolStatus {
 pub(crate) enum Item {
     Person(String),
     /// A guest's prompt the person allowed, named as its relaying tool
-    /// names it (`Alex (g1) via tma`): never shown as the person's.
+    /// names it (`Alex (g1) via duet`): never shown as the person's.
     Guest {
         name: String,
         text: String,

@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     guest::{Guest, GuestStatus, Role, clean_guest_name},
     usage::GuestUsage,

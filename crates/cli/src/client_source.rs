@@ -1,12 +1,12 @@
 //! A harness that shares its own conversation over the MCP connection, for
-//! harnesses tma cannot read from outside: the pi extension
-//! (`assets/pi/tma.ts`) runs `tma mcp` as its child and is its MCP client.
+//! harnesses duet cannot read from outside: the pi extension
+//! (`assets/pi/duet.ts`) runs `duet mcp` as its child and is its MCP client.
 //!
-//! The client declares `experimental["tma/source"]` in `initialize`. It
-//! then sends its conversation as `notifications/tma/conversation`, a
-//! whole snapshot each time (`{ items, status }`), which tma renders like
+//! The client declares `experimental["duet/source"]` in `initialize`. It
+//! then sends its conversation as `notifications/duet/conversation`, a
+//! whole snapshot each time (`{ items, status }`), which duet renders like
 //! every other conversation source (`conversation`), and it takes approved
-//! guest prompts as `tma/prompt` requests, answering `{ "delivered": true }`
+//! guest prompts as `duet/prompt` requests, answering `{ "delivered": true }`
 //! once the harness has queued the prompt. The client is the host's own
 //! harness, but its snapshots are still bounded and cleaned here.
 //!
@@ -24,14 +24,14 @@ use crate::{
     mcp_peer::Peer,
 };
 
-/// The client capability that says it feeds tma its conversation.
-pub(crate) const CAPABILITY: &str = "tma/source";
+/// The client capability that says it feeds duet its conversation.
+pub(crate) const CAPABILITY: &str = "duet/source";
 
 /// The notification that carries a conversation snapshot.
-pub(crate) const CONVERSATION: &str = "notifications/tma/conversation";
+pub(crate) const CONVERSATION: &str = "notifications/duet/conversation";
 
 /// The request that hands the client an approved guest prompt.
-const PROMPT: &str = "tma/prompt";
+const PROMPT: &str = "duet/prompt";
 
 /// How long the client has to take a prompt.
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -127,7 +127,7 @@ impl Default for Feed {
 }
 
 impl Feed {
-    /// Take a snapshot from the client. Entries tma does not know are
+    /// Take a snapshot from the client. Entries duet does not know are
     /// skipped; only the newest `conversation::MAX_ITEMS` are read.
     pub(crate) fn apply(&self, agent: &str, params: &Value) {
         let mut conversation = Conversation::new(agent);
@@ -164,7 +164,7 @@ impl Feed {
     }
 }
 
-/// A client feeding tma its conversation, ready to share.
+/// A client feeding duet its conversation, ready to share.
 #[derive(Clone)]
 pub(crate) struct Connected {
     pub(crate) label: String,
@@ -203,7 +203,7 @@ mod tests {
                 { "type": "person", "text": "fix the test" },
                 { "type": "agent", "text": "Looking.\u{1b}[2J" },
                 { "type": "tool", "id": "t1", "status": "failed", "title": "bash: cargo test" },
-                { "type": "guest", "name": "via tma", "text": "try again" },
+                { "type": "guest", "name": "via duet", "text": "try again" },
                 { "type": "reasoning", "text": "private" },
                 { "type": "notice", "text": "compacted" },
                 "not an object",
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(
             text,
             "### Person\nfix the test\n\n### pi\nLooking.[2J\n\n- [failed] bash: cargo test\n\
-             ### Guest via tma\ntry again\n\n> compacted\n\n(agent is working)\n"
+             ### Guest via duet\ntry again\n\n> compacted\n\n(agent is working)\n"
         );
         assert!(!text.contains("private"));
     }

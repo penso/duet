@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use tma_protocol::{
+use duet_protocol::{
     guest::Guest,
     wire::{GuestChange, RelayMessage},
 };
@@ -56,7 +56,7 @@ const RECORDED: &str = "The host records this session: what it shares, and what 
 
 const CLOSED: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-<title>tma: closed</title><link rel=\"stylesheet\" href=\"/static/tma.css\"></head>\
+<title>duet: closed</title><link rel=\"stylesheet\" href=\"/static/duet.css\"></head>\
 <body><main><h1>{{label}}</h1><p>The host closed this share to new guests.</p></main></body></html>";
 
 /// One open viewer: it leaves the guest list when the page goes away.

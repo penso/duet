@@ -46,7 +46,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Includes crates/cli/tests/e2e.rs: the real binary as relay, host,
-      # and `tma mcp`, with a scripted guest, on localhost only.
+      # and `duet mcp`, with a scripted guest, on localhost only.
       - run: cargo test --workspace --locked
 
   install-script:

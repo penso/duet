@@ -1,12 +1,12 @@
 //! A session's audit log: who joined, who was turned away, and every tool
 //! call with its outcome and size, never its content.
 //!
-//! Entries go to the relay's log (target `tma_relay::audit`) and to the
+//! Entries go to the relay's log (target `duet_relay::audit`) and to the
 //! host, which keeps them for its supervisor.
 
 use std::{collections::HashSet, time::Instant};
 
-use tma_protocol::{
+use duet_protocol::{
     guest::Guest,
     wire::{AuditEntry, AuditEvent, CallOutcome, GuestTool, RelayMessage},
 };
@@ -74,7 +74,7 @@ impl Audit {
     /// and the take is a tool call like any other.
     pub(crate) fn handoff_offered(&self, guest: Option<&str>, bytes: usize) {
         info!(
-            target: "tma_relay::audit",
+            target: "duet_relay::audit",
             session_id = %self.session_id,
             guest = guest.unwrap_or("-"),
             bytes,
@@ -92,7 +92,7 @@ impl Audit {
             event,
         };
         info!(
-            target: "tma_relay::audit",
+            target: "duet_relay::audit",
             session_id = %self.session_id,
             seq = entry.seq,
             guest = entry.guest.as_ref().map_or("-", |guest| guest.id.as_str()),
@@ -122,7 +122,7 @@ mod tests {
             id: id.into(),
             name: "Alex".into(),
             client: "claude-code".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         }
     }
 
@@ -191,8 +191,8 @@ mod tests {
     #[test]
     fn every_guest_tool_is_audited_by_name() {
         let roles = [
-            tma_protocol::guest::Role::Guest,
-            tma_protocol::guest::Role::Reviewer,
+            duet_protocol::guest::Role::Guest,
+            duet_protocol::guest::Role::Reviewer,
         ];
         let tools: Vec<_> = roles.into_iter().map(crate::tools::list).collect();
         let names: Vec<&str> = tools

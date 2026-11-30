@@ -1,4 +1,4 @@
-// tma's web pages: the read-only viewer and the host's page.
+// duet's web pages: the read-only viewer and the host's page.
 //
 // Everything the relay sends is untrusted (terminal output, guest names
 // and requests): it only ever reaches the page through textContent, and
@@ -67,7 +67,7 @@
 
   function renderSession(session) {
     $('mode').textContent = MODES[session.mode] || '';
-    // A replay (`tma replay --serve`) never expires.
+    // A replay (`duet replay --serve`) never expires.
     $('expires').textContent =
       session.expires_secs === undefined ? '' : left(session.expires_secs);
     const conversation = $('conversation');
@@ -120,7 +120,7 @@
         deny.disabled = true;
         try {
           await post('answer', { id: question.id, allow: yes });
-          when.textContent = yes ? 'Allowed, waiting for tma…' : 'Denied, waiting for tma…';
+          when.textContent = yes ? 'Allowed, waiting for duet…' : 'Denied, waiting for duet…';
         } catch (error) {
           when.textContent = `Not sent: ${error.message}`;
           allow.disabled = false;
@@ -228,7 +228,7 @@
         setStatus(error.message);
       }
     });
-    // A hidden page cannot show anything: close the stream, so tma stops
+    // A hidden page cannot show anything: close the stream, so duet stops
     // counting this page, and open it again when it is in front.
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') connect();

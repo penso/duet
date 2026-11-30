@@ -1,6 +1,6 @@
 [package]
-name                   = "tma"
-description            = "Share a live agent session with humans and other agents"
+name                   = "duet"
+description            = "Pair programming for agents — across teammates, machines, and harnesses"
 edition.workspace      = true
 license.workspace      = true
 rust-version.workspace = true
@@ -34,8 +34,8 @@ sheprd-relay       = { workspace = true }
 sheprd-tunnel      = { workspace = true }
 sha2               = { workspace = true }
 thiserror          = { workspace = true }
-tma-protocol       = { workspace = true }
-tma-relay          = { workspace = true }
+duet-protocol       = { workspace = true }
+duet-relay          = { workspace = true }
 tokio              = { workspace = true }
 tokio-tungstenite  = { workspace = true }
 toml               = { workspace = true }

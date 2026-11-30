@@ -3,12 +3,12 @@
 //! races the two many times: a large output frame keeps the relay busy
 //! while a guest posts and the host's next message waits in the socket.
 
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     wire::{HostMessage, MCP_SUFFIX, RelayMessage, TermSize},
 };
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -19,10 +19,10 @@ type Host =
 async fn open() -> Result<(Host, String), Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let mut config = tma_relay::Config::default();
+    let mut config = duet_relay::Config::default();
     // Not throttled, so the relay reads the host's next frames at once.
     config.limits.host_bytes_per_sec = 1 << 40;
-    tokio::spawn(tma_relay::serve(listener, config));
+    tokio::spawn(duet_relay::serve(listener, config));
     let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
     let open = HostMessage::Open {
         mode: Mode::ReadOnly,

@@ -1,6 +1,6 @@
-//! `tma acp -- <agent>`: share any Agent Client Protocol session.
+//! `duet acp -- <agent>`: share any Agent Client Protocol session.
 //!
-//! An ACP client (Zed, Sheprd, ...) starts `tma acp` as its agent; tma
+//! An ACP client (Zed, Sheprd, ...) starts `duet acp` as its agent; duet
 //! starts the real agent and sits between them on stdio, passing every
 //! message through as it came. Guests read the shared session's
 //! conversation, rendered from the agent's `session/update` notifications
@@ -8,8 +8,8 @@
 //! the agent as `session/prompt` turns framed as a guest's.
 //!
 //! The person is asked in their client's own permission dialog
-//! (`session/request_permission`, see [`ask`]), and in a `tma approve`
-//! pane when the client runs in tmux or Herdr. `/tma` typed in the client
+//! (`session/request_permission`, see [`ask`]), and in a `duet approve`
+//! pane when the client runs in tmux or Herdr. `/duet` typed in the client
 //! shows the link and controls the share (see [`command`]).
 
 mod ask;
@@ -29,12 +29,12 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-pub(crate) use proxy::{Proxy, Target};
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     usage::Cap,
     wire::{TermSize, View},
 };
+pub(crate) use proxy::{Proxy, Target};
 use tokio::{
     process::{Child, Command},
     sync::{mpsc, oneshot, watch},
@@ -64,8 +64,8 @@ pub(crate) struct AcpArgs {
     /// Also a reviewer link (#19).
     pub(crate) reviewer: bool,
     /// Whether guests may read the repository's code: the person's own
-    /// command line chose it, as with `tma share --code`.
-    pub(crate) code: tma_protocol::code::CodeAccess,
+    /// command line chose it, as with `duet share --code`.
+    pub(crate) code: duet_protocol::code::CodeAccess,
     /// Record the share on this machine; guests are told.
     pub(crate) record: bool,
     pub(crate) agent: Vec<OsString>,
@@ -89,8 +89,8 @@ pub(crate) async fn run(args: AcpArgs) -> anyhow::Result<i32> {
         .with_context(|| format!("could not start {label}"))?;
     let agent_in = child.stdin.take().context("no stdin for the agent")?;
     let agent_out = child.stdout.take().context("no stdout for the agent")?;
-    // One prefix per side: the agent sees the ids of tma's turns, so it
-    // must never learn those of tma's questions to the person.
+    // One prefix per side: the agent sees the ids of duet's turns, so it
+    // must never learn those of duet's questions to the person.
     let proxy = Proxy::new(
         side::Side::new(tokio::io::stdout(), &side::random_prefix()?),
         side::Side::new(agent_in, &side::random_prefix()?),
@@ -164,7 +164,7 @@ async fn share(
             // Partly the relay's words: never raw on the client's log.
             let error = format!("{error:#}");
             let shown = host::printable(&error, command::ERROR_CHARS);
-            eprintln!("tma: the share could not start: {shown}");
+            eprintln!("duet: the share could not start: {shown}");
             command::Share::Failed(error)
         },
     };
@@ -206,11 +206,11 @@ async fn serve(
     // The agent's stderr is the client's log: no link there, neither the
     // join link nor the host page's (#17), both secrets.
     eprintln!(
-        "tma: sharing `{label}` ({}); type /tma in your client for the link",
+        "duet: sharing `{label}` ({}); type /duet in your client for the link",
         args.mode
     );
     if let Some(path) = &link.recording {
-        eprintln!("tma: recording to {} (guests are told)", path.display());
+        eprintln!("duet: recording to {} (guests are told)", path.display());
     }
 
     // The client's own dialog first, where the person already is; then an
@@ -242,9 +242,9 @@ async fn serve(
         ];
         found.pane.split_below(&approver).await?;
         surfaces.push(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)));
-        about.push_str(", or in the tma approve pane below");
+        about.push_str(", or in the duet approve pane below");
     }
-    // Guests' prompts are counted; an ACP agent reports no usage tma
+    // Guests' prompts are counted; an ACP agent reports no usage duet
     // reads, so their tokens and cost stay unknown and no cap is offered.
     let ledger = Ledger::new(Cap::default());
     let page = link.page_surface();
@@ -254,7 +254,7 @@ async fn serve(
     about.push('.');
     if let Some(path) = &link.recording {
         about.push_str(&format!(
-            " The share is recorded to {} (guests are told); `tma replay` plays it.",
+            " The share is recorded to {} (guests are told); `duet replay` plays it.",
             path.display()
         ));
     }
@@ -280,7 +280,7 @@ async fn serve(
 }
 
 /// The surfaces, and the host page asked alongside the first that can ask
-/// (#17), as `tma share` does: whichever answers first counts. The page
+/// (#17), as `duet share` does: whichever answers first counts. The page
 /// never grants bypass (`Page::can_ask`).
 fn supervisor(surfaces: Vec<Arc<dyn Surface>>, page: Option<Arc<dyn Surface>>) -> Supervisor {
     Supervisor::new(surfaces).with_companion(page)

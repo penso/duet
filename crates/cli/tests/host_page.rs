@@ -1,4 +1,4 @@
-//! End to end: the host page of a real `tma share`, approving and
+//! End to end: the host page of a real `duet share`, approving and
 //! denying guest input, and never granting bypass.
 
 mod common;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use common::*;
 use serde_json::{Value, json};
 
-/// The private host page link `tma share` prints for the host alone.
+/// The private host page link `duet share` prints for the host alone.
 fn host_link(relay: &Relay, line: &str) -> Option<String> {
     let line = line.trim();
     line.starts_with(&format!("{}/h/", relay.url))
@@ -60,11 +60,11 @@ impl HostPage {
 #[tokio::test]
 async fn the_host_page_approves_and_denies_guest_input() -> Result {
     let relay = relay().await?;
-    let mut share = share(&relay, "ask", "30", "echo tma-e2e-ready; exec cat").await?;
+    let mut share = share(&relay, "ask", "30", "echo duet-e2e-ready; exec cat").await?;
     let page = line_with(&mut share.stderr, |line| host_link(&relay, line)).await?;
     assert!(!page.contains(share.link.rsplit('/').next().unwrap_or("?")));
     let guest = Guest::join(&share.link).await?;
-    guest.read_until("read_screen", "tma-e2e-ready").await?;
+    guest.read_until("read_screen", "duet-e2e-ready").await?;
 
     // The guest token does not open the host page.
     let as_guest = share.link.replace("/j/", "/h/");
@@ -128,7 +128,7 @@ async fn the_host_page_approves_and_denies_guest_input() -> Result {
         assert_eq!(refused, !allow, "{reply}");
         if allow {
             // Approved on the page, it still reaches the agent framed as an
-            // untrusted guest's (the guest reads `[tma` defused).
+            // untrusted guest's (the guest reads `[duet` defused).
             let screen = guest.read_until("read_screen", text).await?;
             assert!(
                 screen.contains("guest prompt from guest e2e-guest"),

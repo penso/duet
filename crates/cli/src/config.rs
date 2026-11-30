@@ -1,7 +1,7 @@
-//! `~/.config/tma/config.toml`: defaults for flags left out.
+//! `~/.config/duet/config.toml`: defaults for flags left out.
 //!
 //! ```toml
-//! relay = "https://tma.example.com"
+//! relay = "https://duet.example.com"
 //! host_page = false   # no private host page (default: true)
 //! ```
 
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::Deserialize;
 
-/// The relay used when neither `--relay` nor `TMA_RELAY` names one and the
+/// The relay used when neither `--relay` nor `DUET_RELAY` names one and the
 /// config file does not either: one on this machine, started on demand.
 pub(crate) const DEFAULT_RELAY: &str = "http://127.0.0.1:7878";
 
@@ -21,16 +21,16 @@ struct Config {
     host_page: Option<bool>,
 }
 
-/// `$XDG_CONFIG_HOME/tma`, else `~/.config/tma`.
+/// `$XDG_CONFIG_HOME/duet`, else `~/.config/duet`.
 pub(crate) fn dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
-    Some(base.join("tma"))
+    Some(base.join("duet"))
 }
 
-/// `$XDG_CONFIG_HOME/tma/config.toml`, else `~/.config/tma/config.toml`.
+/// `$XDG_CONFIG_HOME/duet/config.toml`, else `~/.config/duet/config.toml`.
 fn path() -> Option<PathBuf> {
     Some(dir()?.join("config.toml"))
 }
@@ -43,7 +43,7 @@ fn load(path: &Path) -> anyhow::Result<Config> {
     }
 }
 
-/// The relay to use: `chosen` (`--relay` or `TMA_RELAY`), then the config
+/// The relay to use: `chosen` (`--relay` or `DUET_RELAY`), then the config
 /// file's, then [`DEFAULT_RELAY`].
 pub(crate) fn relay(chosen: Option<String>) -> anyhow::Result<String> {
     if let Some(relay) = chosen {
@@ -72,18 +72,18 @@ mod tests {
 
     #[test]
     fn reads_the_relay_and_rejects_typos() -> anyhow::Result<()> {
-        let dir = std::env::temp_dir().join(format!("tma-config-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("duet-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("config.toml");
         assert_eq!(load(&file)?.relay, None, "a missing file is no config");
-        std::fs::write(&file, "relay = \"https://tma.example.com\"\n")?;
+        std::fs::write(&file, "relay = \"https://duet.example.com\"\n")?;
         assert_eq!(
             load(&file)?.relay.as_deref(),
-            Some("https://tma.example.com")
+            Some("https://duet.example.com")
         );
         std::fs::write(&file, "host_page = false\n")?;
         assert_eq!(load(&file)?.host_page, Some(false));
-        std::fs::write(&file, "relya = \"https://tma.example.com\"\n")?;
+        std::fs::write(&file, "relya = \"https://duet.example.com\"\n")?;
         assert!(load(&file).is_err());
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(relay(Some("http://x".into()))?, "http://x");

@@ -1,7 +1,7 @@
 //! The audit trail's lines: what guests asked, what came of it, and who
 //! decided. Each is escaped, so it is safe to record and to replay.
 
-use tma_protocol::{
+use duet_protocol::{
     Input,
     code::{CodeCall, CodeResult, DiffScope},
     injection,

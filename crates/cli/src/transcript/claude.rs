@@ -159,7 +159,7 @@ fn usage(usage: &Value) -> Option<Spent> {
     }
     let n = |key: &str| usage[key].as_u64().unwrap_or(0);
     Some(Spent {
-        tokens: tma_protocol::usage::Tokens {
+        tokens: duet_protocol::usage::Tokens {
             input: n("input_tokens")
                 .saturating_add(n("cache_creation_input_tokens"))
                 .saturating_add(n("cache_read_input_tokens")),
@@ -182,7 +182,7 @@ fn user(content: &Value, conversation: &mut Conversation) {
         return;
     }
     conversation.status = Some(Status::Working);
-    // Channel messages, such as guests' prompts sent through tma, arrive
+    // Channel messages, such as guests' prompts sent through duet, arrive
     // as user turns but are not the person's words.
     if text.trim_start().starts_with("<channel ") {
         conversation.push(Item::Notice(format!("channel message: {}", text.trim())));
@@ -240,7 +240,7 @@ mod tests {
             ### Claude Code\nI'll run them.\n\n\
             - [done] Bash: cargo test --workspace\n\
             - [failed] Read: /repo/missing.rs\n\
-            > channel message: <channel source=\"tma\">hello from a guest</channel>\n\
+            > channel message: <channel source=\"duet\">hello from a guest</channel>\n\
             ### Claude Code\nAll 12 tests pass.\n\n\
             \n(agent is idle, waiting for a prompt)\n";
         assert_eq!(text, expected);
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn charges_the_turn_a_guest_channel_prompt_started() {
-        use tma_protocol::{guest::Guest, usage::Cap};
+        use duet_protocol::{guest::Guest, usage::Cap};
 
         use crate::usage::{Ledger, Measures, Meter};
 
@@ -261,7 +261,7 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         ledger.delivered(
             Some(&alex),
@@ -283,7 +283,7 @@ mod tests {
         let usage = ledger.budget(Some(&alex)).1;
         assert_eq!(
             usage.tokens,
-            Some(tma_protocol::usage::Tokens {
+            Some(duet_protocol::usage::Tokens {
                 input: 2_205 + 1 + 2_253,
                 output: 40 + 1 + 60,
             })
@@ -296,7 +296,7 @@ mod tests {
     /// guest whose turn it was.
     #[test]
     fn a_prompt_queued_mid_turn_is_its_senders() {
-        use tma_protocol::{guest::Guest, usage::Cap};
+        use duet_protocol::{guest::Guest, usage::Cap};
 
         use crate::usage::{Form, Ledger, Measures, Meter};
 
@@ -309,7 +309,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             client: "codex".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         let (alex, bo) = (guest("g1", "Alex"), guest("g2", "Bo"));
         ledger.delivered(Some(&alex), "run the tests", Form::Typed);
@@ -338,8 +338,8 @@ mod tests {
     #[test]
     fn slugs_match_claude_code() {
         assert_eq!(
-            slug(Path::new("/Users/me/.herdr/worktrees/tma")),
-            "-Users-me--herdr-worktrees-tma"
+            slug(Path::new("/Users/me/.herdr/worktrees/duet")),
+            "-Users-me--herdr-worktrees-duet"
         );
         assert!(safe_id("37a8aed1-72ff-444b-a5a7-e63738f3791b"));
         assert!(!safe_id("../../etc/passwd"));
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn finds_the_live_session_from_the_process_file() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("tma-claude-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("duet-claude-{}", std::process::id()));
         let project = root.join("projects").join(slug(Path::new("/work/app")));
         std::fs::create_dir_all(&project)?;
         std::fs::create_dir_all(root.join("sessions"))?;
@@ -390,17 +390,17 @@ mod tests {
 
 #[cfg(test)]
 mod live {
-    use tma_protocol::{guest::Guest, usage::Cap};
+    use duet_protocol::{guest::Guest, usage::Cap};
 
     use super::*;
     use crate::usage::{Ledger, Measures, Meter};
 
-    /// Charges the transcript at `TMA_CLAUDE_TRANSCRIPT`, its first prompt
+    /// Charges the transcript at `DUET_CLAUDE_TRANSCRIPT`, its first prompt
     /// taken as a guest's typed into the terminal.
     #[test]
     #[ignore = "needs a Claude Code transcript on this machine"]
     fn meters_a_live_transcript() -> anyhow::Result<()> {
-        let jsonl = std::fs::read_to_string(std::env::var("TMA_CLAUDE_TRANSCRIPT")?)?;
+        let jsonl = std::fs::read_to_string(std::env::var("DUET_CLAUDE_TRANSCRIPT")?)?;
         let first = jsonl
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -414,7 +414,7 @@ mod live {
             id: "g1".into(),
             name: "live".into(),
             client: "test".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         ledger.delivered(Some(&guest), &first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);

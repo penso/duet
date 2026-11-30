@@ -8,7 +8,7 @@
 //! what that turn spent to its guest. A source that reports no usage
 //! leaves it unknown: shown as such, never guessed.
 //!
-//! Caps are checked by `tma_protocol::usage::GuestUsage::budget`, the one
+//! Caps are checked by `duet_protocol::usage::GuestUsage::budget`, the one
 //! rule; the host refuses a guest's input past it (see `host`).
 
 mod meter;
@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tma_protocol::{
+use duet_protocol::{
     Input,
     guest::Guest,
     usage::{Budget, Cap, GuestUsage, Tokens, describe_cap},
@@ -80,7 +80,7 @@ impl Measures {
 
 /// How a delivered prompt shows in the source, so its turn is matched
 /// only in the exact form the sink wrote it: guest text is untrusted, and
-/// tma's frame is public.
+/// duet's frame is public.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
     /// Starts no turn of its own (the inbox): nothing to match.
@@ -271,7 +271,7 @@ impl Ledger {
 
     /// Whether `guest` may still send input, and its usage. Input with no
     /// guest (older relays name none) falls under the share's cap, on
-    /// usage tma cannot charge to anyone: unknown, so a cap refuses it.
+    /// usage duet cannot charge to anyone: unknown, so a cap refuses it.
     pub(crate) fn budget(&self, guest: Option<&Guest>) -> (Budget, GuestUsage) {
         let mut inner = self.lock();
         inner.expire();
@@ -361,7 +361,7 @@ impl Ledger {
     }
 
     /// The guest whose delivered prompt `turn` is, if any: a prompt
-    /// framed by tma with the guest's words after the frame, or one typed
+    /// framed by duet with the guest's words after the frame, or one typed
     /// into a terminal exactly as sent. Each delivery is claimed once.
     fn claim(&self, turn: &str) -> Option<String> {
         let mut inner = self.lock();
@@ -430,7 +430,7 @@ impl Ledger {
     }
 
     /// Whether a guest has a cap it can no longer send under: reached,
-    /// or on usage tma cannot count for it.
+    /// or on usage duet cannot count for it.
     pub(crate) fn at_cap(&self, id: &str) -> bool {
         let inner = self.lock();
         inner.accounts.contains_key(id)
@@ -600,10 +600,10 @@ fn refusal_note(guest: Option<&Guest>, budget: Budget, usage: &GuestUsage) -> Op
         Budget::Within => return None,
         Budget::Unmeasured if !named => format!(
             "refused {who}'s input: the share has a cap of {cap}, and the relay names no \
-             guest, so tma cannot count it (update the relay, or lift the cap)"
+             guest, so duet cannot count it (update the relay, or lift the cap)"
         ),
         Budget::Unmeasured => {
-            format!("refused {who}'s input: its cap of {cap} is on usage tma cannot count for it")
+            format!("refused {who}'s input: its cap of {cap} is on usage duet cannot count for it")
         },
         Budget::Reached => format!(
             "refused {who}'s input: it reached its cap of {cap} ({})",
@@ -635,7 +635,7 @@ pub(crate) fn dollars_to_micros(dollars: f64) -> Option<u64> {
     micros(dollars).filter(|micros| *micros > 0)
 }
 
-/// Whether a user turn in the source is the prompt tma delivered as
+/// Whether a user turn in the source is the prompt duet delivered as
 /// `sent`, the words the sink wrote, frame and all (a Claude Code channel
 /// message wraps them in its tag). The frame names the guest, and guest
 /// text inside is defused so it cannot hold a frame of its own: no guest

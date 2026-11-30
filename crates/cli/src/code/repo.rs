@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use tma_protocol::code::{DiffScope, MAX_CODE_PAGE};
+use duet_protocol::code::{DiffScope, MAX_CODE_PAGE};
 use tokio::{io::AsyncReadExt, process::Command};
 
 use super::paths::{self, Refused};
@@ -181,7 +181,7 @@ impl Repo {
         if path.is_empty() {
             return Err(Refused::Shape.into());
         }
-        if tma_protocol::code::is_secret_path(&path) {
+        if duet_protocol::code::is_secret_path(&path) {
             return Err(Refused::Secret(path).into());
         }
         if self.filtered(&path).await? {

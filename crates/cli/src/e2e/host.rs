@@ -5,6 +5,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::bail;
+use duet_relay::local::LocalSession;
 use p256::ecdsa::SigningKey;
 use sheprd_relay::{
     RouteId,
@@ -12,7 +13,6 @@ use sheprd_relay::{
     wire::Key,
 };
 use sheprd_tunnel::{Keys, Responder, frame, stream};
-use tma_relay::local::LocalSession;
 use tokio::{io::AsyncWriteExt, sync::mpsc, task::JoinSet, time::timeout};
 use tracing::debug;
 

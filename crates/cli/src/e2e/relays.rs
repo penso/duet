@@ -112,7 +112,7 @@ fn fetch_signed() -> anyhow::Result<Directory> {
         now,
         None,
     )
-    .context("Sheprd's relay list is not signed by a key tma trusts")?;
+    .context("Sheprd's relay list is not signed by a key duet trusts")?;
     Ok(signed.directory)
 }
 

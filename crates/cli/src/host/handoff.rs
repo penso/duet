@@ -1,7 +1,7 @@
 //! The link's side of a handoff (`crate::handoff`): the conversation it
 //! hands over, the offer it sends, and what it does once a guest takes it.
 
-use tma_protocol::{Mode, guest::Guest, handoff::Package, wire::HostMessage};
+use duet_protocol::{Mode, guest::Guest, handoff::Package, wire::HostMessage};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Event, Link};

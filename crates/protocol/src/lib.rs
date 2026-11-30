@@ -1,4 +1,4 @@
-//! Wire types shared by the tma host, relay, and guests.
+//! Wire types shared by the duet host, relay, and guests.
 //!
 //! See `docs/design.md` for the session model these types describe.
 
@@ -17,6 +17,6 @@ pub mod wire;
 pub use access::{Action, Decision, Input, Mode, UnknownMode, is_invisible};
 pub use keys::{Key, UnknownKey};
 
-/// How a guest installs tma, for `tma join`: invite pages and paste blocks
+/// How a guest installs duet, for `duet join`: invite pages and paste blocks
 /// show it.
-pub const INSTALL_COMMAND: &str = "cargo install --locked --git https://github.com/penso/tma tma";
+pub const INSTALL_COMMAND: &str = "cargo install --locked --git https://github.com/penso/duet duet";

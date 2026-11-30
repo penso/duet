@@ -1,12 +1,12 @@
 //! Handoffs: the host passes its task to a guest agent to continue.
 //!
-//! `share_handoff` (and `/tma handoff`) builds a package: the share's
+//! `share_handoff` (and `/duet handoff`) builds a package: the share's
 //! conversation, the git state as patches, and the host's note
-//! (`tma_protocol::handoff`). The person sees its whole summary and says
+//! (`duet_protocol::handoff`). The person sees its whole summary and says
 //! yes before anything leaves, as for guest input (see
-//! `tma_protocol::visibility`): with nobody to ask, nothing is sent. The
+//! `duet_protocol::visibility`): with nobody to ask, nothing is sent. The
 //! relay keeps it for the guest, which takes it with `take_handoff`;
-//! `tma handoff apply` puts it on a branch on the guest's side.
+//! `duet handoff apply` puts it on a branch on the guest's side.
 
 pub(crate) mod apply;
 mod git;
@@ -14,11 +14,11 @@ mod secrets;
 
 use std::fmt::Write as _;
 
-use serde::Deserialize;
-use tma_protocol::{
+use duet_protocol::{
     Action, Decision, Mode,
     handoff::{MAX_CONVERSATION_BYTES, MAX_NOTE_CHARS, Package},
 };
+use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -94,7 +94,7 @@ pub(crate) async fn offer(
     })?;
     let Some(asked) = question(supervisor, &who, &package, then) else {
         return Err(
-            "Not handed off: nothing here can show the user its summary whole (no tma question \
+            "Not handed off: nothing here can show the user its summary whole (no duet question \
              in this harness, no approve pane, or a note too long for the dialog; the host \
              page, which the relay serves, never approves one), and a handoff never leaves \
              unseen."
@@ -109,7 +109,7 @@ pub(crate) async fn offer(
         Answer::Once => {},
         Answer::Unavailable => {
             return Err(
-                "Not handed off: nothing here could ask the user to review it (no tma question \
+                "Not handed off: nothing here could ask the user to review it (no duet question \
                  in this harness, no approve pane), and a handoff never leaves unseen."
                     .into(),
             );
@@ -275,7 +275,7 @@ fn size(bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use tma_protocol::handoff::{Base, Commit, GitState};
+    use duet_protocol::handoff::{Base, Commit, GitState};
 
     use super::*;
 

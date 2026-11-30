@@ -1,10 +1,10 @@
-//! Per-guest rights (`crate::rights`) and `tma acp`: the host agent's
-//! grants are asked in the client's own dialog, and `/tma guests` shows
+//! Per-guest rights (`crate::rights`) and `duet acp`: the host agent's
+//! grants are asked in the client's own dialog, and `/duet guests` shows
 //! each guest's rights.
 
 use std::time::Instant;
 
-use tma_protocol::guest::{Guest, GuestStatus, Role};
+use duet_protocol::guest::{Guest, GuestStatus, Role};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -23,14 +23,14 @@ async fn the_client_dialog_asks_for_grants() -> anyhow::Result<()> {
             bypass: false,
         },
     };
-    for (option, want) in [("tma-refuse", Answer::Deny), ("tma-allow", Answer::Once)] {
+    for (option, want) in [("duet-refuse", Answer::Deny), ("duet-allow", Answer::Once)] {
         let answer = tokio::spawn(dialog.ask(&grant));
         let request = question(&mut rig.client).await?;
         let params = &request["params"];
         assert_eq!(params["sessionId"], "s1");
         assert_eq!(
             params["toolCall"]["title"],
-            "your agent wants tma to give guest Bob (codex, g2) mode auto"
+            "your agent wants duet to give guest Bob (codex, g2) mode auto"
         );
         assert_eq!(params["options"][0]["kind"], "reject_once");
         let allow = params["options"][1]["name"].as_str().unwrap_or_default();
@@ -42,10 +42,10 @@ async fn the_client_dialog_asks_for_grants() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `/tma guests` in the client shows each guest's mode and budget, as
+/// `/duet guests` in the client shows each guest's mode and budget, as
 /// `share_guests` does.
 #[tokio::test]
-async fn tma_guests_shows_each_guests_rights() -> anyhow::Result<()> {
+async fn duet_guests_shows_each_guests_rights() -> anyhow::Result<()> {
     let mut rig = with_session().await?;
     let (events, mut link) = mpsc::channel(4);
     let rights = Rights::new(Mode::ReadOnly);
@@ -62,7 +62,7 @@ async fn tma_guests_shows_each_guests_rights() -> anyhow::Result<()> {
         rights,
         room: crate::room::Room::default(),
         events,
-        ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
+        ledger: crate::usage::Ledger::new(duet_protocol::usage::Cap::default()),
     });
     tokio::spawn(async move {
         while let Some(event) = link.recv().await {
@@ -80,7 +80,7 @@ async fn tma_guests_shows_each_guests_rights() -> anyhow::Result<()> {
             }
         }
     });
-    rig.client.send(&prompt(3, "/tma guests")).await?;
+    rig.client.send(&prompt(3, "/duet guests")).await?;
     let said = rig.client.next().await?;
     let text = said["params"]["update"]["content"]["text"]
         .as_str()

@@ -12,12 +12,12 @@ use std::{
     time::Duration,
 };
 
-use serde_json::Value;
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     guest::{Guest, Role},
     wire::{HostMessage, RelayMessage, TermSize, View},
 };
+use serde_json::Value;
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
@@ -210,11 +210,11 @@ impl LocalGuest {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
-    use tma_protocol::{
+    use duet_protocol::{
         Input,
         wire::{GuestChange, Outcome},
     };
+    use serde_json::Value;
 
     use super::*;
 
@@ -260,7 +260,7 @@ mod tests {
         let init = call(&guest, INIT).await;
         let instructions = init["result"]["instructions"].as_str().unwrap_or_default();
         assert!(
-            instructions.contains("inside <tma-untrusted> blocks"),
+            instructions.contains("inside <duet-untrusted> blocks"),
             "a standing reminder: {init}"
         );
         assert!(matches!(
@@ -430,7 +430,7 @@ mod tests {
         let Some(RelayMessage::Room { message }) = next(&mut from_guests).await else {
             panic!("expected the host's post echoed");
         };
-        assert_eq!(message.author, tma_protocol::room::Author::Host);
+        assert_eq!(message.author, duet_protocol::room::Author::Host);
         let read = call(
             &guest,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"room_read","arguments":{"since":1}}}"#,
@@ -443,7 +443,7 @@ mod tests {
             text.contains("hi from the host") && !text.contains("hello room"),
             "{read}"
         );
-        assert!(text.contains("<tma-untrusted source=\"room\">"), "{read}");
+        assert!(text.contains("<duet-untrusted source=\"room\">"), "{read}");
     }
 
     #[tokio::test]

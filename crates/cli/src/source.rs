@@ -1,14 +1,14 @@
-//! What `tma mcp` shares, found without configuration. Detection runs in
+//! What `duet mcp` shares, found without configuration. Detection runs in
 //! this order and the first match wins:
 //!
-//! 0. the client itself, when it feeds tma its conversation (the pi
+//! 0. the client itself, when it feeds duet its conversation (the pi
 //!    extension, `client_source`): that conversation, and guest prompts
 //!    handed back to it;
 //! 1. a Sheprd chat (`SHEPRD_CHAT_ENDPOINT`): its conversation, and guest
 //!    prompts delivered into it;
 //! 2. a tmux or Herdr pane: its screen, and guest input typed into it;
-//! 3. the harness that started `tma mcp`, found from the process tree:
-//!    - Claude Code: its live JSONL transcript; prompts go through tma's
+//! 3. the harness that started `duet mcp`, found from the process tree:
+//!    - Claude Code: its live JSONL transcript; prompts go through duet's
 //!      channel when the session loads it, else to the inbox;
 //!    - Codex: its live rollout JSONL; prompts go to the inbox;
 //!    - opencode: its session through opencode's local server, which also
@@ -19,13 +19,13 @@
 //! A harness whose session cannot be found falls through to the next step.
 //! opencode 2 starts MCP servers from its background service, whose
 //! terminal pane (if any) is not the person's, so step 2 is skipped there.
-//! opencode 1 has no server API tma reads: guests read what the agent
+//! opencode 1 has no server API duet reads: guests read what the agent
 //! posts, and guest input is refused (no surface can show it).
 
 use std::time::Duration;
 
+use duet_protocol::wire::{TermSize, View};
 use serde_json::Value;
-use tma_protocol::wire::{TermSize, View};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
@@ -47,7 +47,7 @@ const SCREEN_POLL: Duration = Duration::from_millis(500);
 const SIZE_POLL_EVERY: u32 = 4;
 const CONVERSATION_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
 
-/// What `tma mcp` knows about the client that started it.
+/// What `duet mcp` knows about the client that started it.
 pub(crate) struct Context {
     /// `clientInfo.version` from `initialize`.
     pub(crate) client_version: Option<String>,
@@ -110,7 +110,7 @@ impl Source {
             let source = Self {
                 kind: Kind::Transcript,
                 reading: format!(
-                    "this {} session's conversation, sent by its tma extension",
+                    "this {} session's conversation, sent by its duet extension",
                     client.label
                 ),
                 label: client.label,
@@ -174,7 +174,7 @@ impl Source {
         }
     }
 
-    /// The session of the harness that started `tma mcp`, if it is found,
+    /// The session of the harness that started `duet mcp`, if it is found,
     /// and what it measures: only turns a guest's prompt starts can be
     /// charged, so a share whose prompts wait in the inbox measures none.
     async fn harness(
@@ -336,11 +336,11 @@ pub(crate) async fn person_pane(harness: Option<&harness::Found>) -> Option<pane
 pub(crate) fn harness_plan(found: &harness::Found) -> String {
     let writes = match found.harness {
         Harness::ClaudeCode if channel::enabled(&found.args, Some("999")) => {
-            "guest prompts through tma's channel"
+            "guest prompts through duet's channel"
         },
         Harness::ClaudeCode => {
             "approved guest prompts wait in share_inbox (start Claude Code with \
-             `--dangerously-load-development-channels server:tma` to take them directly)"
+             `--dangerously-load-development-channels server:duet` to take them directly)"
         },
         Harness::Codex => "approved guest prompts wait in share_inbox",
         Harness::Opencode => {

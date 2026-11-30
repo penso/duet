@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use duet_protocol::wire::{TermSize, View};
 use serde_json::json;
-use tma_protocol::wire::{TermSize, View};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 use super::{EVENT_RESERVE_BYTES, Kind, MAX_RECORDING_BYTES, Store};
@@ -94,13 +94,13 @@ impl Recorder {
                 "width": size.cols,
                 "height": size.rows,
                 "timestamp": timestamp,
-                "title": format!("tma share: {label}"),
+                "title": format!("duet share: {label}"),
             }),
             Kind::Conversation => json!({
-                "tma_recording": 1,
+                "duet_recording": 1,
                 "kind": "conversation",
                 "timestamp": timestamp,
-                "title": format!("tma share: {label}"),
+                "title": format!("duet share: {label}"),
             }),
         };
         if let Some(note) = recorder.line(header.to_string(), true).await {

@@ -5,7 +5,7 @@
 
 use std::{collections::VecDeque, sync::Weak};
 
-use tma_protocol::usage::Tokens;
+use duet_protocol::usage::Tokens;
 
 use super::{Ledger, Measures, Shared, Spent};
 
@@ -69,7 +69,7 @@ impl Meter {
         self.owner = None;
     }
 
-    /// A user turn with `text` starts: a guest's if it is a prompt tma
+    /// A user turn with `text` starts: a guest's if it is a prompt duet
     /// delivered for them, else the person's.
     pub(crate) fn prompt(&mut self, text: &str) {
         self.owner = self.ledger().and_then(|ledger| ledger.claim(text));

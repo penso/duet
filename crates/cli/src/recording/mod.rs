@@ -80,14 +80,14 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    /// `$XDG_DATA_HOME/tma/recordings`, else `~/.local/share/tma/recordings`.
+    /// `$XDG_DATA_HOME/duet/recordings`, else `~/.local/share/duet/recordings`.
     pub(crate) fn open() -> anyhow::Result<Self> {
         let base = std::env::var_os("XDG_DATA_HOME")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/share")))
             .context("neither XDG_DATA_HOME nor HOME is set")?;
-        Ok(Self::at(base.join("tma").join("recordings")))
+        Ok(Self::at(base.join("duet").join("recordings")))
     }
 
     pub(crate) fn at(dir: PathBuf) -> Self {
@@ -141,7 +141,7 @@ impl Store {
     /// Delete one recording by name.
     pub(crate) fn delete(&self, name: &str) -> anyhow::Result<()> {
         if !valid_name(name) || Kind::of(name).is_none() {
-            bail!("`{name}` is not a recording name (see `tma recordings`)");
+            bail!("`{name}` is not a recording name (see `duet recordings`)");
         }
         let path = self.dir.join(name);
         if in_use(&path) {
@@ -200,7 +200,7 @@ impl Store {
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             match options.open(&path) {
                 Ok(file) => {
-                    // Held while the share records, so no other tma
+                    // Held while the share records, so no other duet
                     // removes it (see `in_use`).
                     file.try_lock()
                         .with_context(|| format!("could not lock {}", path.display()))?;
@@ -231,7 +231,7 @@ impl Store {
                 return Ok(named);
             }
         }
-        bail!("no recording `{target}` (see `tma recordings`)")
+        bail!("no recording `{target}` (see `duet recordings`)")
     }
 }
 
@@ -299,7 +299,7 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
-/// `tma recordings`: list them, or delete some.
+/// `duet recordings`: list them, or delete some.
 pub(crate) fn manage(delete: &[String], all: bool) -> anyhow::Result<()> {
     let store = Store::open()?;
     if all {
@@ -330,7 +330,7 @@ pub(crate) fn manage(delete: &[String], all: bool) -> anyhow::Result<()> {
         };
         println!("  {}  {what}, {}", entry.name, size(entry.bytes));
     }
-    println!("Play one with `tma replay <name>`; delete with `tma recordings --delete <name>`.");
+    println!("Play one with `duet replay <name>`; delete with `duet recordings --delete <name>`.");
     Ok(())
 }
 

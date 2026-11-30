@@ -102,7 +102,7 @@ mod tests {
     use super::*;
 
     fn temp_file(name: &str) -> std::io::Result<(PathBuf, File)> {
-        let path = std::env::temp_dir().join(format!("tma-tail-{}-{name}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("duet-tail-{}-{name}", std::process::id()));
         let file = File::create(&path)?;
         Ok((path, file))
     }

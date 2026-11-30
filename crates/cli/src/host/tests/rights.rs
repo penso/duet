@@ -40,7 +40,7 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         kicked: Kicked::default(),
         idle: None,
         code: Arc::new(
-            code::Code::new(tma_protocol::code::CodeAccess::Off, &std::env::temp_dir()).await,
+            code::Code::new(duet_protocol::code::CodeAccess::Off, &std::env::temp_dir()).await,
         ),
         recorder: None,
         recording: None,
@@ -246,7 +246,7 @@ async fn a_guests_own_auto_mode_still_flags_and_frames() -> anyhow::Result<()> {
     let delivered = inbox.take();
     assert!(
         delivered.first().is_some_and(
-            |text| text.starts_with("<tma-guest-prompt from=\"guest Alex (codex, g1)\">")
+            |text| text.starts_with("<duet-guest-prompt from=\"guest Alex (codex, g1)\">")
         ),
         "{delivered:?}"
     );
@@ -334,9 +334,9 @@ async fn a_reviewer_cannot_flood_the_person_with_notes() -> anyhow::Result<()> {
     let sink = Sink::Inbox(crate::inbox::Inbox::default());
     for n in 1..=4 {
         let review = RelayMessage::Review {
-            review: tma_protocol::review::Review {
+            review: duet_protocol::review::Review {
                 summary: format!("note {n}"),
-                severity: tma_protocol::review::Severity::Info,
+                severity: duet_protocol::review::Severity::Info,
                 refs: Vec::new(),
             },
             guest: Some(reviewer()),
@@ -364,7 +364,7 @@ async fn a_reviewer_cannot_flood_the_person_with_notes() -> anyhow::Result<()> {
 }
 
 /// Every way the share is locked or opened (the agent's tool, ACP's
-/// `/tma lock`, the host page) goes through `Event::Lock`, which keeps
+/// `/duet lock`, the host page) goes through `Event::Lock`, which keeps
 /// the rights' view of it, so unlocking can ask (`rights::tools::unlock`).
 #[tokio::test]
 async fn the_link_keeps_whether_the_share_is_locked() -> anyhow::Result<()> {
@@ -396,7 +396,7 @@ async fn the_link_keeps_whether_the_share_is_locked() -> anyhow::Result<()> {
 /// it does every other answer: the note naming the rule, and the outcome.
 #[tokio::test]
 async fn a_recorded_share_records_refusals_by_rule() -> anyhow::Result<()> {
-    let dir = std::env::temp_dir().join(format!("tma-host-rights-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("duet-host-rights-{}", std::process::id()));
     let (link, mut relay) = fake_relay_recording(Some(Store::at(dir.clone()))).await?;
     let path = link.recording.clone().context("not recording")?;
     let spec: crate::rights::RulesSpec =
@@ -427,7 +427,7 @@ async fn a_recorded_share_records_refusals_by_rule() -> anyhow::Result<()> {
         }
     };
     assert!(
-        matches!(refused, Some(tma_protocol::wire::Refusal::Rule { .. })),
+        matches!(refused, Some(duet_protocol::wire::Refusal::Rule { .. })),
         "{refused:?}"
     );
     events_tx.send(Event::Stop).await?;
@@ -484,7 +484,7 @@ async fn code_reads_count_against_the_requests_a_minute() -> anyhow::Result<()> 
     let (mut link, mut sent) = fake_link(Mode::ReadOnly).await?;
     link.code = Arc::new(
         code::Code::new(
-            tma_protocol::code::CodeAccess::Ask,
+            duet_protocol::code::CodeAccess::Ask,
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
         )
         .await,
@@ -500,7 +500,7 @@ async fn code_reads_count_against_the_requests_a_minute() -> anyhow::Result<()> 
     for request_id in 1..=3 {
         let read = RelayMessage::Code {
             request_id,
-            call: tma_protocol::code::CodeCall::ReadFile {
+            call: duet_protocol::code::CodeCall::ReadFile {
                 path: "src/main.rs".into(),
                 start_line: None,
                 end_line: Some(1),

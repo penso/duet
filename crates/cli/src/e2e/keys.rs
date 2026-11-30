@@ -15,7 +15,7 @@ use super::link::Secret;
 /// A 32-byte key for `purpose`, from the share's secret.
 fn derive(secret: &Secret, purpose: &str) -> [u8; 32] {
     Sha256::new()
-        .chain_update(b"tma/sheprd/")
+        .chain_update(b"duet/sheprd/")
         .chain_update(purpose.as_bytes())
         .chain_update([0])
         .chain_update(secret.0)

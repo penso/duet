@@ -3,13 +3,13 @@
 
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     wire::{AuditEvent, CallOutcome, GuestTool, HostMessage, MCP_SUFFIX, RelayMessage, TermSize},
 };
-use tma_relay::{Config, Limits};
+use duet_relay::{Config, Limits};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::{self, Message};
 
@@ -37,7 +37,7 @@ async fn start(limits: Limits) -> Result<Relay, Error> {
         limits,
         ..Config::default()
     };
-    tokio::spawn(tma_relay::serve_with_metrics(
+    tokio::spawn(duet_relay::serve_with_metrics(
         listener,
         Some(metrics),
         config,
@@ -390,8 +390,8 @@ async fn host_bytes(client: &reqwest::Client, metrics: &str) -> Result<u64, Erro
         .await?;
     let line = text
         .lines()
-        .find_map(|line| line.strip_prefix("tma_host_bytes_total "))
-        .ok_or("no tma_host_bytes_total")?;
+        .find_map(|line| line.strip_prefix("duet_host_bytes_total "))
+        .ok_or("no duet_host_bytes_total")?;
     Ok(line.parse()?)
 }
 
@@ -431,7 +431,7 @@ async fn fast_hosts_are_slowed_down_and_metrics_name_no_session() -> Result<(), 
         .await?;
     let session_id = url.split('/').nth(4).ok_or("no session id")?;
     assert!(!text.contains(session_id), "{text}");
-    assert!(text.contains("tma_sessions_live 1"), "{text}");
+    assert!(text.contains("duet_sessions_live 1"), "{text}");
     let health = client
         .get(format!("http://{}/healthz", relay.addr))
         .send()

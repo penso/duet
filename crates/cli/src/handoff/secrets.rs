@@ -1,5 +1,5 @@
 //! What a handoff never carries: files that look like secrets by their
-//! name (code access's rule, `tma_protocol::code::is_secret_path`), or by
+//! name (code access's rule, `duet_protocol::code::is_secret_path`), or by
 //! a key on any line of their patch.
 //!
 //! This is a backstop, not a guarantee: ignored files are never read at
@@ -39,10 +39,10 @@ const WORDS: [&str; 3] = [
 ];
 
 /// Whether a path (as git writes it, quoted) names a file that holds
-/// secrets: the rule code access uses too (`tma_protocol::code`), so a
+/// secrets: the rule code access uses too (`duet_protocol::code`), so a
 /// handoff never carries a file a guest could not read.
 pub(crate) fn is_secret_path(path: &str) -> bool {
-    tma_protocol::code::is_secret_path(&unquoted(path))
+    duet_protocol::code::is_secret_path(&unquoted(path))
 }
 
 /// A path as git quotes it (`core.quotepath`: `caf\303\251`), as it is.

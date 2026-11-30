@@ -81,7 +81,7 @@ pub enum Budget {
     /// At or past its cap.
     Reached,
     /// A cap is set on something the session does not measure (or that
-    /// tma lost track of for this guest): refused, since the host cannot
+    /// duet lost track of for this guest): refused, since the host cannot
     /// tell whether the guest is under it.
     Unmeasured,
     /// Under a cap, the guest's last prompt has not been counted yet.

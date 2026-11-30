@@ -5,18 +5,18 @@
 //! `HostMessage::CodeResult`). The relay refuses early when the host's
 //! code access is off, as it refuses input early by mode. What the host
 //! sends back is repository content, written by anyone: the guest gets it
-//! inside a `<tma-untrusted>` block, as it gets the screen, but with
+//! inside a `<duet-untrusted>` block, as it gets the screen, but with
 //! hidden characters shown as escapes rather than dropped.
 
 use std::{collections::HashMap, time::Duration};
 
-use serde_json::{Value, json};
-use tma_protocol::{
+use duet_protocol::{
     code::{CodeAccess, CodeCall, CodeResult},
     guest::Guest,
     injection::untrusted_code_block,
     wire::RelayMessage,
 };
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{

@@ -1,20 +1,20 @@
 #!/bin/sh
-# Install tma from a GitHub release: detect the platform, download the
-# archive, verify its SHA-256 checksum, and put `tma` in ~/.local/bin.
+# Install duet from a GitHub release: detect the platform, download the
+# archive, verify its SHA-256 checksum, and put `duet` in ~/.local/bin.
 #
-#   curl -fsSL https://raw.githubusercontent.com/penso/tma/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/penso/duet/main/install.sh | sh
 #
 # Environment:
-#   TMA_VERSION      release tag to install, such as v0.1.0 (default: latest)
-#   TMA_INSTALL_DIR  where to put the binary (default: ~/.local/bin)
-#   TMA_REPO         GitHub repository (default: penso/tma)
+#   DUET_VERSION      release tag to install, such as v0.1.0 (default: latest)
+#   DUET_INSTALL_DIR  where to put the binary (default: ~/.local/bin)
+#   DUET_REPO         GitHub repository (default: penso/duet)
 set -eu
 
-repo="${TMA_REPO:-penso/tma}"
-version="${TMA_VERSION:-latest}"
-install_dir="${TMA_INSTALL_DIR:-$HOME/.local/bin}"
+repo="${DUET_REPO:-penso/duet}"
+version="${DUET_VERSION:-latest}"
+install_dir="${DUET_INSTALL_DIR:-$HOME/.local/bin}"
 
-say() { printf 'tma install: %s\n' "$*" >&2; }
+say() { printf 'duet install: %s\n' "$*" >&2; }
 fail() { say "$*"; exit 1; }
 
 need() {
@@ -27,12 +27,12 @@ target() {
     case "$arch" in
         arm64 | aarch64) arch=aarch64 ;;
         x86_64 | amd64) arch=x86_64 ;;
-        *) fail "no build for CPU $arch; use \`cargo install --git https://github.com/$repo tma\`" ;;
+        *) fail "no build for CPU $arch; use \`cargo install --git https://github.com/$repo duet\`" ;;
     esac
     case "$os" in
         Darwin) echo "$arch-apple-darwin" ;;
         Linux) echo "$arch-unknown-linux-gnu" ;;
-        *) fail "no build for $os; use \`cargo install --git https://github.com/$repo tma\`" ;;
+        *) fail "no build for $os; use \`cargo install --git https://github.com/$repo duet\`" ;;
     esac
 }
 
@@ -76,7 +76,7 @@ main() {
     if [ "$version" = latest ]; then
         version="$(latest_tag)"
     fi
-    name="tma-$version-$target"
+    name="duet-$version-$target"
     base="https://github.com/$repo/releases/download/$version"
 
     tmp="$(mktemp -d)"
@@ -94,18 +94,18 @@ main() {
 
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
     mkdir -p "$install_dir"
-    # Replace atomically, so a running tma keeps its binary.
-    cp "$tmp/$name/tma" "$install_dir/.tma.new"
-    chmod 755 "$install_dir/.tma.new"
-    mv -f "$install_dir/.tma.new" "$install_dir/tma"
-    say "installed $("$install_dir/tma" --version) to $install_dir/tma"
+    # Replace atomically, so a running duet keeps its binary.
+    cp "$tmp/$name/duet" "$install_dir/.duet.new"
+    chmod 755 "$install_dir/.duet.new"
+    mv -f "$install_dir/.duet.new" "$install_dir/duet"
+    say "installed $("$install_dir/duet" --version) to $install_dir/duet"
 
     case ":$PATH:" in
         *":$install_dir:"*) ;;
         *) say "add $install_dir to your PATH, for example in ~/.profile:
     export PATH=\"$install_dir:\$PATH\"" ;;
     esac
-    say "next: \`tma install\` registers tma in your agents; \`tma doctor\` checks it all"
+    say "next: \`duet install\` registers duet in your agents; \`duet doctor\` checks it all"
 }
 
 main "$@"

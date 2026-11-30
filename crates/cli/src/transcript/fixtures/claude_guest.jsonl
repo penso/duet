@@ -1,6 +1,6 @@
 {"type": "user", "message": {"role": "user", "content": "what is left?"}, "uuid": "u1"}
 {"type": "assistant", "message": {"id": "msg_a", "role": "assistant", "content": [{"type": "text", "text": "Two tests."}], "stop_reason": "end_turn", "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000, "output_tokens": 20}}, "uuid": "r1"}
-{"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "<channel source=\"tma\" sender=\"tma_guest\">\n@GUEST_PROMPT@\n</channel>"}]}, "uuid": "u2"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "<channel source=\"duet\" sender=\"duet_guest\">\n@GUEST_PROMPT@\n</channel>"}]}, "uuid": "u2"}
 {"type": "assistant", "message": {"id": "msg_b", "role": "assistant", "content": [{"type": "thinking", "thinking": "x"}], "stop_reason": null, "usage": {"input_tokens": 5, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 2000, "output_tokens": 10}}, "uuid": "r2"}
 {"type": "assistant", "message": {"id": "msg_b", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_9", "name": "Bash", "input": {"command": "cargo test"}}], "stop_reason": "tool_use", "usage": {"input_tokens": 5, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 2000, "output_tokens": 40}}, "uuid": "r3"}
 {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_9", "content": "ok"}]}, "uuid": "u3"}

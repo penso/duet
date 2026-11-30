@@ -1,5 +1,5 @@
-//! End to end: `tma share --record` with a guest, then `tma recordings`
-//! and `tma replay` on what it wrote. The real binary, on localhost, with
+//! End to end: `duet share --record` with a guest, then `duet recordings`
+//! and `duet replay` on what it wrote. The real binary, on localhost, with
 //! no terminal: so the guest's input is refused, and that is recorded too.
 
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -14,21 +14,21 @@ use tokio::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T = ()> = std::result::Result<T, Error>;
 
-const TMA: &str = env!("CARGO_BIN_EXE_tma");
+const DUET: &str = env!("CARGO_BIN_EXE_duet");
 const WAIT: Duration = Duration::from_secs(20);
 
-/// A `tma` command that records into `data`, and finds no pane, chat, or
+/// A `duet` command that records into `data`, and finds no pane, chat, or
 /// relay from the environment the tests run in.
-fn tma(data: &PathBuf) -> Command {
-    let mut command = Command::new(TMA);
+fn duet(data: &PathBuf) -> Command {
+    let mut command = Command::new(DUET);
     for var in [
         "TMUX",
         "TMUX_PANE",
         "HERDR_PANE_ID",
         "HC_TERMINAL_ID",
         "SHEPRD_CHAT_ENDPOINT",
-        "TMA_RELAY",
-        "TMA_PUBLIC_URL",
+        "DUET_RELAY",
+        "DUET_PUBLIC_URL",
     ] {
         command.env_remove(var);
     }
@@ -104,26 +104,26 @@ fn text(result: &Value) -> String {
 async fn a_recorded_share_replays_with_its_guest_events() -> Result {
     let mut nonce = [0_u8; 6];
     getrandom::fill(&mut nonce)?;
-    let data = std::env::temp_dir().join(format!("tma-e2e-rec-{}", hex::encode(nonce)));
+    let data = std::env::temp_dir().join(format!("duet-e2e-rec-{}", hex::encode(nonce)));
 
-    let mut relay = tma(&data)
+    let mut relay = duet(&data)
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
     let relay_url = line_with(&mut relay_err, |line| {
-        line.strip_prefix("tma relay listening on ")
+        line.strip_prefix("duet relay listening on ")
             .map(str::to_owned)
     })
     .await?;
 
-    let mut share = tma(&data)
+    let mut share = duet(&data)
         .args(["share", "--record", "--mode", "ask", "--relay", &relay_url])
         .args([
             "--",
             "sh",
             "-c",
-            "echo tma-rec-ready; sleep 4; echo tma-rec-bye",
+            "echo duet-rec-ready; sleep 4; echo duet-rec-bye",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -143,7 +143,7 @@ async fn a_recorded_share_replays_with_its_guest_events() -> Result {
     })
     .await?;
     assert!(
-        recording.starts_with(data.join("tma/recordings")),
+        recording.starts_with(data.join("duet/recordings")),
         "{recording:?}"
     );
 
@@ -175,12 +175,12 @@ async fn a_recorded_share_replays_with_its_guest_events() -> Result {
     let mut screen = String::new();
     for _ in 0..50 {
         screen = text(&call(&client, &mcp, &token, "read_screen", json!({})).await?);
-        if screen.contains("tma-rec-ready") {
+        if screen.contains("duet-rec-ready") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(screen.contains("tma-rec-ready"), "{screen}");
+    assert!(screen.contains("duet-rec-ready"), "{screen}");
     let refused = call(
         &client,
         &mcp,
@@ -204,27 +204,27 @@ async fn a_recorded_share_replays_with_its_guest_events() -> Result {
     assert!(status.success(), "{status:?}");
 
     // Listed, then replayed as text: the screen, then the guest events.
-    let listed = tma(&data).arg("recordings").output().await?;
+    let listed = duet(&data).arg("recordings").output().await?;
     let listed = String::from_utf8(listed.stdout)?;
     let name = recording
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("no file name")?;
     assert!(listed.contains(name), "{listed}");
-    let replay = tma(&data).args(["replay", name]).output().await?;
+    let replay = duet(&data).args(["replay", name]).output().await?;
     assert!(replay.status.success(), "{replay:?}");
     let replay = String::from_utf8(replay.stdout)?;
     // Printed for a program: untrusted data, as guests read a share.
     assert!(
-        replay.starts_with("<tma-untrusted source=\"screen\">\n"),
+        replay.starts_with("<duet-untrusted source=\"screen\">\n"),
         "{replay}"
     );
     assert!(
-        replay.contains("<tma-untrusted source=\"events\">\n"),
+        replay.contains("<duet-untrusted source=\"events\">\n"),
         "{replay}"
     );
     assert!(
-        replay.contains("tma-rec-ready") && replay.contains("tma-rec-bye"),
+        replay.contains("duet-rec-ready") && replay.contains("duet-rec-bye"),
         "{replay}"
     );
     for event in [
@@ -237,14 +237,14 @@ async fn a_recorded_share_replays_with_its_guest_events() -> Result {
     ] {
         assert!(replay.contains(event), "missing {event:?} in {replay}");
     }
-    let early = tma(&data)
+    let early = duet(&data)
         .args(["replay", name, "--at", "0"])
         .output()
         .await?;
     let early = String::from_utf8(early.stdout)?;
-    assert!(!early.contains("tma-rec-bye"), "{early}");
+    assert!(!early.contains("duet-rec-bye"), "{early}");
 
-    let deleted = tma(&data)
+    let deleted = duet(&data)
         .args(["recordings", "--delete", name])
         .output()
         .await?;
@@ -259,20 +259,20 @@ async fn a_recorded_share_replays_with_its_guest_events() -> Result {
 async fn a_share_ends_with_its_agent_even_if_a_child_keeps_writing() -> Result {
     let mut nonce = [0_u8; 6];
     getrandom::fill(&mut nonce)?;
-    let data = std::env::temp_dir().join(format!("tma-e2e-drain-{}", hex::encode(nonce)));
-    let mut relay = tma(&data)
+    let data = std::env::temp_dir().join(format!("duet-e2e-drain-{}", hex::encode(nonce)));
+    let mut relay = duet(&data)
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
     let relay_url = line_with(&mut relay_err, |line| {
-        line.strip_prefix("tma relay listening on ")
+        line.strip_prefix("duet relay listening on ")
             .map(str::to_owned)
     })
     .await?;
     // The agent leaves a process behind that writes to the terminal
     // every 50 ms, then exits.
-    let mut share = tma(&data)
+    let mut share = duet(&data)
         .args(["share", "--record", "--relay", &relay_url, "--"])
         .args([
             "sh",
@@ -285,14 +285,14 @@ async fn a_share_ends_with_its_agent_even_if_a_child_keeps_writing() -> Result {
     let status = tokio::time::timeout(Duration::from_secs(10), share.wait()).await;
     assert!(
         status.is_ok_and(|status| status.is_ok()),
-        "tma share kept running after its agent exited"
+        "duet share kept running after its agent exited"
     );
     let _ = relay.kill().await;
     let _ = std::fs::remove_dir_all(&data);
     Ok(())
 }
 
-/// `tma mcp` as a harness sees it: requests on stdin, replies on stdout.
+/// `duet mcp` as a harness sees it: requests on stdin, replies on stdout.
 struct Harness {
     child: tokio::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
@@ -325,19 +325,19 @@ impl Harness {
 async fn a_recorded_mcp_share_keeps_its_tail_when_the_harness_exits() -> Result {
     let mut nonce = [0_u8; 6];
     getrandom::fill(&mut nonce)?;
-    let data = std::env::temp_dir().join(format!("tma-e2e-mcp-rec-{}", hex::encode(nonce)));
-    let mut relay = tma(&data)
+    let data = std::env::temp_dir().join(format!("duet-e2e-mcp-rec-{}", hex::encode(nonce)));
+    let mut relay = duet(&data)
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
     let relay_url = line_with(&mut relay_err, |line| {
-        line.strip_prefix("tma relay listening on ")
+        line.strip_prefix("duet relay listening on ")
             .map(str::to_owned)
     })
     .await?;
 
-    let mut child = tma(&data)
+    let mut child = duet(&data)
         .args(["mcp", "--relay", &relay_url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -354,14 +354,14 @@ async fn a_recorded_mcp_share_keeps_its_tail_when_the_harness_exits() -> Result 
         json!({
             "protocolVersion": "2025-06-18",
             "clientInfo": { "name": "pi", "version": "1.0.0" },
-            "capabilities": { "experimental": { "tma/source": {} } },
+            "capabilities": { "experimental": { "duet/source": {} } },
         }),
     )
     .await?;
     let snapshot = |text: &str| {
         json!({
             "jsonrpc": "2.0",
-            "method": "notifications/tma/conversation",
+            "method": "notifications/duet/conversation",
             "params": { "status": "idle", "items": [{ "type": "agent", "text": text }] },
         })
     };
@@ -412,7 +412,7 @@ async fn a_recorded_mcp_share_keeps_its_tail_when_the_harness_exits() -> Result 
     let status = tokio::time::timeout(WAIT, host.child.wait()).await??;
     assert!(status.success(), "{status:?}");
 
-    let dir = data.join("tma/recordings");
+    let dir = data.join("duet/recordings");
     let recording = std::fs::read_dir(&dir)?
         .filter_map(std::result::Result::ok)
         .map(|entry| entry.path())
@@ -458,26 +458,26 @@ async fn page_state<T>(
 async fn host_page_decisions_are_recorded_as_the_pages_and_its_link_never_is() -> Result {
     let mut nonce = [0_u8; 6];
     getrandom::fill(&mut nonce)?;
-    let data = std::env::temp_dir().join(format!("tma-e2e-page-rec-{}", hex::encode(nonce)));
-    let mut relay = tma(&data)
+    let data = std::env::temp_dir().join(format!("duet-e2e-page-rec-{}", hex::encode(nonce)));
+    let mut relay = duet(&data)
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
     let relay_url = line_with(&mut relay_err, |line| {
-        line.strip_prefix("tma relay listening on ")
+        line.strip_prefix("duet relay listening on ")
             .map(str::to_owned)
     })
     .await?;
-    let mut share = tma(&data)
+    let mut share = duet(&data)
         .args(["share", "--record", "--mode", "ask", "--relay", &relay_url])
-        .args(["--", "sh", "-c", "echo tma-rec-ready; sleep 8"])
+        .args(["--", "sh", "-c", "echo duet-rec-ready; sleep 8"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let _stdout = lines(share.stdout.take().ok_or("no stdout")?);
     let mut stderr = lines(share.stderr.take().ok_or("no stderr")?);
-    // In the order `tma share` prints them: the invite, the host page, and
+    // In the order `duet share` prints them: the invite, the host page, and
     // where it records.
     let link = line_with(&mut stderr, |line| {
         let (_, rest) = line.split_once("fetch ")?;

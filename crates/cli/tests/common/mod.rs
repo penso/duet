@@ -1,4 +1,4 @@
-//! What the end-to-end tests share: the real `tma` binary as relay and
+//! What the end-to-end tests share: the real `duet` binary as relay and
 //! host, and a guest agent speaking plain HTTP MCP.
 
 // Each test file uses only some of these.
@@ -16,21 +16,21 @@ use tokio::{
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T = ()> = std::result::Result<T, Error>;
 
-pub const TMA: &str = env!("CARGO_BIN_EXE_tma");
+pub const DUET: &str = env!("CARGO_BIN_EXE_duet");
 pub const WAIT: Duration = Duration::from_secs(10);
 
-/// A `tma` command that cannot find a pane, a Sheprd chat, or a relay
+/// A `duet` command that cannot find a pane, a Sheprd chat, or a relay
 /// from the environment the tests run in (tmux, Herdr, CI).
-pub fn tma() -> Command {
-    let mut command = Command::new(TMA);
+pub fn duet() -> Command {
+    let mut command = Command::new(DUET);
     for var in [
         "TMUX",
         "TMUX_PANE",
         "HERDR_PANE_ID",
         "HC_TERMINAL_ID",
         "SHEPRD_CHAT_ENDPOINT",
-        "TMA_RELAY",
-        "TMA_PUBLIC_URL",
+        "DUET_RELAY",
+        "DUET_PUBLIC_URL",
     ] {
         command.env_remove(var);
     }
@@ -85,13 +85,13 @@ pub struct Relay {
 }
 
 pub async fn relay() -> Result<Relay> {
-    let mut child = tma()
+    let mut child = duet()
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stderr = lines(child.stderr.take().ok_or("no stderr")?);
     let url = line_with(&mut stderr, |line| {
-        line.strip_prefix("tma relay listening on ")
+        line.strip_prefix("duet relay listening on ")
             .map(str::to_owned)
     })
     .await?;
@@ -132,7 +132,7 @@ impl Guest {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let init: Value = response.json().await?;
-        if init["result"]["serverInfo"]["name"] != "tma" {
+        if init["result"]["serverInfo"]["name"] != "duet" {
             return Err(format!("could not join: {init}").into());
         }
         if guest.token.is_none() {
@@ -225,24 +225,24 @@ pub struct Share {
     pub link: String,
     pub stderr: mpsc::UnboundedReceiver<String>,
     /// The agent's screen, mirrored on stdout. Kept open: a closed pipe
-    /// would end `tma share`.
+    /// would end `duet share`.
     pub _stdout: mpsc::UnboundedReceiver<String>,
 }
 
-/// `tma share` with no terminal, running `script` under `sh`.
+/// `duet share` with no terminal, running `script` under `sh`.
 pub async fn share(relay: &Relay, mode: &str, ttl_minutes: &str, script: &str) -> Result<Share> {
     let options = ["--mode", mode, "--ttl-minutes", ttl_minutes];
     share_in(relay, &options, None, script).await
 }
 
-/// `tma share` with these options, started in `dir`.
+/// `duet share` with these options, started in `dir`.
 pub async fn share_in(
     relay: &Relay,
     options: &[&str],
     dir: Option<&std::path::Path>,
     script: &str,
 ) -> Result<Share> {
-    let mut command = tma();
+    let mut command = duet();
     if let Some(dir) = dir {
         command.current_dir(dir);
     }

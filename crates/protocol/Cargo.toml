@@ -1,6 +1,6 @@
 [package]
-name                 = "tma-protocol"
-description          = "Wire types shared by the tma host, relay, and guests"
+name                 = "duet-protocol"
+description          = "Wire types shared by the duet host, relay, and guests"
 edition.workspace    = true
 license.workspace    = true
 rust-version.workspace = true

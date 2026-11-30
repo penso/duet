@@ -3,13 +3,13 @@
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::Context;
-use serde_json::Value;
-use sheprd_relay::client;
-use sheprd_tunnel::{Initiator, Keys, stream};
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     wire::{TermSize, View},
 };
+use serde_json::Value;
+use sheprd_relay::client;
+use sheprd_tunnel::{Initiator, Keys, stream};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -41,7 +41,7 @@ async fn relay() -> anyhow::Result<String> {
 
 async fn shared(text: &[u8]) -> anyhow::Result<(super::Hosted, super::Invite)> {
     let endpoint = relay().await?;
-    let opened = tma_relay::local::open(
+    let opened = duet_relay::local::open(
         Mode::ReadOnly,
         Duration::from_secs(60),
         TermSize { cols: 30, rows: 4 },
@@ -127,7 +127,7 @@ async fn the_dial_key_alone_is_not_enough() -> anyhow::Result<()> {
 /// session forwards them, and the host answers from this repository.
 #[tokio::test]
 async fn a_guest_reads_code_end_to_end() -> anyhow::Result<()> {
-    use tma_protocol::{
+    use duet_protocol::{
         code::CodeAccess,
         wire::{HostMessage, RelayMessage},
     };
@@ -135,7 +135,7 @@ async fn a_guest_reads_code_end_to_end() -> anyhow::Result<()> {
     use crate::{code::Code, guests::Kicked, surface::Supervisor};
 
     let endpoint = relay().await?;
-    let opened = tma_relay::local::open(
+    let opened = duet_relay::local::open(
         Mode::ReadOnly,
         Duration::from_secs(60),
         TermSize { cols: 30, rows: 4 },
@@ -190,12 +190,12 @@ async fn a_guest_reads_code_end_to_end() -> anyhow::Result<()> {
     };
     let (file, failed) = text(read_line(&mut reader).await?)?;
     assert!(
-        !failed && file.contains("name") && file.contains("\"tma\""),
+        !failed && file.contains("name") && file.contains("\"duet\""),
         "{file}"
     );
     assert!(
-        file.starts_with("<tma-untrusted source=\"file\">\n")
-            && file.ends_with("\n</tma-untrusted>"),
+        file.starts_with("<duet-untrusted source=\"file\">\n")
+            && file.ends_with("\n</duet-untrusted>"),
         "code comes as untrusted data: {file}"
     );
     let (escape, failed) = text(read_line(&mut reader).await?)?;

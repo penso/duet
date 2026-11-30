@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use tma_protocol::{
+use duet_protocol::{
     code::{CodeAccess, CodeCall, CodeDecision, CodeResult},
     guest::Guest,
 };

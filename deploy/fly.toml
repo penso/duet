@@ -1,4 +1,4 @@
-# fly.io config for a public tma relay. From the repository root:
+# fly.io config for a public duet relay. From the repository root:
 #
 #   fly launch --no-deploy --copy-config -c deploy/fly.toml   # pick an app name
 #   fly deploy -c deploy/fly.toml --dockerfile Dockerfile
@@ -7,17 +7,17 @@
 # Sessions live in one relay's memory, so run exactly one machine: with two,
 # a guest can land on a machine that has never heard of the session.
 
-app = "tma-relay"
+app = "duet-relay"
 primary_region = "cdg"
 
 [env]
   # The public URL of the app; change it with the app name.
-  TMA_PUBLIC_URL = "https://tma-relay.fly.dev"
+  DUET_PUBLIC_URL = "https://duet-relay.fly.dev"
   # Fly's proxy sets this header; clients cannot reach the app around it.
-  TMA_CLIENT_IP_HEADER = "fly-client-ip"
+  DUET_CLIENT_IP_HEADER = "fly-client-ip"
   # Reachable on Fly's private network only, for its metrics scraper.
-  TMA_METRICS_LISTEN = "0.0.0.0:9091"
-  RUST_LOG = "tma_relay=info"
+  DUET_METRICS_LISTEN = "0.0.0.0:9091"
+  RUST_LOG = "duet_relay=info"
 
 [http_service]
   internal_port = 7878

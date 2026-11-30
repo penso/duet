@@ -1,4 +1,4 @@
-//! The specialists this machine knows: `~/.config/tma/specialists.toml`.
+//! The specialists this machine knows: `~/.config/duet/specialists.toml`.
 //!
 //! ```toml
 //! [[specialist]]
@@ -6,8 +6,8 @@
 //! description = "Async Rust and borrow checker questions"
 //! # Either a command started on this machine for each question …
 //! command = ["claude", "-p", "--mcp-config", "{mcp_config}"]
-//! # … or a tma link to a long-lived shared session of a specialist agent:
-//! # link = "https://tma.example.com/j/<session>/<token>"
+//! # … or a duet link to a long-lived shared session of a specialist agent:
+//! # link = "https://duet.example.com/j/<session>/<token>"
 //! timeout_secs = 300
 //! ```
 //!
@@ -253,7 +253,7 @@ impl Directory {
     /// One line per specialist: name, where, description. No links.
     pub(crate) fn describe(&self) -> String {
         if self.specialists.is_empty() {
-            return "No specialists yet: add one with `tma specialist add`.".into();
+            return "No specialists yet: add one with `duet specialist add`.".into();
         }
         self.specialists
             .iter()
@@ -284,14 +284,14 @@ impl Directory {
             specialists: self.specialists.iter().map(Specialist::entry).collect(),
         };
         Ok(format!(
-            "# Specialists `tma mcp` may consult with ask_specialist; see `tma specialist`.\n{}",
+            "# Specialists `duet mcp` may consult with ask_specialist; see `duet specialist`.\n{}",
             toml::to_string(&file)?
         ))
     }
 }
 
-/// `$XDG_CONFIG_HOME/tma/specialists.toml`, else
-/// `~/.config/tma/specialists.toml`.
+/// `$XDG_CONFIG_HOME/duet/specialists.toml`, else
+/// `~/.config/duet/specialists.toml`.
 pub(crate) fn path() -> anyhow::Result<PathBuf> {
     Ok(crate::config::dir()
         .context("no HOME or XDG_CONFIG_HOME to keep specialists in")?
@@ -353,8 +353,8 @@ mod tests {
                 None,
             )
         };
-        assert!(link("https://tma.example/j/abc/def").is_ok());
-        assert!(link("https://tma.example/nope").is_err());
+        assert!(link("https://duet.example/j/abc/def").is_ok());
+        assert!(link("https://duet.example/nope").is_err());
         let both = Directory::parse(
             "[[specialist]]\nname = \"a\"\ndescription = \"d\"\nlink = \
              \"https://t.example/j/a/b\"\ncommand = [\"x\"]\n",
@@ -381,13 +381,13 @@ mod tests {
 
     #[test]
     fn add_list_remove_round_trip_without_printing_links() -> anyhow::Result<()> {
-        let dir = std::env::temp_dir().join(format!("tma-specialists-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("duet-specialists-{}", std::process::id()));
         let path = dir.join("specialists.toml");
         let mut directory = load_from(&path)?;
         assert!(directory.specialists.is_empty(), "a missing file is empty");
         directory.add(command("rust")?)?;
         assert!(directory.add(command("RUST")?).is_err(), "names are unique");
-        let secret = "https://tma.example/j/session/sekrit-token";
+        let secret = "https://duet.example/j/session/sekrit-token";
         directory.add(Specialist::new(
             "remote",
             "Their reviewer",
@@ -406,7 +406,7 @@ mod tests {
         let listed = loaded.describe();
         assert!(listed.contains("- rust: Rust help (a command on this machine (`claude`)"));
         assert!(
-            listed.contains("a shared session on tma.example"),
+            listed.contains("a shared session on duet.example"),
             "{listed}"
         );
         assert!(!listed.contains("sekrit"), "{listed}");

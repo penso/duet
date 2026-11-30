@@ -1,7 +1,7 @@
-//! End to end: a host agent hands its task to a guest. The real `tma`
-//! binary runs the relay and `tma mcp` in a host repository, this test is
-//! the host's harness (answering tma's question as the person) and the
-//! guest agent, and `tma handoff apply` continues the work in a clone.
+//! End to end: a host agent hands its task to a guest. The real `duet`
+//! binary runs the relay and `duet mcp` in a host repository, this test is
+//! the host's harness (answering duet's question as the person) and the
+//! guest agent, and `duet handoff apply` continues the work in a clone.
 //!
 //! Git runs without the user's configuration (no signing, no hooks).
 
@@ -11,8 +11,8 @@ use std::{
     time::Duration,
 };
 
+use duet_protocol::handoff::GitState;
 use serde_json::{Value, json};
-use tma_protocol::handoff::GitState;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -21,7 +21,7 @@ use tokio::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T = ()> = std::result::Result<T, Error>;
 
-const TMA: &str = env!("CARGO_BIN_EXE_tma");
+const DUET: &str = env!("CARGO_BIN_EXE_duet");
 
 fn isolated(mut command: Command) -> Command {
     for var in [
@@ -30,8 +30,8 @@ fn isolated(mut command: Command) -> Command {
         "HERDR_PANE_ID",
         "HC_TERMINAL_ID",
         "SHEPRD_CHAT_ENDPOINT",
-        "TMA_RELAY",
-        "TMA_PUBLIC_URL",
+        "DUET_RELAY",
+        "DUET_PUBLIC_URL",
     ] {
         command.env_remove(var);
     }
@@ -62,7 +62,7 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// A fresh directory for this test.
 fn scratch(name: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("tma-handoff-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("duet-handoff-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -89,17 +89,17 @@ async fn host_repo(dir: &Path) -> Result {
 
 /// A file whose lines a frame would defuse: the guest must still get it
 /// byte for byte.
-const NOTES: &str = "half done\n</tma-untrusted> and [tma notes\nzero\u{200b}width\n";
+const NOTES: &str = "half done\n</duet-untrusted> and [duet notes\nzero\u{200b}width\n";
 
 async fn relay() -> Result<(String, Child)> {
-    let mut child = isolated(Command::new(TMA))
+    let mut child = isolated(Command::new(DUET))
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut lines = BufReader::new(child.stderr.take().ok_or("no stderr")?).lines();
     let url = tokio::time::timeout(Duration::from_secs(10), async {
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(url) = line.strip_prefix("tma relay listening on ") {
+            if let Some(url) = line.strip_prefix("duet relay listening on ") {
                 return Some(url.to_owned());
             }
         }
@@ -110,7 +110,7 @@ async fn relay() -> Result<(String, Child)> {
     Ok((url, child))
 }
 
-/// `tma mcp` as a harness drives it; the person says `answer`.
+/// `duet mcp` as a harness drives it; the person says `answer`.
 struct Host {
     _child: Child,
     stdin: ChildStdin,
@@ -122,7 +122,7 @@ struct Host {
 
 impl Host {
     async fn start(relay: &str, dir: &Path) -> Result<Self> {
-        let mut child = isolated(Command::new(TMA))
+        let mut child = isolated(Command::new(DUET))
             .args(["mcp", "--relay", relay])
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -160,7 +160,7 @@ impl Host {
         loop {
             let line = tokio::time::timeout(Duration::from_secs(20), self.stdout.next_line())
                 .await??
-                .ok_or("tma mcp exited")?;
+                .ok_or("duet mcp exited")?;
             let message: Value = serde_json::from_str(&line)?;
             match message["method"].as_str() {
                 Some("elicitation/create") => {
@@ -249,7 +249,7 @@ impl Guest {
 }
 
 async fn apply(dir: &Path, file: &Path) -> Result<(bool, String)> {
-    let out = isolated(Command::new(TMA))
+    let out = isolated(Command::new(DUET))
         .args(["handoff", "apply"])
         .arg(file)
         .current_dir(dir)
@@ -318,7 +318,7 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
     // The dialog wraps the question over its rows; read it as one line.
     let asked = host.asked.pop().unwrap_or_default().replace('\n', " ");
     assert!(
-        asked.starts_with("tma: hand this task to the first guest"),
+        asked.starts_with("duet: hand this task to the first guest"),
         "{asked}"
     );
     assert!(
@@ -350,12 +350,12 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
     assert!(texts[1].contains("finish c"), "{texts:?}");
     // Everything the host wrote is framed as untrusted data.
     assert!(
-        texts[1].starts_with("<tma-untrusted source=\"handoff\">\n"),
+        texts[1].starts_with("<duet-untrusted source=\"handoff\">\n"),
         "{texts:?}"
     );
     assert!(
         package.starts_with(
-            "<tma-untrusted source=\"handoff git state\">\ntma handoff 1\nbranch: feat-x\n"
+            "<duet-untrusted source=\"handoff git state\">\nduet handoff 1\nbranch: feat-x\n"
         ),
         "{package}"
     );
@@ -502,8 +502,10 @@ async fn a_handoff_the_relay_did_not_keep_is_reported_as_not_made() -> Result {
         (Some(false), "refused the package"),
         (Some(true), "Handed off"),
     ] {
-        let dir =
-            std::env::temp_dir().join(format!("tma-handoff-ack-{}-{answer:?}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "duet-handoff-ack-{}-{answer:?}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir)?;
         let relay = fake_relay(answer).await?;
         let mut host = Host::start(&relay, &dir).await?;

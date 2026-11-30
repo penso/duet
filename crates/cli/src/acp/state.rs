@@ -218,8 +218,8 @@ impl State {
 
     /// A message the agent sent the client. Returns a session it just
     /// opened, new or loaded, when the agent has sent no command list for
-    /// it: the client then offers no commands, `/tma` included, unless
-    /// tma sends a list of its own.
+    /// it: the client then offers no commands, `/duet` included, unless
+    /// duet sends a list of its own.
     pub(crate) fn agent_sent(&mut self, value: &Value) -> Option<String> {
         match classify(value) {
             Message::Response { id } => {
@@ -252,8 +252,8 @@ impl State {
         }
     }
 
-    /// A guest prompt tma sends the agent, as request `id`.
-    /// A guest prompt tma sends the agent, as request `id`, framed as the
+    /// A guest prompt duet sends the agent, as request `id`.
+    /// A guest prompt duet sends the agent, as request `id`, framed as the
     /// guest's (`framing::block`).
     pub(crate) fn guest_turn(&mut self, id: &Value, framed: &str) {
         let Some(session) = self.shared.clone() else {
@@ -263,7 +263,7 @@ impl State {
         self.turns.insert(id_key(id), session);
     }
 
-    /// The end of a turn tma started, whether or not the agent answered.
+    /// The end of a turn duet started, whether or not the agent answered.
     pub(crate) fn end_turn(&mut self, id: &Value) {
         self.turns.remove(&id_key(id));
     }
@@ -442,16 +442,16 @@ struct Replaying {
 }
 
 /// A framed guest prompt as the conversation shows it: named as other
-/// relaying paths name guests (`Bob (codex, g2) via tma`), never as the
+/// relaying paths name guests (`Bob (codex, g2) via duet`), never as the
 /// person's words.
 fn guest_item(framed: &str) -> Item {
     match framing::unblock(framed) {
         Some((who, text)) => Item::Guest {
-            name: format!("{who} via tma"),
+            name: format!("{who} via duet"),
             text: text.to_owned(),
         },
         None => Item::Guest {
-            name: "via tma".to_owned(),
+            name: "via duet".to_owned(),
             text: framed.to_owned(),
         },
     }
@@ -573,7 +573,7 @@ mod tests {
         assert!(text.contains("### Person\nfix it"), "{text}");
         assert!(text.contains("### Person\nand test it"), "{text}");
         assert!(
-            text.contains("### Guest Bob (codex, g2) via tma\nadd a test"),
+            text.contains("### Guest Bob (codex, g2) via duet\nadd a test"),
             "{text}"
         );
         assert!(!text.contains("not written by the person"), "{text}");
@@ -660,15 +660,15 @@ mod tests {
     #[test]
     fn guest_turns_are_named_and_end() {
         let mut state = started();
-        let id = json!("tma-1");
+        let id = json!("duet-1");
         state.guest_turn(&id, &framing::block("guest Bob (codex, g2)", "add a test"));
         assert!(state.busy());
         let text = state.render();
         assert!(
-            text.contains("### Guest Bob (codex, g2) via tma\nadd a test\n"),
+            text.contains("### Guest Bob (codex, g2) via duet\nadd a test\n"),
             "{text}"
         );
-        assert!(!text.contains("tma-guest-prompt"), "{text}");
+        assert!(!text.contains("duet-guest-prompt"), "{text}");
         state.end_turn(&id);
         assert!(!state.busy());
     }

@@ -1,6 +1,6 @@
 //! Git, run as a subprocess with bounded output, for both ends of a
 //! handoff: what the host's work looks like (`collect`), and the commands
-//! `tma handoff apply` runs.
+//! `duet handoff apply` runs.
 //!
 //! The user's git configuration could change what a diff looks like
 //! (prefixes, renames, external diff tools), so every diff states what it
@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use tma_protocol::handoff::{
+use duet_protocol::handoff::{
     Base, Commit, GitState, MAX_COMMITS, MAX_PATCH_BYTES, MAX_WITHHELD, header_path,
 };
 use tokio::{
@@ -520,7 +520,7 @@ mod tests {
     #[tokio::test]
     async fn files_with_a_git_filter_or_code_access_secret_names_are_withheld() -> anyhow::Result<()>
     {
-        let dir = std::env::temp_dir().join(format!("tma-handoff-filter-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("duet-handoff-filter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         std::fs::write(

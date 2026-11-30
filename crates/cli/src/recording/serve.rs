@@ -1,7 +1,7 @@
-//! `tma replay --serve`: a recording in tma's web viewer, on this machine.
+//! `duet replay --serve`: a recording in duet's web viewer, on this machine.
 //!
 //! The page is the relay's viewer (its script and stylesheet, from
-//! [`tma_relay::viewer_assets`]) with playback controls: the screen comes as
+//! [`duet_relay::viewer_assets`]) with playback controls: the screen comes as
 //! the same text-only states over server-sent events at `<page>/events`,
 //! drawn with `textContent`, so recorded bytes never run through a
 //! terminal emulator in the browser. One player is shared by every tab.
@@ -29,10 +29,10 @@ use axum::{
     },
     routing::{get, post},
 };
+use duet_relay::viewer_assets;
 use futures_util::{Stream, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tma_relay::viewer_assets;
 
 use super::{
     Kind,
@@ -110,7 +110,7 @@ pub(crate) async fn run(timeline: Timeline, port: u16) -> anyhow::Result<()> {
     getrandom::fill(&mut secret).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
     let base = format!("/{}", hex::encode(secret));
     eprintln!(
-        "tma: replaying `{}` at http://{addr}{base}/ (this machine only; Ctrl-C stops)",
+        "duet: replaying `{}` at http://{addr}{base}/ (this machine only; Ctrl-C stops)",
         clean(&timeline.title)
     );
     axum::serve(listener, router(timeline, &base))
@@ -140,11 +140,11 @@ fn router(timeline: Timeline, base: &str) -> Router {
         .route(base, get(page))
         .route(&format!("{base}/"), get(page))
         .route(
-            &format!("{base}/tma.js"),
+            &format!("{base}/duet.js"),
             get(|| async { asset(viewer_assets::SCRIPT, "text/javascript; charset=utf-8") }),
         )
         .route(
-            &format!("{base}/tma.css"),
+            &format!("{base}/duet.css"),
             get(|| async { asset(viewer_assets::STYLE, "text/css; charset=utf-8") }),
         )
         .route(

@@ -1,16 +1,16 @@
-//! #19's reviewer guests and `tma acp`: through the real `Link` and a fake
+//! #19's reviewer guests and `duet acp`: through the real `Link` and a fake
 //! relay, a reviewer never reaches the ACP agent, and ACP turns end for
-//! reviewers waiting on them; their notes reach the person in `/tma`.
+//! reviewers waiting on them; their notes reach the person in `/duet`.
 
 use std::sync::Arc;
 
-use futures_util::SinkExt;
-use serde_json::json;
-use tma_protocol::{
+use duet_protocol::{
     guest::{Guest, Role},
     review::{Review, Severity},
     wire::{Delivery, HostMessage, Outcome, RelayMessage},
 };
+use futures_util::SinkExt;
+use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -46,7 +46,7 @@ async fn a_reviewer_never_prompts_the_acp_agent_even_in_bypass() -> anyhow::Resu
         events_tx.clone(),
         Sink::Acp(Target::new(rig.proxy.clone())),
         Supervisor::new(vec![dialog]),
-        crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
+        crate::usage::Ledger::new(duet_protocol::usage::Cap::default()),
     ));
     let lie = RelayMessage::Input {
         request_id: 1,
@@ -102,7 +102,7 @@ async fn acp_turns_end_for_reviewers_waiting_on_them() -> anyhow::Result<()> {
         events_tx.clone(),
         Sink::Acp(Target::new(rig.proxy.clone())),
         Supervisor::default(),
-        crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
+        crate::usage::Ledger::new(duet_protocol::usage::Cap::default()),
     ));
     tokio::spawn(super::super::feed(
         rig.proxy.conversation(),
@@ -135,7 +135,7 @@ async fn acp_turns_end_for_reviewers_waiting_on_them() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn review_notes_and_the_reviewer_link_show_in_tma_as_text() -> anyhow::Result<()> {
+async fn review_notes_and_the_reviewer_link_show_in_duet_as_text() -> anyhow::Result<()> {
     let mut rig = with_session().await?;
     let (events, _events) = mpsc::channel(1);
     rig.proxy.set_share(Share::Open {
@@ -145,7 +145,7 @@ async fn review_notes_and_the_reviewer_link_show_in_tma_as_text() -> anyhow::Res
         review_link: Some("http://r.example/j/s/review\n![](http://evil.example/x)".into()),
         rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
-        ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
+        ledger: crate::usage::Ledger::new(duet_protocol::usage::Cap::default()),
         room: crate::room::Room::default(),
     });
     // A note as the host shows it to every surface.
@@ -160,7 +160,7 @@ async fn review_notes_and_the_reviewer_link_show_in_tma_as_text() -> anyhow::Res
     );
     let note = note.ok_or_else(|| anyhow::anyhow!("the note was not kept"))?;
     dialog.show(&note);
-    let said = tma_says(&mut rig, 3).await?;
+    let said = duet_says(&mut rig, 3).await?;
     // The note, one escaped line in the notes fence.
     let (_, notes) = said
         .split_once("\nLately:\n~~~text\n")
@@ -180,7 +180,7 @@ async fn review_notes_and_the_reviewer_link_show_in_tma_as_text() -> anyhow::Res
     let (block, _) = block
         .split_once("\n```")
         .ok_or_else(|| anyhow::anyhow!("an open reviewer block: {said}"))?;
-    assert!(block.starts_with("tma: reviewer link"), "{said}");
+    assert!(block.starts_with("duet: reviewer link"), "{said}");
     assert!(
         block.contains("http://r.example/j/s/review\\n![](http"),
         "{said}"

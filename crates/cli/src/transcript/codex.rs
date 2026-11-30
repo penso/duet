@@ -16,7 +16,7 @@ use crate::{
     conversation::{Conversation, Item, Status, ToolStatus},
     usage::{Meter, Spent},
 };
-use tma_protocol::usage::Tokens;
+use duet_protocol::usage::Tokens;
 
 /// Day directories searched, newest first.
 const DAYS_SEARCHED: usize = 3;
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn charges_token_counts_to_the_turn_a_guest_started() {
-        use tma_protocol::{guest::Guest, usage::Cap};
+        use duet_protocol::{guest::Guest, usage::Cap};
 
         use crate::usage::{Ledger, Measures, Meter};
 
@@ -274,7 +274,7 @@ mod tests {
             id: "g2".into(),
             name: "Bo".into(),
             client: "claude-code".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         // Typed into the pane Codex runs in, as written.
         ledger.delivered(
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn finds_the_newest_rollout_of_this_directory() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("tma-codex-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("duet-codex-{}", std::process::id()));
         let day = root.join("2026/11/27");
         std::fs::create_dir_all(&day)?;
         std::fs::create_dir_all(root.join("2026/11/20"))?;
@@ -339,11 +339,11 @@ mod live {
     use super::*;
     use crate::transcript::replay;
 
-    /// Renders the newest Codex rollout of `TMA_CODEX_DIR` on this machine.
+    /// Renders the newest Codex rollout of `DUET_CODEX_DIR` on this machine.
     #[test]
     #[ignore = "needs Codex sessions on this machine"]
     fn renders_a_live_rollout() -> anyhow::Result<()> {
-        let dir = std::env::var("TMA_CODEX_DIR")?;
+        let dir = std::env::var("DUET_CODEX_DIR")?;
         let mut codex = Codex::new(PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
         let path = codex
             .locate()
@@ -354,16 +354,16 @@ mod live {
         Ok(())
     }
 
-    /// Charges the newest rollout of `TMA_CODEX_DIR`, its first prompt
+    /// Charges the newest rollout of `DUET_CODEX_DIR`, its first prompt
     /// taken as a guest's typed into the pane.
     #[test]
     #[ignore = "needs Codex sessions on this machine"]
     fn meters_a_live_rollout() -> anyhow::Result<()> {
-        use tma_protocol::{guest::Guest, usage::Cap};
+        use duet_protocol::{guest::Guest, usage::Cap};
 
         use crate::usage::{Ledger, Measures, Meter};
 
-        let dir = std::env::var("TMA_CODEX_DIR")?;
+        let dir = std::env::var("DUET_CODEX_DIR")?;
         let mut codex = Codex::new(PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
         let path = codex
             .locate()
@@ -389,7 +389,7 @@ mod live {
             id: "g1".into(),
             name: "live".into(),
             client: "test".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         ledger.delivered(Some(&guest), &first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use tma_relay::local::LocalSession;
+use duet_relay::local::LocalSession;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{Semaphore, mpsc},
@@ -101,18 +101,18 @@ async fn write_reply<W: AsyncWrite + Unpin>(write: &mut W, reply: String) -> std
 mod tests {
     use std::time::Duration;
 
-    use serde_json::Value;
-    use tma_protocol::{
+    use duet_protocol::{
         Mode,
         wire::{TermSize, View},
     };
+    use serde_json::Value;
     use tokio::io::{AsyncWriteExt, BufReader};
 
     use super::*;
 
     #[tokio::test]
     async fn guests_call_tools_over_lines() -> anyhow::Result<()> {
-        let opened = tma_relay::local::open(
+        let opened = duet_relay::local::open(
             Mode::ReadOnly,
             Duration::from_secs(60),
             TermSize { cols: 20, rows: 3 },

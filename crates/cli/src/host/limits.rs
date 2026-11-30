@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     code::CodeResult,
     guest::Guest,

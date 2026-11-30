@@ -167,7 +167,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_tracked_clean_text_files_go() -> anyhow::Result<()> {
-        let dir = std::env::temp_dir().join(format!("tma-files-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("duet-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src"))?;
         git(&dir, &["init", "-q"]).await?;

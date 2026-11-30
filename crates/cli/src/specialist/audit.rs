@@ -1,7 +1,7 @@
 //! Every ask, kept on this machine: which specialist, what kind of context
 //! went (sizes and file names, never contents), the person's answer, and
 //! how it ended. One JSON object per line in
-//! `$XDG_STATE_HOME/tma/specialists.log` (else `~/.local/state/tma/`),
+//! `$XDG_STATE_HOME/duet/specialists.log` (else `~/.local/state/duet/`),
 //! rotated to `specialists.log.1` past 1 MiB.
 
 use std::{
@@ -121,14 +121,14 @@ pub(crate) fn path() -> Option<PathBuf> {
         .or_else(|| {
             std::env::var_os("HOME").map(|home| Path::new(&home).join(".local").join("state"))
         })?;
-    Some(base.join("tma").join("specialists.log"))
+    Some(base.join("duet").join("specialists.log"))
 }
 
 /// Keep `record`, and log it. Failing to write is logged, not fatal: the
 /// ask already happened.
 pub(crate) fn keep(record: &Record) {
     tracing::info!(
-        target: "tma::specialist",
+        target: "duet::specialist",
         specialist = %record.specialist,
         approval = ?record.approval,
         outcome = record.outcome,
@@ -165,7 +165,8 @@ mod tests {
 
     #[test]
     fn records_are_lines_without_content_and_rotate() -> anyhow::Result<()> {
-        let dir = std::env::temp_dir().join(format!("tma-specialist-audit-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("duet-specialist-audit-{}", std::process::id()));
         let path = dir.join("specialists.log");
         let mut record = Record::new("rust", 42);
         record.files.push(FileRecord {

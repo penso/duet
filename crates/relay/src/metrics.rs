@@ -80,43 +80,43 @@ impl Metrics {
             );
         };
         metric(
-            "tma_sessions_live",
+            "duet_sessions_live",
             "gauge",
             "Sessions open now.",
             sessions_live as u64,
         );
         metric(
-            "tma_sessions_opened_total",
+            "duet_sessions_opened_total",
             "counter",
             "Sessions opened.",
             get(&self.sessions_opened),
         );
         metric(
-            "tma_sessions_idle_closed_total",
+            "duet_sessions_idle_closed_total",
             "counter",
             "Sessions closed for being idle.",
             get(&self.sessions_idle_closed),
         );
         metric(
-            "tma_guest_calls_total",
+            "duet_guest_calls_total",
             "counter",
             "Guest MCP requests served.",
             get(&self.guest_calls),
         );
         metric(
-            "tma_host_bytes_total",
+            "duet_host_bytes_total",
             "counter",
             "Bytes received from hosts.",
             get(&self.host_bytes),
         );
         let _ = writeln!(
             out,
-            "# HELP tma_refused_total Requests refused by a limit.\n# TYPE tma_refused_total counter"
+            "# HELP duet_refused_total Requests refused by a limit.\n# TYPE duet_refused_total counter"
         );
         for why in Refusal::ALL {
             let _ = writeln!(
                 out,
-                "tma_refused_total{{reason=\"{}\"}} {}",
+                "duet_refused_total{{reason=\"{}\"}} {}",
                 why.label(),
                 get(&self.refused[why as usize])
             );
@@ -148,16 +148,16 @@ mod tests {
         metrics.refused(Refusal::GuestRate);
         metrics.host_bytes(10);
         let text = metrics.render(1);
-        assert!(text.contains("\ntma_sessions_live 1\n"), "{text}");
-        assert!(text.contains("\ntma_sessions_opened_total 1\n"), "{text}");
+        assert!(text.contains("\nduet_sessions_live 1\n"), "{text}");
+        assert!(text.contains("\nduet_sessions_opened_total 1\n"), "{text}");
         assert!(
-            text.contains("tma_refused_total{reason=\"guest_rate\"} 2\n"),
+            text.contains("duet_refused_total{reason=\"guest_rate\"} 2\n"),
             "{text}"
         );
         assert!(
-            text.contains("tma_refused_total{reason=\"relay_full\"} 0\n"),
+            text.contains("duet_refused_total{reason=\"relay_full\"} 0\n"),
             "{text}"
         );
-        assert!(text.contains("\ntma_host_bytes_total 10\n"), "{text}");
+        assert!(text.contains("\nduet_host_bytes_total 10\n"), "{text}");
     }
 }

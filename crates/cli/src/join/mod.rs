@@ -1,13 +1,13 @@
-//! `tma join`: the guest side, for any join link.
+//! `duet join`: the guest side, for any join link.
 //!
-//! - `tma join --mcp <link>` is a stdio MCP server that proxies the
+//! - `duet join --mcp <link>` is a stdio MCP server that proxies the
 //!   session's guest tools, so a harness that only runs local servers, or
 //!   an end-to-end encrypted share that no relay can serve, still works:
-//!   `claude mcp add tma -- tma join --mcp <link>`.
-//! - `tma join <link>` shows the session live in this terminal, read-only.
+//!   `claude mcp add duet -- duet join --mcp <link>`.
+//! - `duet join <link>` shows the session live in this terminal, read-only.
 //!
-//! Links are either `tma+sheprd://…` (end to end, through Sheprd's relays)
-//! or a tma relay's `http(s)://…/j/<session>/<token>`.
+//! Links are either `duet+sheprd://…` (end to end, through Sheprd's relays)
+//! or a duet relay's `http(s)://…/j/<session>/<token>`.
 
 pub(crate) mod channel;
 mod http;
@@ -15,7 +15,7 @@ mod proxy;
 mod viewer;
 
 use anyhow::bail;
-use tma_protocol::is_invisible;
+use duet_protocol::is_invisible;
 use url::Url;
 
 use crate::e2e::Invite;
@@ -23,7 +23,7 @@ use crate::e2e::Invite;
 /// Where a join link leads.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target {
-    /// A tma relay's MCP endpoint for the session.
+    /// A duet relay's MCP endpoint for the session.
     Http { mcp_url: String },
     /// An end-to-end encrypted share.
     Sheprd(Invite),
@@ -36,10 +36,10 @@ impl Target {
             return Ok(Self::Sheprd(invite));
         }
         let Ok(mut url) = Url::parse(link) else {
-            bail!("not a tma join link: expected tma+sheprd://… or http(s)://…/j/…");
+            bail!("not a duet join link: expected duet+sheprd://… or http(s)://…/j/…");
         };
         if !matches!(url.scheme(), "http" | "https") {
-            bail!("not a tma join link: unknown scheme `{}`", url.scheme());
+            bail!("not a duet join link: unknown scheme `{}`", url.scheme());
         }
         let mut segments: Vec<String> = url
             .path_segments()
@@ -55,7 +55,7 @@ impl Target {
         }
         let shaped = segments.len() >= 3 && segments[segments.len() - 3] == "j";
         if !shaped {
-            bail!("not a tma join link: expected a path ending in /j/<session>/<token>");
+            bail!("not a duet join link: expected a path ending in /j/<session>/<token>");
         }
         segments.push("mcp".into());
         url.set_path(&segments.join("/"));
@@ -104,18 +104,21 @@ mod tests {
     #[test]
     fn http_links_lead_to_their_mcp_endpoint() -> anyhow::Result<()> {
         let want = Target::Http {
-            mcp_url: "https://tma.example/j/abc/def/mcp".into(),
+            mcp_url: "https://duet.example/j/abc/def/mcp".into(),
         };
-        assert_eq!(Target::parse("https://tma.example/j/abc/def")?, want);
-        assert_eq!(Target::parse(" https://tma.example/j/abc/def/mcp\n")?, want);
+        assert_eq!(Target::parse("https://duet.example/j/abc/def")?, want);
+        assert_eq!(
+            Target::parse(" https://duet.example/j/abc/def/mcp\n")?,
+            want
+        );
         assert_eq!(
             Target::parse("http://127.0.0.1:7878/prefix/j/a/b?x=1")?,
             Target::Http {
                 mcp_url: "http://127.0.0.1:7878/prefix/j/a/b/mcp".into()
             }
         );
-        assert!(Target::parse("https://tma.example/x/a/b").is_err());
-        assert!(Target::parse("ftp://tma.example/j/a/b").is_err());
+        assert!(Target::parse("https://duet.example/x/a/b").is_err());
+        assert!(Target::parse("ftp://duet.example/j/a/b").is_err());
         assert!(Target::parse("hello").is_err());
         Ok(())
     }

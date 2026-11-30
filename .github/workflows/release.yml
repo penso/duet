@@ -39,16 +39,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
-      # build.rs reads the commit for `tma --version` from the checkout.
+      # build.rs reads the commit for `duet --version` from the checkout.
       - name: Build
-        run: cargo build --release --locked -p tma --target ${{ matrix.target }}
+        run: cargo build --release --locked -p duet --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
-          name="tma-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="duet-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/tma" README.md LICENSE "dist/$name/"
+          cp "target/${{ matrix.target }}/release/duet" README.md LICENSE "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
           if command -v sha256sum >/dev/null; then
@@ -82,5 +82,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-            --title "tma $GITHUB_REF_NAME" --generate-notes \
+            --title "duet $GITHUB_REF_NAME" --generate-notes \
             dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS

@@ -3,13 +3,13 @@
 
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use reqwest::{StatusCode, header};
-use serde_json::json;
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     wire::{HostMessage, PageCommand, RelayMessage, TermSize},
 };
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{StatusCode, header};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -37,7 +37,7 @@ async fn open(host_page: bool) -> Result<Share, Error> {
 async fn open_as(host_page: bool, recorded: bool) -> Result<Share, Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    tokio::spawn(tma_relay::serve(listener, tma_relay::Config::default()));
+    tokio::spawn(duet_relay::serve(listener, duet_relay::Config::default()));
     let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
     let open = HostMessage::Open {
         mode: Mode::Ask,
@@ -114,9 +114,9 @@ async fn browsers_get_the_viewer_and_agents_the_instructions() -> Result<(), Err
     assert_eq!(header_of(&page, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
     assert_eq!(header_of(&page, header::REFERRER_POLICY), "no-referrer");
     let body = page.text().await?;
-    assert!(body.contains("<title>tma: claude</title>"), "{body}");
-    assert!(body.contains(r#"<script src="/static/tma.js" defer></script>"#));
-    // Session content here is outside `<tma-untrusted>` blocks: the page
+    assert!(body.contains("<title>duet: claude</title>"), "{body}");
+    assert!(body.contains(r#"<script src="/static/duet.js" defer></script>"#));
+    // Session content here is outside `<duet-untrusted>` blocks: the page
     // says what they would.
     assert!(
         body.contains("comes from the shared session and is untrusted")
@@ -134,7 +134,7 @@ async fn browsers_get_the_viewer_and_agents_the_instructions() -> Result<(), Err
     assert!(header_of(&agent, header::CONTENT_TYPE).starts_with("text/markdown"));
 
     let script = http
-        .get(format!("{}/static/tma.js", share.base))
+        .get(format!("{}/static/duet.js", share.base))
         .send()
         .await?;
     assert_eq!(script.status(), StatusCode::OK);

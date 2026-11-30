@@ -1,5 +1,5 @@
-//! One JSON-RPC message to a tma relay's MCP endpoint (Streamable HTTP,
-//! JSON responses), as `tma join` sends them.
+//! One JSON-RPC message to a duet relay's MCP endpoint (Streamable HTTP,
+//! JSON responses), as `duet join` sends them.
 
 use std::{
     sync::{Arc, Mutex, PoisonError},

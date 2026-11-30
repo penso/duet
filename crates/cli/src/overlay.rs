@@ -1,8 +1,8 @@
-//! The bar `tma share` draws over the agent's bottom rows: approvals and notes.
+//! The bar `duet share` draws over the agent's bottom rows: approvals and notes.
 //!
-//! While a question is open the keyboard belongs to tma, like an agent's own
+//! While a question is open the keyboard belongs to duet, like an agent's own
 //! tool approval dialog. Otherwise keys go to the agent, except after the
-//! prefix Ctrl-] which reaches tma (`m` cycles the guests' mode).
+//! prefix Ctrl-] which reaches duet (`m` cycles the guests' mode).
 
 use std::{
     collections::VecDeque,
@@ -12,7 +12,7 @@ use std::{
 
 use crate::host::{self, Answer, Question};
 
-/// Ctrl-], the tma prefix key.
+/// Ctrl-], the duet prefix key.
 pub(crate) const PREFIX: u8 = 0x1d;
 
 const NOTE_FOR: Duration = Duration::from_secs(5);
@@ -122,7 +122,7 @@ impl Overlay {
         }
     }
 
-    /// A note from the person's side or tma: a mode change, the link, the
+    /// A note from the person's side or duet: a mode change, the link, the
     /// share ending. It shows at once, unless a question or a delivery note
     /// holds the bar, and then right after: never behind guests' notes.
     pub(crate) fn note(&mut self, out: &mut impl Write, text: String) -> std::io::Result<()> {
@@ -201,7 +201,7 @@ impl Overlay {
         }
         let (rows, cols) = self.size();
         let room = usize::from(rows.saturating_sub(1)).max(1);
-        if wrap(&format!("tma > {text}"), usize::from(cols)).len() > room {
+        if wrap(&format!("duet > {text}"), usize::from(cols)).len() > room {
             return Ok(false);
         }
         // A plain note it replaces before its time shows again after it.
@@ -340,7 +340,7 @@ impl Overlay {
                 self.prefix = true;
                 self.note(
                     out,
-                    "tma: m cycle guest mode | l show link | Ctrl-] send Ctrl-]".into(),
+                    "duet: m cycle guest mode | l show link | Ctrl-] send Ctrl-]".into(),
                 )?;
                 Ok(KeyAction::Nothing)
             },
@@ -362,11 +362,11 @@ impl Overlay {
                 1 => String::new(),
                 n => format!(" (+{} more)", n - 1),
             };
-            return Some(format!("tma > {}{more} | {OPTIONS}", question.text));
+            return Some(format!("duet > {}{more} | {OPTIONS}", question.text));
         }
         self.note
             .as_ref()
-            .map(|note| format!("tma > {}", note.text))
+            .map(|note| format!("duet > {}", note.text))
     }
 
     fn size(&self) -> (u16, u16) {
@@ -388,7 +388,7 @@ impl Overlay {
             && self.delivery_note_up()
             && let Some(note) = &self.note
         {
-            let mut both = wrap(&format!("tma > {}", note.text), usize::from(cols));
+            let mut both = wrap(&format!("duet > {}", note.text), usize::from(cols));
             both.extend(lines.iter().cloned());
             if both.len() <= room {
                 lines = both;
@@ -401,7 +401,7 @@ impl Overlay {
             return lines.into_iter().take(room).collect();
         }
         wrap(
-            &format!("tma > a guest request does not fit; enlarge the window | {OPTIONS}"),
+            &format!("duet > a guest request does not fit; enlarge the window | {OPTIONS}"),
             usize::from(cols),
         )
         .into_iter()
@@ -670,8 +670,8 @@ mod tests {
         assert_eq!(
             shown_until_empty(&mut overlay, &mut out)?,
             [
-                "tma > room: guest Bo (codex, g2): the real message",
-                "tma > room: guest Bo (codex, g2): never mind",
+                "duet > room: guest Bo (codex, g2): the real message",
+                "duet > room: guest Bo (codex, g2): never mind",
             ]
         );
         // A note alone stays its whole time.
@@ -685,7 +685,7 @@ mod tests {
         assert!(overlay.show_whole(&mut out, "delivering for guest: x".into())?);
         assert_eq!(
             shown_until_empty(&mut overlay, &mut out)?,
-            ["tma > delivering for guest: x", "tma > room: first"]
+            ["duet > delivering for guest: x", "duet > room: first"]
         );
         Ok(())
     }
@@ -698,12 +698,12 @@ mod tests {
             overlay.guest_note(&mut out, format!("note {n}"))?;
         }
         let shown = shown_until_empty(&mut overlay, &mut out)?;
-        assert_eq!(shown.first().map(String::as_str), Some("tma > note 0"));
-        assert_eq!(shown[1], "tma > 3 guest notes skipped: too many at once");
+        assert_eq!(shown.first().map(String::as_str), Some("duet > note 0"));
+        assert_eq!(shown[1], "duet > 3 guest notes skipped: too many at once");
         assert_eq!(shown.len(), 2 + PENDING_NOTES, "{shown:?}");
         assert_eq!(
             shown.last().map(String::as_str),
-            Some(format!("tma > note {}", PENDING_NOTES + 3).as_str())
+            Some(format!("duet > note {}", PENDING_NOTES + 3).as_str())
         );
         Ok(())
     }
@@ -733,7 +733,7 @@ mod tests {
         );
         // The guest's note it cut short shows again after it.
         let shown = shown_until_empty(&mut overlay, &mut out)?;
-        assert_eq!(shown[1], "tma > room: spam 0", "{shown:?}");
+        assert_eq!(shown[1], "duet > room: spam 0", "{shown:?}");
         assert_eq!(shown.len(), 1 + 20 + 8, "{shown:?}");
         // Past the queue's limit, the person's note is still never skipped.
         for n in 0..PENDING_NOTES + 20 {
@@ -770,9 +770,9 @@ mod tests {
         assert_eq!(
             shown_until_empty(&mut overlay, &mut out)?,
             [
-                "tma > guests are now in mode ask",
-                "tma > room: guest Bo (codex, g2): the real message",
-                "tma > room: guest Bo (codex, g2): never mind",
+                "duet > guests are now in mode ask",
+                "duet > room: guest Bo (codex, g2): the real message",
+                "duet > room: guest Bo (codex, g2): never mind",
             ]
         );
         // A note already up when a question comes gets its time after it.
@@ -784,7 +784,7 @@ mod tests {
         overlay.arm_now();
         overlay.key(&mut out, b"n")?;
         overlay.tick(&mut out)?;
-        assert_eq!(overlay.text().as_deref(), Some("tma > room: up first"));
+        assert_eq!(overlay.text().as_deref(), Some("duet > room: up first"));
         Ok(())
     }
 
@@ -795,14 +795,14 @@ mod tests {
         overlay.take(&mut out, host::Note::from_guest("room: first".into()))?;
         overlay.take(&mut out, host::Note::from_guest("room: second".into()))?;
         // A guest's note waits; the person's shows at once.
-        assert_eq!(overlay.text().as_deref(), Some("tma > room: first"));
+        assert_eq!(overlay.text().as_deref(), Some("duet > room: first"));
         overlay.take(
             &mut out,
             host::Note::plain("guests are now in mode ask".into()),
         )?;
         assert_eq!(
             overlay.text().as_deref(),
-            Some("tma > guests are now in mode ask")
+            Some("duet > guests are now in mode ask")
         );
         let (reply, shown) = oneshot::channel();
         overlay.take(
@@ -816,10 +816,10 @@ mod tests {
         assert_eq!(
             shown_until_empty(&mut overlay, &mut out)?,
             [
-                "tma > delivering for guest: x",
-                "tma > guests are now in mode ask",
-                "tma > room: first",
-                "tma > room: second",
+                "duet > delivering for guest: x",
+                "duet > guests are now in mode ask",
+                "duet > room: first",
+                "duet > room: second",
             ]
         );
         Ok(())
@@ -840,13 +840,13 @@ mod tests {
         overlay.tick(&mut out)?;
         assert_eq!(
             shown_until_empty(&mut overlay, &mut out)?,
-            ["tma > room: up first", "tma > room: then this"]
+            ["duet > room: up first", "duet > room: then this"]
         );
         Ok(())
     }
 
     #[test]
-    fn prefix_reaches_tma() -> std::io::Result<()> {
+    fn prefix_reaches_duet() -> std::io::Result<()> {
         let mut overlay = Overlay::new(24, 80);
         let mut out = Vec::new();
         assert_eq!(overlay.key(&mut out, &[PREFIX])?, KeyAction::Nothing);

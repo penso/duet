@@ -2,8 +2,8 @@
 //! from the person's own directory (`directory`), always with the person's
 //! approval (`ask`).
 //!
-//! - `tma specialist add|list|remove` keeps the directory.
-//! - `tma mcp` offers `specialists` and `ask_specialist`.
+//! - `duet specialist add|list|remove` keeps the directory.
+//! - `duet mcp` offers `specialists` and `ask_specialist`.
 //!
 //! The specialist reads this session through a read-only share made for
 //! it alone, which ends with its answer or its timeout; it never types.
@@ -25,19 +25,19 @@ use serde_json::{Value, json};
 
 use crate::{Route, mcp_peer::Peer, source::Context};
 
-/// `tma specialist …`
+/// `duet specialist …`
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Add a specialist: `--link <join link>` for a long-lived shared
     /// session, or a command after `--`, started for each question with it
     /// on stdin (`{mcp_config}` in its arguments becomes an MCP config file
-    /// for the read-only share; its link is in `TMA_SPECIALIST_LINK`).
+    /// for the read-only share; its link is in `DUET_SPECIALIST_LINK`).
     Add {
         name: String,
         /// One line: what it knows, so the agent picks the right one.
         #[arg(long)]
         description: String,
-        /// A tma join link to the specialist's shared session; `-` reads
+        /// A duet join link to the specialist's shared session; `-` reads
         /// it from stdin, so it stays out of the shell's history.
         #[arg(long, conflicts_with = "command")]
         link: Option<String>,
@@ -99,7 +99,7 @@ fn read_link(link: String) -> anyhow::Result<String> {
     Ok(line.trim().to_owned())
 }
 
-/// The tools `tma mcp` adds for specialists.
+/// The tools `duet mcp` adds for specialists.
 pub(crate) fn tools() -> Vec<Value> {
     vec![
         json!({
@@ -142,7 +142,7 @@ pub(crate) fn tools() -> Vec<Value> {
 }
 
 /// The ask running in the background, if any: `ask_specialist` takes
-/// minutes, so it runs in its own task and `tma mcp` keeps serving other
+/// minutes, so it runs in its own task and `duet mcp` keeps serving other
 /// calls (`share_stop` among them) meanwhile.
 #[derive(Default)]
 pub(crate) struct Asks {

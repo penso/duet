@@ -1,25 +1,25 @@
-# systemd unit for a tma relay behind a TLS proxy on the same host (see
+# systemd unit for a duet relay behind a TLS proxy on the same host (see
 # deploy/Caddyfile and docs/deploy.md).
 #
-#   sudo install -m 0755 target/release/tma /usr/local/bin/tma
-#   sudo cp deploy/tma-relay.service /etc/systemd/system/
-#   sudo systemctl edit tma-relay   # set TMA_PUBLIC_URL to your domain
-#   sudo systemctl enable --now tma-relay
+#   sudo install -m 0755 target/release/duet /usr/local/bin/duet
+#   sudo cp deploy/duet-relay.service /etc/systemd/system/
+#   sudo systemctl edit duet-relay   # set DUET_PUBLIC_URL to your domain
+#   sudo systemctl enable --now duet-relay
 
 [Unit]
-Description=tma relay
-Documentation=https://github.com/penso/tma/blob/main/docs/deploy.md
+Description=duet relay
+Documentation=https://github.com/penso/duet/blob/main/docs/deploy.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/tma relay
+ExecStart=/usr/local/bin/duet relay
 # Loopback only: the proxy is the way in, so its header can be trusted.
-Environment=TMA_LISTEN=127.0.0.1:7878
-Environment=TMA_PUBLIC_URL=https://tma.example.com
-Environment=TMA_CLIENT_IP_HEADER=x-forwarded-for
-Environment=TMA_METRICS_LISTEN=127.0.0.1:9091
-Environment=RUST_LOG=tma_relay=info
+Environment=DUET_LISTEN=127.0.0.1:7878
+Environment=DUET_PUBLIC_URL=https://duet.example.com
+Environment=DUET_CLIENT_IP_HEADER=x-forwarded-for
+Environment=DUET_METRICS_LISTEN=127.0.0.1:9091
+Environment=RUST_LOG=duet_relay=info
 Restart=on-failure
 RestartSec=2
 

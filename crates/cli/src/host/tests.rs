@@ -1,9 +1,9 @@
-use tma_protocol::{Key, usage::Cap, visibility::Reach};
+use duet_protocol::{Key, usage::Cap, visibility::Reach};
 use tokio::net::TcpListener;
 
 use anyhow::{Context, bail};
+use duet_protocol::wire::View;
 use futures_util::{SinkExt, StreamExt};
-use tma_protocol::wire::View;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{opening::*, *};
@@ -19,10 +19,10 @@ fn relay_urls_map_to_websockets() -> anyhow::Result<()> {
         "ws://127.0.0.1:7878/host"
     );
     assert_eq!(
-        websocket_url("https://tma.example")?,
-        "wss://tma.example/host"
+        websocket_url("https://duet.example")?,
+        "wss://duet.example/host"
     );
-    assert!(websocket_url("tma.example").is_err());
+    assert!(websocket_url("duet.example").is_err());
     Ok(())
 }
 
@@ -124,12 +124,12 @@ async fn outcome(reported: &mut mpsc::Receiver<Event>) -> Option<Outcome> {
 }
 
 #[tokio::test]
-async fn sheprd_approves_guest_prompts_instead_of_tma() -> anyhow::Result<()> {
+async fn sheprd_approves_guest_prompts_instead_of_duet() -> anyhow::Result<()> {
     let (route, mut asked, mut reported, commands) = sheprd_route(None)?;
     let ask = Decision::AskSupervisor;
     route.run(1, ask, Some(alex()), prompt("add a test")).await;
     assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
-    assert!(asked.try_recv().is_err(), "tma's supervisor was asked too");
+    assert!(asked.try_recv().is_err(), "duet's supervisor was asked too");
     assert!(matches!(
         commands.try_recv(),
         Ok(sheprd_chat_protocol::Command::GuestPrompt { .. })
@@ -150,14 +150,14 @@ async fn kicked_guests_prompts_never_reach_sheprd() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn older_sheprd_falls_back_to_tma_approval() -> anyhow::Result<()> {
+async fn older_sheprd_falls_back_to_duet_approval() -> anyhow::Result<()> {
     use sheprd_chat_protocol::Rejection;
     let (route, mut asked, mut reported, _commands) = sheprd_route(Some(Rejection::Unsupported))?;
     let run = tokio::spawn(route.run(1, Decision::AskSupervisor, Some(alex()), prompt("hi")));
     let question = asked
         .recv()
         .await
-        .context("tma's supervisor was not asked")?;
+        .context("duet's supervisor was not asked")?;
     assert_eq!(
         question.text,
         "guest Alex (codex, g1) wants to send prompt \"hi\""
@@ -266,7 +266,7 @@ async fn auto_asks_for_flagged_prompts_and_marks_them() -> anyhow::Result<()> {
     assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
     let delivered = inbox.take();
     assert_eq!(delivered.len(), 1, "a yes still delivers it");
-    assert!(delivered[0].starts_with("<tma-guest-prompt from=\"guest Alex (codex, g1)\">"));
+    assert!(delivered[0].starts_with("<duet-guest-prompt from=\"guest Alex (codex, g1)\">"));
     Ok(())
 }
 
@@ -344,7 +344,7 @@ async fn a_surface_that_cannot_show_asks_even_in_auto() {
             .unwrap_or_default();
         assert_eq!(
             asked,
-            vec!["guest Alex (codex, g1) via tma asks: run the tests".to_owned()]
+            vec!["guest Alex (codex, g1) via duet asks: run the tests".to_owned()]
         );
     }
 }
@@ -468,7 +468,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
 async fn guests_notes_and_the_persons_reach_surfaces_marked_apart() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    tokio::spawn(tma_relay::serve(listener, tma_relay::Config::default()));
+    tokio::spawn(duet_relay::serve(listener, duet_relay::Config::default()));
     let via = Via::Relay {
         url: format!("http://{addr}"),
         host_page: false,
@@ -644,7 +644,7 @@ pub(super) async fn fake_relay_recording(
     let code = from_host(&mut socket).await?;
     anyhow::ensure!(
         code == HostMessage::SetCode {
-            code: tma_protocol::code::CodeAccess::Off
+            code: duet_protocol::code::CodeAccess::Off
         },
         "{code:?}"
     );
@@ -769,9 +769,9 @@ async fn review_notes_reach_surfaces_as_guests_notes() -> anyhow::Result<()> {
         Ledger::new(Cap::default()),
     ));
     let review = RelayMessage::Review {
-        review: tma_protocol::review::Review {
+        review: duet_protocol::review::Review {
             summary: "the test is flaky".into(),
-            severity: tma_protocol::review::Severity::Warn,
+            severity: duet_protocol::review::Severity::Warn,
             refs: Vec::new(),
         },
         guest: Some(Guest {

@@ -1,6 +1,6 @@
 [package]
-name                   = "tma-relay"
-description            = "Relay that serves shared tma sessions to guests over MCP"
+name                   = "duet-relay"
+description            = "Relay that serves shared duet sessions to guests over MCP"
 edition.workspace      = true
 license.workspace      = true
 rust-version.workspace = true
@@ -18,7 +18,7 @@ serde        = { workspace = true }
 serde_json   = { workspace = true }
 sha2         = { workspace = true }
 thiserror    = { workspace = true }
-tma-protocol = { workspace = true }
+duet-protocol = { workspace = true }
 tokio        = { workspace = true }
 tracing      = { workspace = true }
 vt100        = { workspace = true }

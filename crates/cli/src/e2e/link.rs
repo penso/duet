@@ -1,7 +1,7 @@
 //! The join link of an end-to-end encrypted share:
 //!
 //! ```text
-//! tma+sheprd://join/<route>/<fingerprint>?relay=<endpoint>&relay=…#<secret>
+//! duet+sheprd://join/<route>/<fingerprint>?relay=<endpoint>&relay=…#<secret>
 //! ```
 //!
 //! - `route`: where the host listens on every relay (43 base64url
@@ -17,7 +17,7 @@ use std::fmt;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sheprd_relay::{Endpoint, RouteId};
 
-const PREFIX: &str = "tma+sheprd://join/";
+const PREFIX: &str = "duet+sheprd://join/";
 /// The most relays one link names.
 pub(crate) const MAX_RELAYS: usize = 8;
 
@@ -49,10 +49,10 @@ pub(crate) struct Invite {
     pub(crate) secret: Secret,
 }
 
-/// Why a link is not a `tma+sheprd://` link.
+/// Why a link is not a `duet+sheprd://` link.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum LinkError {
-    #[error("not a tma+sheprd:// link")]
+    #[error("not a duet+sheprd:// link")]
     Scheme,
     #[error("the link is missing a part or has one too many")]
     Shape,
@@ -164,7 +164,7 @@ mod tests {
     fn links_round_trip() -> anyhow::Result<()> {
         let invite = invite()?;
         let text = invite.to_string();
-        assert!(text.starts_with("tma+sheprd://join/"), "{text}");
+        assert!(text.starts_with("duet+sheprd://join/"), "{text}");
         assert!(!text.contains(' '), "{text}");
         assert_eq!(Invite::parse(&text)?, invite);
         Ok(())

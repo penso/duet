@@ -1,4 +1,4 @@
-//! Relay that serves shared tma sessions to guests.
+//! Relay that serves shared duet sessions to guests.
 //!
 //! Hosts connect on the `/host` WebSocket and stream their terminal. Guests
 //! reach each session through its own MCP endpoint, which exists only while
@@ -32,7 +32,7 @@ use axum::{
     middleware,
     routing::{delete, get, post},
 };
-use tma_protocol::wire::HOST_PATH;
+use duet_protocol::wire::HOST_PATH;
 use tokio::net::TcpListener;
 
 pub use limits::Limits;
@@ -43,7 +43,7 @@ pub use web::viewer_assets;
 /// How a relay runs.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
-    /// Base URL guests reach the relay at, such as `https://tma.example`.
+    /// Base URL guests reach the relay at, such as `https://duet.example`.
     /// Without it, invite pages build links from the request's `Host`.
     pub public_url: Option<String>,
     /// A header a trusted reverse proxy sets to the client's address, such

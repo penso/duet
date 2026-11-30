@@ -4,7 +4,7 @@
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 /// Longest message either side accepts.
-pub(crate) const MAX_LINE: usize = tma_protocol::wire::MAX_FRAME_BYTES;
+pub(crate) const MAX_LINE: usize = duet_protocol::wire::MAX_FRAME_BYTES;
 
 /// The next line, without its newline; `None` at the end of the stream.
 /// A line over [`MAX_LINE`] is an error: the stream cannot be trusted to

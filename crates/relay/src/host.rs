@@ -9,7 +9,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use tma_protocol::wire::{HostMessage, MAX_FRAME_BYTES, RelayMessage, host_path, join_path};
+use duet_protocol::wire::{HostMessage, MAX_FRAME_BYTES, RelayMessage, host_path, join_path};
 use tokio::sync::mpsc;
 use tracing::debug;
 

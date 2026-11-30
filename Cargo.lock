@@ -1118,6 +1118,76 @@ dependencies = [
 ]
 
 [[package]]
+name = "duet"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "crossterm",
+ "duet-protocol",
+ "duet-relay",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "p256 0.14.0",
+ "portable-pty",
+ "quinn",
+ "regex",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "sheprd-chat-protocol",
+ "sheprd-relay",
+ "sheprd-tunnel",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+ "url",
+ "vt100",
+]
+
+[[package]]
+name = "duet-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "duet-relay"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "duet-protocol",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "vt100",
+]
+
+[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3934,76 +4004,6 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
-
-[[package]]
-name = "tma"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "anyhow",
- "axum",
- "base64 0.23.1",
- "clap",
- "crossterm",
- "futures-util",
- "getrandom 0.4.3",
- "hex",
- "p256 0.14.0",
- "portable-pty",
- "quinn",
- "regex",
- "reqwest",
- "rustix",
- "rustls",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "sheprd-chat-protocol",
- "sheprd-relay",
- "sheprd-tunnel",
- "thiserror 2.0.21",
- "tma-protocol",
- "tma-relay",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "toml",
- "tracing",
- "tracing-subscriber",
- "ureq",
- "url",
- "vt100",
-]
-
-[[package]]
-name = "tma-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tma-relay"
-version = "0.1.0"
-dependencies = [
- "axum",
- "futures-util",
- "getrandom 0.4.3",
- "hex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "thiserror 2.0.21",
- "tma-protocol",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "vt100",
-]
 
 [[package]]
 name = "tokio"

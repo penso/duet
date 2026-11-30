@@ -1,6 +1,6 @@
-//! Records the git commit `tma --version` reports.
+//! Records the git commit `duet --version` reports.
 //!
-//! Release builds can set `TMA_GIT_COMMIT` instead; builds outside a git
+//! Release builds can set `DUET_GIT_COMMIT` instead; builds outside a git
 //! checkout (a crates.io tarball) report `unknown`.
 
 use std::process::Command;
@@ -25,17 +25,17 @@ fn watch(name: &str) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=TMA_GIT_COMMIT");
+    println!("cargo:rerun-if-env-changed=DUET_GIT_COMMIT");
     // Rebuild when HEAD moves: a checkout or a new commit on the branch.
     watch("HEAD");
     watch("packed-refs");
     if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) {
         watch(&reference);
     }
-    let commit = std::env::var("TMA_GIT_COMMIT")
+    let commit = std::env::var("DUET_GIT_COMMIT")
         .ok()
         .filter(|commit| !commit.is_empty())
         .or_else(|| git(&["rev-parse", "--short=12", "HEAD"]))
         .unwrap_or_else(|| "unknown".to_owned());
-    println!("cargo:rustc-env=TMA_GIT_COMMIT={commit}");
+    println!("cargo:rustc-env=DUET_GIT_COMMIT={commit}");
 }

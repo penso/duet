@@ -1,7 +1,7 @@
 //! The host's side of guests' usage: reporting it to the relay and the
 //! supervisor, and refusing a guest past its cap (see `crate::usage`).
 
-use tma_protocol::{
+use duet_protocol::{
     guest::Guest,
     usage::GuestUsage,
     wire::{HostMessage, Outcome},
@@ -28,7 +28,7 @@ impl Link {
             // Through `note`, so a recording keeps them too.
             if change.lost {
                 let note = format!(
-                    "tma could not find the turn of a prompt from {}: what its prompts spend is \
+                    "duet could not find the turn of a prompt from {}: what its prompts spend is \
                      unknown from now on, and a cap refuses it",
                     change.who
                 );

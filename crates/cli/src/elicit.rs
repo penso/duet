@@ -1,5 +1,5 @@
 //! The harness's own dialog as a surface: MCP `elicitation/create` asks the
-//! person in the client that runs `tma mcp` (Claude Code, Codex, ...), and
+//! person in the client that runs `duet mcp` (Claude Code, Codex, ...), and
 //! `notifications/message` carries notes.
 //!
 //! Log notifications may only be logged by a client, so this surface asks
@@ -21,12 +21,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use duet_protocol::visibility::Reach;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tma_protocol::visibility::Reach;
 
 use crate::{
-    catalog::TmaCommand,
+    catalog::DuetCommand,
     host::Answer,
     mcp_peer::{Peer, PeerError},
     surface::{Asked, Request, Surface},
@@ -49,7 +49,7 @@ const ALLOW: &str = "allow";
 
 /// Claude Code draws each line of the message on one row and cuts what does
 /// not fit with an ellipsis, so the message is wrapped first: to the width
-/// of the terminal `tma mcp` shares with its harness, less the dialog's
+/// of the terminal `duet mcp` shares with its harness, less the dialog's
 /// indent, else to a width that fits most terminals.
 const MARGIN: u16 = 6;
 const FALLBACK_WIDTH: usize = 60;
@@ -57,7 +57,7 @@ const MIN_WIDTH: usize = 20;
 const MAX_WIDTH: usize = 100;
 /// Rows of the message Claude Code shows before it folds the rest into
 /// "… (+N more lines)". A question that needs more is not asked here: the
-/// next surface that can ask takes it (a `tma approve` pane), else it is
+/// next surface that can ask takes it (a `duet approve` pane), else it is
 /// refused.
 const MAX_LINES: usize = 4;
 
@@ -127,7 +127,7 @@ impl Surface for Elicitation {
         if self.peer.logs_notices() {
             self.peer.notify(
                 "notifications/message",
-                json!({ "level": "notice", "logger": "tma", "data": text }),
+                json!({ "level": "notice", "logger": "duet", "data": text }),
             );
         }
     }
@@ -169,7 +169,7 @@ async fn asking(
             return answer(reply);
         }
     }
-    tracing::debug!("the client answers tma's questions by itself; not asking it again");
+    tracing::debug!("the client answers duet's questions by itself; not asking it again");
     automatic.store(true, Ordering::Relaxed);
     Answer::Unavailable
 }
@@ -222,7 +222,7 @@ impl Elicitation {
 
 /// What a yes does: the field's title and description, naming the inbox
 /// command as the person types it in their harness.
-fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, String) {
+fn after(request: &Request, inbox: bool, command: DuetCommand) -> (&'static str, String) {
     const FROM: &str = "From a guest of your shared session, not from you.";
     match request {
         Request::Mode(_) => ("Give the guest this mode", FROM.into()),
@@ -238,7 +238,7 @@ fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, 
                 .into(),
         ),
         Request::Input(_) if inbox => (
-            "Put it in tma's inbox",
+            "Put it in duet's inbox",
             format!(
                 "From a guest, not from you. It waits there until your agent reads it ({}).",
                 command.with("inbox")
@@ -255,7 +255,7 @@ fn after(request: &Request, inbox: bool, command: TmaCommand) -> (&'static str, 
 }
 
 /// The terminal's width less the margin: `COLUMNS` when set (so a run
-/// without a terminal can say its width), else the terminal `tma mcp`
+/// without a terminal can say its width), else the terminal `duet mcp`
 /// shares with its harness, else [`FALLBACK_WIDTH`].
 fn line_width() -> usize {
     std::env::var("COLUMNS")
@@ -337,7 +337,7 @@ fn answer(reply: Result<Value, PeerError>) -> Answer {
 
 #[cfg(test)]
 mod tests {
-    use tma_protocol::{Input, Mode};
+    use duet_protocol::{Input, Mode};
 
     use super::*;
     use crate::mcp_peer::{
@@ -403,26 +403,26 @@ mod tests {
         assert_eq!(answer, Answer::Once);
         assert_eq!(
             request["params"]["message"],
-            "guest Bob (codex, g2) via tma asks: hi"
+            "guest Bob (codex, g2) via duet asks: hi"
         );
         let inbox = field(&request);
         assert!(
-            inbox.contains("tma's inbox") && inbox.contains("/tma inbox"),
+            inbox.contains("duet's inbox") && inbox.contains("/duet inbox"),
             "{inbox}"
         );
         assert!(!inbox.contains("Let it through"), "{inbox}");
 
-        // In Codex the command is a skill, `$tma`.
+        // In Codex the command is a skill, `$duet`.
         let (surface, client) = inbox_elicitation(true, Duration::from_secs(5), true);
         surface.peer.set_client(Client {
             elicitation_form: true,
-            command: TmaCommand::Skill,
+            command: DuetCommand::Skill,
             ..Client::default()
         });
         let (_, request) = ask_on(surface, client, &bob_asks("hi"), yes.clone()).await?;
         let inbox = field(&request);
-        assert!(inbox.contains("($tma inbox)"), "{inbox}");
-        assert!(!inbox.contains("/tma"), "{inbox}");
+        assert!(inbox.contains("($duet inbox)"), "{inbox}");
+        assert!(!inbox.contains("/duet"), "{inbox}");
 
         let (surface, client) = inbox_elicitation(true, Duration::from_secs(5), true);
         let mode = Asked {
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn long_lines_wrap_and_lose_nothing_but_the_break_spaces() {
-        let text = "guest Bob via tma asks: look at the relay test, then rm -rf build\n\nAccept?";
+        let text = "guest Bob via duet asks: look at the relay test, then rm -rf build\n\nAccept?";
         let wrapped = wrap(text, 20);
         assert!(wrapped.lines().all(|line| line.len() <= 20), "{wrapped}");
         assert_eq!(
@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(request["method"], "elicitation/create");
         let message = request["params"]["message"].as_str().unwrap_or_default();
         assert!(
-            message.starts_with("guest Bob (codex, g2) via tma asks: run the tests"),
+            message.starts_with("guest Bob (codex, g2) via duet asks: run the tests"),
             "{message}"
         );
         Ok(())
@@ -639,7 +639,7 @@ mod tests {
         };
         assert_eq!(
             mode.message().as_deref(),
-            Some("guest Bob (codex, g2) via tma asks for mode auto")
+            Some("guest Bob (codex, g2) via duet asks for mode auto")
         );
         Ok(())
     }

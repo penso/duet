@@ -20,12 +20,12 @@ use std::{
 
 use budget::Usage;
 pub(crate) use budget::{Budget, Over};
-pub(crate) use rules::{Rules, RulesSpec};
-use tma_protocol::{
+use duet_protocol::{
     Input, Mode,
     guest::Guest,
     wire::{Budget as Kind, Refusal},
 };
+pub(crate) use rules::{Rules, RulesSpec};
 
 /// Whose count a request from a relay without guest ids goes to: all
 /// such requests share one.
@@ -295,7 +295,7 @@ fn left(duration: Duration) -> String {
 /// of 10 prompts".
 pub(crate) fn describe_refusal(refusal: &Refusal) -> String {
     match refusal {
-        Refusal::Rule { rule } => format!("rule {}", tma_protocol::guest::clean_name(rule)),
+        Refusal::Rule { rule } => format!("rule {}", duet_protocol::guest::clean_name(rule)),
         Refusal::Budget { budget, limit } => {
             let what = match budget {
                 Kind::Prompts => "prompts",
@@ -316,7 +316,7 @@ mod tests {
             id: id.into(),
             name: "Alex".into(),
             client: "codex".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         }
     }
 

@@ -1,4 +1,4 @@
-// tma replay controls, beside the relay's viewer script (tma.js), which
+// duet replay controls, beside the relay's viewer script (duet.js), which
 // draws the states this server streams at <page>/events. Recorded text
 // only ever reaches the page through textContent.
 'use strict';
@@ -39,7 +39,7 @@
       playing = Boolean(status.playing);
       show();
     } catch (error) {
-      // The replay stopped; tma.js says so.
+      // The replay stopped; duet.js says so.
     }
   }
 
@@ -48,7 +48,7 @@
   async function start() {
     const info = await (await fetch(`${base}/info`, { cache: 'no-store' })).json();
     duration = Number(info.duration) || 0;
-    document.title = `tma replay: ${info.title}`;
+    document.title = `duet replay: ${info.title}`;
     $('title').textContent = info.title;
     $('seek').max = String(duration);
     for (const event of info.events) {

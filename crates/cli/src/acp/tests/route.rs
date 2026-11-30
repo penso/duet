@@ -1,10 +1,10 @@
 //! A guest request as the host takes it from the relay (`host::take_input`,
-//! the production `Route::spawn`), through `tma acp`'s surfaces: the
+//! the production `Route::spawn`), through `duet acp`'s surfaces: the
 //! client's dialog and, from #17, the host page asked alongside it.
 
 use std::{sync::Arc, time::Duration};
 
-use tma_protocol::{Decision, Input, wire::HostMessage};
+use duet_protocol::{Decision, Input, wire::HostMessage};
 use tokio::sync::mpsc;
 
 use serde_json::json;
@@ -26,7 +26,7 @@ fn prompt_input(text: &str) -> Input {
 
 async fn outcome(
     events: &mut mpsc::Receiver<Event>,
-) -> anyhow::Result<tma_protocol::wire::Outcome> {
+) -> anyhow::Result<duet_protocol::wire::Outcome> {
     loop {
         match tokio::time::timeout(WAIT, events.recv()).await? {
             Some(Event::Done { outcome, .. }) => return Ok(outcome),
@@ -57,7 +57,7 @@ async fn the_hosts_route_asks_in_the_session_its_request_arrived_in() -> anyhow:
     // scope: outside it, a guest's input is not asked about at all.
     let request = question(&mut rig.client).await?;
     assert_eq!(request["params"]["sessionId"], "s1");
-    rig.client.send(&pick(&request, "tma-allow")).await?;
+    rig.client.send(&pick(&request, "duet-allow")).await?;
     let card = rig.client.next().await?;
     assert_eq!(card["params"]["update"]["status"], "completed");
     rig.client.next().await?; // the framed turn, shown
@@ -69,7 +69,7 @@ async fn the_hosts_route_asks_in_the_session_its_request_arrived_in() -> anyhow:
     );
     assert_eq!(
         outcome(&mut reported).await?,
-        tma_protocol::wire::Outcome::Done
+        duet_protocol::wire::Outcome::Done
     );
     Ok(())
 }
@@ -108,7 +108,7 @@ async fn the_host_page_answering_first_withdraws_the_clients_card() -> anyhow::R
     };
     tokio::time::sleep(ARM).await;
     page.answered(id, true);
-    // The client's card says its answer no longer counts, and tma stops
+    // The client's card says its answer no longer counts, and duet stops
     // waiting for it. The framed turn shows too, in either order.
     let shown = [rig.client.next().await?, rig.client.next().await?];
     let card = shown
@@ -126,10 +126,10 @@ async fn the_host_page_answering_first_withdraws_the_clients_card() -> anyhow::R
     assert_eq!(rig.agent.next().await?["params"]["sessionId"], "s1");
     assert_eq!(
         outcome(&mut reported).await?,
-        tma_protocol::wire::Outcome::Done
+        duet_protocol::wire::Outcome::Done
     );
     // A late click on the withdrawn card does nothing.
-    rig.client.send(&pick(&request, "tma-allow")).await?;
+    rig.client.send(&pick(&request, "duet-allow")).await?;
     assert!(rig.client.quiet().await && rig.agent.quiet().await);
     Ok(())
 }
@@ -152,7 +152,7 @@ async fn a_request_bound_to_a_session_left_since_is_not_current() -> anyhow::Res
 }
 
 #[tokio::test]
-async fn the_host_page_link_is_shown_in_tma_as_text() -> anyhow::Result<()> {
+async fn the_host_page_link_is_shown_in_duet_as_text() -> anyhow::Result<()> {
     let mut rig = with_session().await?;
     let (events, _events) = mpsc::channel(1);
     rig.proxy.set_share(Share::Open {
@@ -162,10 +162,10 @@ async fn the_host_page_link_is_shown_in_tma_as_text() -> anyhow::Result<()> {
         host_link: Some("http://r.example/h/s/secret\n~~~\n![](http://evil.example/x)".into()),
         rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
-        ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
+        ledger: crate::usage::Ledger::new(duet_protocol::usage::Cap::default()),
         room: crate::room::Room::default(),
     });
-    let said = tma_says(&mut rig, 3).await?;
+    let said = duet_says(&mut rig, 3).await?;
     assert!(said.contains("Your private host page"), "{said}");
     assert!(fenced(&said, "http://r.example/h/s/secret"), "{said}");
     assert!(said.contains("\\n~~~\\n![](http://evil"), "{said}");
@@ -206,7 +206,7 @@ async fn a_request_whose_session_was_left_is_never_put_to_the_page() -> anyhow::
     let got = outcome(&mut reported).await?;
     let asked_on_page = std::iter::from_fn(|| on_page.try_recv().ok())
         .any(|m| matches!(m, HostMessage::PageAsk { .. }));
-    assert_eq!(got, tma_protocol::wire::Outcome::Failed);
+    assert_eq!(got, duet_protocol::wire::Outcome::Failed);
     assert!(
         !asked_on_page,
         "asked about a request bound to a session left"
@@ -224,20 +224,20 @@ async fn guest_input_outside_a_route_is_never_asked_about() -> anyhow::Result<()
     Ok(())
 }
 
-/// An ACP agent reports no usage tma reads: `/tma` says guests' prompts
+/// An ACP agent reports no usage duet reads: `/duet` says guests' prompts
 /// are counted and their tokens and cost unknown, never zero.
 #[tokio::test]
-async fn tma_says_acp_usage_is_unknown() -> anyhow::Result<()> {
+async fn duet_says_acp_usage_is_unknown() -> anyhow::Result<()> {
     let mut rig = with_session().await?;
     let (events, _events) = mpsc::channel(1);
-    let ledger = crate::usage::Ledger::new(tma_protocol::usage::Cap::default());
-    let alex = tma_protocol::guest::Guest {
+    let ledger = crate::usage::Ledger::new(duet_protocol::usage::Cap::default());
+    let alex = duet_protocol::guest::Guest {
         id: "g1".into(),
         name: "Alex".into(),
         client: "codex".into(),
-        role: tma_protocol::guest::Role::Guest,
+        role: duet_protocol::guest::Role::Guest,
     };
-    let prompt = tma_protocol::Input::Prompt { text: "hi".into() };
+    let prompt = duet_protocol::Input::Prompt { text: "hi".into() };
     let sink = Sink::Acp(Target::new(rig.proxy.clone()));
     let written = sink.written(&prompt, "guest Alex (codex, g1)");
     assert!(
@@ -255,7 +255,7 @@ async fn tma_says_acp_usage_is_unknown() -> anyhow::Result<()> {
         room: crate::room::Room::default(),
         rights: crate::rights::Rights::new(Mode::ReadOnly),
     });
-    let said = tma_says(&mut rig, 3).await?;
+    let said = duet_says(&mut rig, 3).await?;
     assert!(said.contains("tokens and cost are unknown"), "{said}");
     let usage = ledger.budget(Some(&alex)).1;
     assert_eq!(
@@ -265,12 +265,12 @@ async fn tma_says_acp_usage_is_unknown() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `/tma room` in the ACP client: the person reads the room, guests' words
+/// `/duet room` in the ACP client: the person reads the room, guests' words
 /// fenced, escaped, and flagged, and posts, mutes, and closes it through the
 /// same host tools as `share_room_*`. Nothing reaches the agent.
 #[tokio::test]
 async fn the_person_reads_and_runs_the_room_from_the_client() -> anyhow::Result<()> {
-    use tma_protocol::{
+    use duet_protocol::{
         guest::{Guest, GuestStatus, Role},
         room::{Author, RoomMessage},
     };
@@ -285,7 +285,7 @@ async fn the_person_reads_and_runs_the_room_from_the_client() -> anyhow::Result<
         rights: crate::rights::Rights::new(Mode::ReadOnly),
         events,
         room: room.clone(),
-        ledger: crate::usage::Ledger::new(tma_protocol::usage::Cap::default()),
+        ledger: crate::usage::Ledger::new(duet_protocol::usage::Cap::default()),
     });
     let bob = Guest {
         id: "g2".into(),

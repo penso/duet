@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use tma_protocol::{
+use duet_protocol::{
     guest::{Guest, GuestStatus},
     wire::Outcome,
 };
@@ -61,17 +61,17 @@ pub(crate) fn who(guest: Option<&Guest>) -> String {
 }
 
 /// The name Sheprd shows for a guest: its name and id, so two guests who
-/// pick the same name stay apart ("Alex (g2) via tma").
+/// pick the same name stay apart ("Alex (g2) via duet").
 fn sheprd_name(guest: Option<&Guest>) -> String {
     match guest.map(Guest::cleaned) {
         Some(guest) => format!("{} ({})", guest.name, guest.id),
-        None => tma_protocol::guest::UNNAMED.into(),
+        None => duet_protocol::guest::UNNAMED.into(),
     }
 }
 
 /// Relay a guest prompt to a Sheprd chat, which asks the person itself.
 /// `None` when the chat is too old for guest prompts, so the caller falls
-/// back to tma's own approval.
+/// back to duet's own approval.
 pub(crate) async fn to_sheprd(
     chat: &SheprdChat,
     guest: Option<&Guest>,
@@ -98,7 +98,7 @@ pub(crate) async fn list(events: &mpsc::Sender<Event>) -> Result<Vec<GuestStatus
     match tokio::time::timeout(LIST_TIMEOUT, rx).await {
         Ok(Ok(guests)) => Ok(guests.iter().map(cleaned).collect()),
         _ => {
-            Err("The relay did not list its guests; it may be older than tma's guest list.".into())
+            Err("The relay did not list its guests; it may be older than duet's guest list.".into())
         },
     }
 }
@@ -216,7 +216,7 @@ pub(crate) async fn applied(events: &mpsc::Sender<Event>) -> Result<(), String> 
 
 #[cfg(test)]
 mod tests {
-    use tma_protocol::guest::Role;
+    use duet_protocol::guest::Role;
 
     use super::*;
 
@@ -262,7 +262,7 @@ mod tests {
     fn sheprd_names_keep_guests_apart() {
         let alex = status("g2", "Alex").guest;
         assert_eq!(sheprd_name(Some(&alex)), "Alex (g2)");
-        assert!(sheprd_chat_protocol::Guest::new(sheprd_name(Some(&alex)), "tma").is_valid());
+        assert!(sheprd_chat_protocol::Guest::new(sheprd_name(Some(&alex)), "duet").is_valid());
         assert_eq!(sheprd_name(None), "guest");
     }
 
@@ -296,7 +296,7 @@ mod tests {
         assert!(text.contains("not verified"), "{text}");
         assert!(text.contains("- Alex (codex, id g1): joined 1m ago, last seen 4s ago"));
         assert_eq!(describe_list(&[]), "No guests are connected.");
-        let ledger = Ledger::new(tma_protocol::usage::Cap::default());
+        let ledger = Ledger::new(duet_protocol::usage::Cap::default());
         ledger.delivered(
             Some(&status("g1", "Alex").guest),
             "hi",

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tma_protocol::{Input, Key, wire::Delivery};
+use duet_protocol::{Input, Key, wire::Delivery};
 
 use crate::{
     acp::Target, channel::Channel, client_source::ClientPrompts, framing, inbox::Inbox,
@@ -15,20 +15,20 @@ const SUBMIT_DELAY: Duration = Duration::from_millis(80);
 
 #[derive(Clone)]
 pub(crate) enum Sink {
-    /// Bytes for the PTY writer thread of `tma share`.
+    /// Bytes for the PTY writer thread of `duet share`.
     Pty(std::sync::mpsc::Sender<Vec<u8>>),
-    /// A tmux or Herdr pane, for `tma mcp`.
+    /// A tmux or Herdr pane, for `duet mcp`.
     Pane(Pane),
-    /// The Sheprd chat `tma mcp` serves: prompts only.
+    /// The Sheprd chat `duet mcp` serves: prompts only.
     Sheprd(SheprdChat),
-    /// A Claude Code session listening to tma's channel: prompts only.
+    /// A Claude Code session listening to duet's channel: prompts only.
     Channel(Channel),
     /// An opencode session, through its server: prompts only.
     Opencode(Opencode),
-    /// A harness that feeds tma its conversation (the pi extension), over
+    /// A harness that feeds duet its conversation (the pi extension), over
     /// the MCP connection: prompts only.
     Client(ClientPrompts),
-    /// An ACP agent behind `tma acp`, as turns of the session shared when
+    /// An ACP agent behind `duet acp`, as turns of the session shared when
     /// the guest asked: prompts only.
     Acp(Target),
     /// Approved messages the agent reads itself, for harnesses that cannot
@@ -108,7 +108,7 @@ impl Sink {
             Self::Sheprd(_) | Self::Channel(_) | Self::Opencode(_) | Self::Client(_) => {
                 Form::Framed
             },
-            // An ACP agent reports no usage tma reads: its prompts are
+            // An ACP agent reports no usage duet reads: its prompts are
             // counted, their turns are not looked for.
             Self::Acp(_) | Self::Inbox(_) => Form::Untracked,
         }
@@ -134,9 +134,9 @@ impl Sink {
             Self::Pty(_) => "typed into the terminal",
             Self::Pane(_) => "typed into this pane",
             Self::Sheprd(_) => "sent to this Sheprd chat as prompts",
-            Self::Channel(_) => "pushed into this Claude Code session as tma channel messages",
+            Self::Channel(_) => "pushed into this Claude Code session as duet channel messages",
             Self::Opencode(_) => "queued into this opencode session as prompts",
-            Self::Client(_) => "queued into this session as prompts by its tma extension",
+            Self::Client(_) => "queued into this session as prompts by its duet extension",
             Self::Acp(_) => "sent to the ACP agent as prompts of the shared session",
             Self::Inbox(_) => {
                 "kept in share_inbox once the user approves it, until you read it (share_wait \

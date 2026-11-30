@@ -1,4 +1,4 @@
-//! opencode's own dialog as a surface: tma asks the person with a form in
+//! opencode's own dialog as a surface: duet asks the person with a form in
 //! the shared opencode session, through opencode's local server
 //! (`POST /api/session/<id>/form`). The TUI shows it in place of the prompt
 //! box: the question, then "Let it through to your agent?" with No selected,
@@ -23,9 +23,9 @@
 
 use std::time::Duration;
 
+use duet_protocol::visibility::Reach;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tma_protocol::visibility::Reach;
 
 use super::Opencode;
 use crate::{
@@ -130,7 +130,7 @@ fn field(request: &Request) -> &'static str {
 fn form(message: &str, field: &str) -> Value {
     json!({
         "title": message,
-        "metadata": { "source": "tma" },
+        "metadata": { "source": "duet" },
         "fields": [{
             "key": ALLOW,
             "type": "boolean",
@@ -195,7 +195,7 @@ mod tests {
         http::StatusCode,
         routing::{get, post},
     };
-    use tma_protocol::{Input, Mode};
+    use duet_protocol::{Input, Mode};
 
     use super::*;
 
@@ -240,7 +240,7 @@ mod tests {
         let form = form(&message, field(&bob_asks("x").request));
         assert_eq!(
             form["title"],
-            "guest Bob (codex, g2) via tma asks: run the tests\\n"
+            "guest Bob (codex, g2) via duet asks: run the tests\\n"
         );
         assert_eq!(form["fields"][0]["key"], ALLOW);
         assert_eq!(form["fields"][0]["type"], "boolean");
@@ -316,7 +316,7 @@ mod tests {
         let created = fake.created.lock().map(|c| c.clone()).unwrap_or_default();
         assert_eq!(
             created[0]["title"],
-            "guest Bob (codex, g2) via tma asks: run the tests"
+            "guest Bob (codex, g2) via duet asks: run the tests"
         );
         // Mode requests are asked the same way.
         let mode = Asked {
@@ -363,7 +363,9 @@ mod tests {
     /// guest read, it sends nothing to the agent.
     #[test]
     fn a_code_question_asks_about_reading_the_code() {
-        let code = field(&Request::Code { repo: "tma".into() });
+        let code = field(&Request::Code {
+            repo: "duet".into(),
+        });
         assert!(code.starts_with("Let this guest read the code"), "{code}");
         assert_ne!(code, field(&bob_asks("x").request));
     }

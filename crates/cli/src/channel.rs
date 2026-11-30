@@ -2,16 +2,16 @@
 //! capability can push `notifications/claude/channel` events into the
 //! session as messages. It is a research preview (Claude Code 2.1.80 and
 //! later) and Claude Code only listens when started with
-//! `--dangerously-load-development-channels server:tma` (or `--channels`
+//! `--dangerously-load-development-channels server:duet` (or `--channels`
 //! with an allowed entry). Events are not acknowledged and are dropped
-//! silently otherwise, so tma only uses a channel when the parent's own
+//! silently otherwise, so duet only uses a channel when the parent's own
 //! command line enables it, and keeps the inbox for everything else.
 
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-/// The name `tma install` registers the server under.
-pub(crate) const SERVER_NAME: &str = "tma";
+/// The name `duet install` registers the server under.
+pub(crate) const SERVER_NAME: &str = "duet";
 
 /// The first Claude Code version with channels.
 const MIN_VERSION: (u32, u32, u32) = (2, 1, 80);
@@ -35,7 +35,7 @@ impl Channel {
             "method": METHOD,
             "params": {
                 "content": text,
-                "meta": { "sender": "tma_guest" },
+                "meta": { "sender": "duet_guest" },
             },
         });
         self.0
@@ -94,21 +94,21 @@ mod tests {
 
     #[test]
     fn only_a_parent_that_loads_this_channel_enables_it() {
-        let on = "claude --dangerously-load-development-channels server:tma";
+        let on = "claude --dangerously-load-development-channels server:duet";
         assert!(enabled(&args(on), Some("2.1.318")));
         assert!(enabled(
-            &args("claude --channels server:other server:tma --model opus"),
+            &args("claude --channels server:other server:duet --model opus"),
             Some("2.1.80")
         ));
         assert!(enabled(
-            &args("claude --channels=server:tma"),
+            &args("claude --channels=server:duet"),
             Some("3.0.0")
         ));
         assert!(!enabled(&args(on), Some("2.1.79")));
         assert!(!enabled(&args(on), None));
-        assert!(!enabled(&args("claude server:tma"), Some("2.1.318")));
+        assert!(!enabled(&args("claude server:duet"), Some("2.1.318")));
         assert!(!enabled(
-            &args("claude --channels server:tmax --model server:tma"),
+            &args("claude --channels server:duetx --model server:duet"),
             Some("2.1.318")
         ));
     }

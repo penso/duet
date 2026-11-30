@@ -24,7 +24,7 @@ use crate::join::{Target, channel::Channel};
 pub(crate) const MAX_OUTPUT: usize = 32 * 1024;
 
 /// The only variables a specialist started here gets from the host's
-/// environment, besides its own `TMA_SPECIALIST_*`: what a program needs
+/// environment, besides its own `DUET_SPECIALIST_*`: what a program needs
 /// to run as the person, and the credentials of the model providers an
 /// agent CLI uses. Everything else, such as the host's terminal and chat
 /// sockets and their tokens (`TMUX`, `HERDR_*`, `ZELLIJ*`, `SHEPRD_*`,
@@ -169,9 +169,9 @@ pub(crate) enum Ended {
 /// Start `command` in a new private directory, give it `briefing` on
 /// stdin, and take its output (or a note on the share) as the answer.
 /// `{mcp_config}` in its arguments becomes an MCP config file that reaches
-/// the share through `tma join --mcp`. The link itself is never put in a
+/// the share through `duet join --mcp`. The link itself is never put in a
 /// command line, where other users of this machine could read it: it is in
-/// `TMA_SPECIALIST_LINK`, and in the config's `env`.
+/// `DUET_SPECIALIST_LINK`, and in the config's `env`.
 pub(crate) async fn command(
     command: &[String],
     briefing: &str,
@@ -212,8 +212,8 @@ async fn run_command(
         .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(passed)))
         .args(rest)
         .current_dir(dir)
-        .env("TMA_SPECIALIST_LINK", link)
-        .env("TMA_SPECIALIST_MCP_CONFIG", config.as_os_str())
+        .env("DUET_SPECIALIST_LINK", link)
+        .env("DUET_SPECIALIST_MCP_CONFIG", config.as_os_str())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -298,19 +298,19 @@ async fn read_bounded(pipe: &mut (impl tokio::io::AsyncRead + Unpin)) -> (Vec<u8
     }
 }
 
-/// `{"mcpServers": {"tma": …}}`: the share's guest tools through this
-/// binary's `tma join --mcp`, the link in its environment
-/// (`TMA_JOIN_LINK`), readable by its owner only.
+/// `{"mcpServers": {"duet": …}}`: the share's guest tools through this
+/// binary's `duet join --mcp`, the link in its environment
+/// (`DUET_JOIN_LINK`), readable by its owner only.
 fn write_mcp_config(path: &Path, link: &str) -> anyhow::Result<()> {
     use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
-    let exe = std::env::current_exe().context("cannot find the tma binary")?;
+    let exe = std::env::current_exe().context("cannot find the duet binary")?;
     let config = json!({
         "mcpServers": {
-            "tma": {
+            "duet": {
                 "type": "stdio",
                 "command": exe.to_string_lossy(),
                 "args": ["join", "--mcp"],
-                "env": { "TMA_JOIN_LINK": link },
+                "env": { "DUET_JOIN_LINK": link },
             },
         },
     });
@@ -368,10 +368,10 @@ async fn prompt(channel: &mut Channel, text: &str) -> Result<(), String> {
                 1,
                 "initialize",
                 json!({
-                    "protocolVersion": tma_relay::PROTOCOL_VERSION,
+                    "protocolVersion": duet_relay::PROTOCOL_VERSION,
                     "capabilities": {},
                     // Short: the specialist's supervisor reads it with every question.
-                    "clientInfo": { "name": "tma", "version": env!("CARGO_PKG_VERSION") },
+                    "clientInfo": { "name": "duet", "version": env!("CARGO_PKG_VERSION") },
                 }),
             )
             .await?;
@@ -391,7 +391,7 @@ async fn prompt(channel: &mut Channel, text: &str) -> Result<(), String> {
         let said = result["content"][0]["text"].as_str().unwrap_or("refused");
         return Err(format!(
             "the specialist's session did not take the question: {}",
-            crate::host::printable(&tma_protocol::injection::defuse(said), 200)
+            crate::host::printable(&duet_protocol::injection::defuse(said), 200)
         ));
     }
     Ok(())
@@ -410,8 +410,8 @@ mod tests {
         let (_note, first_note) = mpsc::channel(1);
         let ended = command(
             &sh(
-                "read -r line; echo \"got: $line\"; echo \"link: $TMA_SPECIALIST_LINK {link}\"; \
-                 test -f \"$TMA_SPECIALIST_MCP_CONFIG\" && echo config; pwd",
+                "read -r line; echo \"got: $line\"; echo \"link: $DUET_SPECIALIST_LINK {link}\"; \
+                 test -f \"$DUET_SPECIALIST_MCP_CONFIG\" && echo config; pwd",
             ),
             "why?\n",
             "https://r/j/a/b",
@@ -429,7 +429,7 @@ mod tests {
         );
         assert!(text.contains("config\n"), "{text}");
         assert!(
-            text.contains("tma-"),
+            text.contains("duet-"),
             "runs in its own private directory: {text}"
         );
     }
@@ -451,11 +451,11 @@ mod tests {
         let (config, path) = text.split_once('\n').unwrap_or_default();
         let config: Value = serde_json::from_str(config).unwrap_or_default();
         assert_eq!(
-            config["mcpServers"]["tma"]["args"],
+            config["mcpServers"]["duet"]["args"],
             json!(["join", "--mcp"])
         );
         assert_eq!(
-            config["mcpServers"]["tma"]["env"]["TMA_JOIN_LINK"],
+            config["mcpServers"]["duet"]["env"]["DUET_JOIN_LINK"],
             "https://r/j/a/b"
         );
         assert!(!Path::new(path.trim()).exists(), "removed after the answer");
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(run("sleep 30", 1).await, Ended::TimedOut);
         let (_note, first_note) = mpsc::channel(1);
         let missing = command(
-            &["/nonexistent/tma-x".into()],
+            &["/nonexistent/duet-x".into()],
             "",
             "l",
             first_note,
@@ -544,7 +544,7 @@ mod tests {
         let shell = ["PWD", "SHLVL", "_", "OLDPWD"];
         let leaked: Vec<&str> = text
             .lines()
-            .filter(|name| !passed(name) && !name.starts_with("TMA_SPECIALIST_"))
+            .filter(|name| !passed(name) && !name.starts_with("DUET_SPECIALIST_"))
             .filter(|name| !shell.contains(name))
             .collect();
         assert!(leaked.is_empty(), "the specialist got: {leaked:?}");
@@ -650,10 +650,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_ask_leaves_nothing_behind() {
-        let out = std::env::temp_dir().join(format!("tma-reach-cancel-{}", std::process::id()));
+        let out = std::env::temp_dir().join(format!("duet-reach-cancel-{}", std::process::id()));
         let _ = std::fs::remove_file(&out);
         let script = format!(
-            "echo \"$TMA_SPECIALIST_MCP_CONFIG\" > '{}'; sleep 4714",
+            "echo \"$DUET_SPECIALIST_MCP_CONFIG\" > '{}'; sleep 4714",
             out.display()
         );
         let (_note, first_note) = mpsc::channel(1);

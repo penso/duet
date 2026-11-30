@@ -1,10 +1,10 @@
-//! `/tma`, typed in the ACP client: the person's own controls for the
+//! `/duet`, typed in the ACP client: the person's own controls for the
 //! share, answered by the proxy itself and never sent to the agent. Only
 //! the client sends `session/prompt`, so only the person can use it;
 //! guests' prompts reach the agent, never this.
 
+use duet_protocol::Mode;
 use serde_json::json;
-use tma_protocol::Mode;
 use tokio::sync::mpsc;
 
 use super::proxy::Proxy;
@@ -20,10 +20,10 @@ use crate::{
 /// How much of an error the share could not start with is shown.
 pub(crate) const ERROR_CHARS: usize = 400;
 
-pub(crate) const DESCRIPTION: &str = "tma: the share's link and status; mode <mode>, guests, \
+pub(crate) const DESCRIPTION: &str = "duet: the share's link and status; mode <mode>, guests, \
      kick <name>, lock, unlock, room [text | mute <name> | unmute <name> | close | open], stop";
 
-/// Room messages `/tma room` shows.
+/// Room messages `/duet room` shows.
 const ROOM_SHOWN: usize = 20;
 
 /// Where the share is.
@@ -33,17 +33,17 @@ pub(crate) enum Share {
         banner: String,
         about: String,
         /// The person's private host page (#17), from relays that serve
-        /// one. Shown only here: `/tma` answers go to the client alone,
+        /// one. Shown only here: `/duet` answers go to the client alone,
         /// never to the agent or to guests.
         host_link: Option<String>,
         /// The reviewer link (#19), when asked for: shown with its paste
         /// block, for the person to hand to a reviewer agent.
         review_link: Option<String>,
-        /// Each guest's rights, for `/tma guests`.
+        /// Each guest's rights, for `/duet guests`.
         rights: Rights,
         events: mpsc::Sender<Event>,
         /// What guests' prompts cost: counted, tokens and cost unknown,
-        /// since an ACP agent reports no usage tma reads.
+        /// since an ACP agent reports no usage duet reads.
         ledger: Ledger,
         /// The host's copy of the share's room.
         room: Room,
@@ -98,10 +98,10 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
             let _ = events.send(Event::Stop).await;
             Ok("The share is stopped; the agent goes on unshared.".into())
         },
-        _ => Err(format!("Unknown: /tma {args}. {DESCRIPTION}.")),
+        _ => Err(format!("Unknown: /duet {args}. {DESCRIPTION}.")),
     };
     let text = reply.unwrap_or_else(|error| error);
-    format!("**tma** {text}")
+    format!("**duet** {text}")
 }
 
 /// `text` in a `~~~text` fence. Every line of it is escaped already
@@ -110,7 +110,7 @@ fn fence(text: &str) -> String {
     format!("\n\n~~~text\n{text}\n~~~")
 }
 
-/// `/tma room ...`: the room's host tools, for the person. A text of just
+/// `/duet room ...`: the room's host tools, for the person. A text of just
 /// `close` or `open`, or starting `mute `/`unmute ` with one word, is the
 /// command; anything else is posted as written.
 async fn room_command(
@@ -139,7 +139,7 @@ async fn room_command(
 fn room_shown(room: &Room) -> String {
     let (lines, older) = room.shown(ROOM_SHOWN);
     if lines.is_empty() {
-        return "The room is empty. /tma room <text> posts to it.".into();
+        return "The room is empty. /duet room <text> posts to it.".into();
     }
     let lines: Vec<String> = lines.iter().map(|line| format!("- {line}")).collect();
     let older = match older {
@@ -154,7 +154,7 @@ fn room_shown(room: &Room) -> String {
 
 fn status(proxy: &Proxy) -> String {
     let share = proxy.with_share(|share| match share {
-        Share::Starting => "**tma** The share is starting.".to_owned(),
+        Share::Starting => "**duet** The share is starting.".to_owned(),
         // A code block, so clients that render Markdown show the paste
         // block as written.
         Share::Open {
@@ -165,7 +165,7 @@ fn status(proxy: &Proxy) -> String {
             ledger,
             ..
         } => {
-            let mut text = format!("**tma**\n\n```text\n{}\n```\n\n{about}", banner.trim());
+            let mut text = format!("**duet**\n\n```text\n{}\n```\n\n{about}", banner.trim());
             if let Some(link) = review_link {
                 // From the relay too: printable, in its own code block.
                 let block =
@@ -184,10 +184,10 @@ fn status(proxy: &Proxy) -> String {
         },
         // The relay's words are untrusted: fenced, on one line.
         Share::Failed(error) => format!(
-            "**tma** The share could not start:\n\n~~~text\n{}\n~~~",
+            "**duet** The share could not start:\n\n~~~text\n{}\n~~~",
             host::printable(error, ERROR_CHARS)
         ),
-        Share::Ended => "**tma** The share has ended; the agent goes on unshared.".to_owned(),
+        Share::Ended => "**duet** The share has ended; the agent goes on unshared.".to_owned(),
     });
     let notes = proxy.notes();
     if notes.is_empty() {

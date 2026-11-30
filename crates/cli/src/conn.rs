@@ -1,10 +1,10 @@
-//! How a host's [`crate::host::Link`] reaches its guests: a tma relay's
+//! How a host's [`crate::host::Link`] reaches its guests: a duet relay's
 //! `/host` WebSocket, or a session served in this process to guests who
 //! reach it end to end through Sheprd's relays.
 
+use duet_protocol::wire::{HostMessage, RelayMessage};
+use duet_relay::local::LocalSession;
 use futures_util::{SinkExt, StreamExt};
-use tma_protocol::wire::{HostMessage, RelayMessage};
-use tma_relay::local::LocalSession;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 

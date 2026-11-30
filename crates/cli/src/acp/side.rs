@@ -1,10 +1,10 @@
-//! One end of the proxy: the client or the agent. tma writes there what
+//! One end of the proxy: the client or the agent. duet writes there what
 //! it passes along, and its own requests, whose answers it keeps.
 //!
-//! tma's request ids are strings with a random prefix (`tma-<hex>-N`), so
+//! duet's request ids are strings with a random prefix (`duet-<hex>-N`), so
 //! they cannot collide with the peers' own. Each side keeps the requests
-//! tma sent it: an answer is taken only from the side that was asked, so
-//! the agent can never answer a question tma asked the person.
+//! duet sent it: an answer is taken only from the side that was asked, so
+//! the agent can never answer a question duet asked the person.
 
 use std::{
     collections::HashMap,
@@ -24,7 +24,7 @@ use tokio::{
 
 use super::state::id_key;
 
-/// Lines waiting for a slow peer. Bounded, so a stuck peer slows tma
+/// Lines waiting for a slow peer. Bounded, so a stuck peer slows duet
 /// instead of growing memory.
 const QUEUE: usize = 1_024;
 
@@ -32,7 +32,7 @@ type Waiting = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
 
 #[derive(Clone)]
 pub(crate) struct Side {
-    /// `None` once tma is done writing to this peer.
+    /// `None` once duet is done writing to this peer.
     lines: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     waiting: Waiting,
     prefix: Arc<str>,
@@ -55,7 +55,7 @@ pub(crate) async fn next_line(
         Ok(0) | Err(_) => return None,
         Ok(_) => {},
     }
-    // Only the `\n` tma writes back: a `\r` before it stays, so the line
+    // Only the `\n` duet writes back: a `\r` before it stays, so the line
     // passes on byte for byte (JSON allows it as trailing whitespace).
     if line.ends_with(b"\n") {
         line.pop();
@@ -104,7 +104,7 @@ impl Side {
 
     /// Pass a line along as it came, UTF-8 or not.
     pub(crate) async fn send_bytes(&self, line: Vec<u8>) -> anyhow::Result<()> {
-        let lines = lock(&self.lines).clone().context("tma is done writing")?;
+        let lines = lock(&self.lines).clone().context("duet is done writing")?;
         lines.send(line).await.context("the peer closed")
     }
 
@@ -124,7 +124,7 @@ impl Side {
         self.send_line(message.to_string()).await
     }
 
-    /// A fresh id for a request of tma's own.
+    /// A fresh id for a request of duet's own.
     pub(crate) fn next_id(&self) -> Value {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         Value::String(format!("{}-{n}", self.prefix))
@@ -162,20 +162,20 @@ impl Side {
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// How many of tma's requests wait for an answer.
+    /// How many of duet's requests wait for an answer.
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         lock(&self.waiting).len()
     }
 
-    /// Refuse a request: tma does not pass it along.
+    /// Refuse a request: duet does not pass it along.
     pub(crate) async fn refuse(&self, id: &Value, why: &str) -> anyhow::Result<()> {
         let error = json!({ "code": -32600, "message": why });
         let message = json!({ "jsonrpc": "2.0", "id": id, "error": error });
         self.send_line(message.to_string()).await
     }
 
-    /// Take a response from this side if it answers a request of tma's;
+    /// Take a response from this side if it answers a request of duet's;
     /// it is then not passed along.
     pub(crate) fn take_answer(&self, id: &Value, response: &Value) -> bool {
         match lock(&self.waiting).remove(&id_key(id)) {
@@ -187,7 +187,7 @@ impl Side {
         }
     }
 
-    /// Whether an id is one of tma's own on this side.
+    /// Whether an id is one of duet's own on this side.
     pub(crate) fn is_ours(&self, id: &Value) -> bool {
         id.as_str().is_some_and(|id| {
             id.starts_with(&*self.prefix) && id[self.prefix.len()..].starts_with('-')
@@ -200,9 +200,9 @@ impl Side {
     }
 }
 
-/// A random id prefix, so tma's ids never match a peer's.
+/// A random id prefix, so duet's ids never match a peer's.
 pub(crate) fn random_prefix() -> anyhow::Result<String> {
     let mut random = [0_u8; 6];
     getrandom::fill(&mut random).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
-    Ok(format!("tma-{}", hex::encode(random)))
+    Ok(format!("duet-{}", hex::encode(random)))
 }

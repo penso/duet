@@ -1,6 +1,6 @@
 //! The proxy between an ACP client and its agent: every line passes
-//! through as it came, while tma follows the shared session, answers its
-//! own `/tma` command, and adds what the share needs: guest prompts sent
+//! through as it came, while duet follows the shared session, answers its
+//! own `/duet` command, and adds what the share needs: guest prompts sent
 //! to the agent, and questions for the person sent to the client.
 
 use std::{
@@ -34,17 +34,17 @@ use super::{
 /// How long an approved guest prompt waits for a running turn to end.
 const IDLE_WAIT: Duration = Duration::from_secs(30);
 
-/// How long tma follows a guest's turn before it stops counting it.
+/// How long duet follows a guest's turn before it stops counting it.
 const TURN_LIMIT: Duration = Duration::from_secs(60 * 60);
 
-/// Notes kept for `/tma`.
+/// Notes kept for `/duet`.
 const NOTES: usize = 8;
 
-/// Why a request using one of tma's ids is refused.
-const FORGED: &str = "tma: this request id is reserved for tma";
+/// Why a request using one of duet's ids is refused.
+const FORGED: &str = "duet: this request id is reserved for duet";
 
-/// The command tma adds to the agent's own.
-pub(crate) const COMMAND: &str = "tma";
+/// The command duet adds to the agent's own.
+pub(crate) const COMMAND: &str = "duet";
 
 #[derive(Clone)]
 pub(crate) struct Proxy {
@@ -164,7 +164,7 @@ impl Proxy {
                     self.inner.client.take_answer(id, &value);
                     continue;
                 },
-                // Its answer would be taken for one to tma's own request, or
+                // Its answer would be taken for one to duet's own request, or
                 // dropped as one: refused, never left hanging.
                 Message::Request { id, .. } if self.reserved(id) => {
                     let _ = self.inner.client.refuse(id, FORGED).await;
@@ -174,7 +174,7 @@ impl Proxy {
                 Message::Response { id } if self.inner.agent.is_ours(id) => continue,
                 Message::Request { id, method, params }
                     if method == AGENT_METHOD_NAMES.session_prompt
-                        && let Some((session, args)) = tma_command(params) =>
+                        && let Some((session, args)) = duet_command(params) =>
                 {
                     let (proxy, id) = (self.clone(), id.clone());
                     tokio::spawn(async move { proxy.run_command(id, session, args).await });
@@ -221,12 +221,12 @@ impl Proxy {
             };
             match classify(&value) {
                 Message::Response { id } if self.inner.agent.is_ours(id) => {
-                    // An answer to tma, late or not: never the client's.
+                    // An answer to duet, late or not: never the client's.
                     self.inner.agent.take_answer(id, &value);
                     continue;
                 },
                 // The client's answer would be taken as the person's answer
-                // to tma's question, or dropped as tma's.
+                // to duet's question, or dropped as duet's.
                 Message::Request { id, .. } if self.reserved(id) => {
                     let _ = self.inner.agent.refuse(id, FORGED).await;
                     continue;
@@ -248,17 +248,17 @@ impl Proxy {
                 self.inner.idle.notify_waiters();
             }
             self.publish();
-            if let Some(changed) = with_tma_command(&value) {
+            if let Some(changed) = with_duet_command(&value) {
                 line = changed;
             }
             if self.inner.client.send_line(line).await.is_err() {
                 break;
             }
             // Clients such as Zed refuse a `/` command they were not told
-            // of: list `/tma` until the agent sends its own list, which
-            // then replaces this one, with `/tma` added.
+            // of: list `/duet` until the agent sends its own list, which
+            // then replaces this one, with `/duet` added.
             if let Some(session) = unlisted
-                && self.send_tma_command(session).await.is_err()
+                && self.send_duet_command(session).await.is_err()
             {
                 break;
             }
@@ -266,7 +266,7 @@ impl Proxy {
         self.inner.agent.close();
     }
 
-    async fn send_tma_command(&self, session: String) -> anyhow::Result<()> {
+    async fn send_duet_command(&self, session: String) -> anyhow::Result<()> {
         let ours = AvailableCommand::new(COMMAND, command::DESCRIPTION);
         let update =
             SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![ours]));
@@ -291,7 +291,7 @@ impl Proxy {
         }
     }
 
-    /// An id carrying either side's prefix: tma's alone, from either peer.
+    /// An id carrying either side's prefix: duet's alone, from either peer.
     fn reserved(&self, id: &Value) -> bool {
         self.inner.client.is_ours(id) || self.inner.agent.is_ours(id)
     }
@@ -449,8 +449,8 @@ impl Target {
     }
 }
 
-/// `/tma ...` typed in the client: the session and what follows `/tma`.
-fn tma_command(params: &Value) -> Option<(String, String)> {
+/// `/duet ...` typed in the client: the session and what follows `/duet`.
+fn duet_command(params: &Value) -> Option<(String, String)> {
     let prompt = serde_json::from_value::<PromptRequest>(params.clone()).ok()?;
     let text = prompt_text(&prompt.prompt);
     let rest = text.trim().strip_prefix('/')?.strip_prefix(COMMAND)?;
@@ -460,8 +460,8 @@ fn tma_command(params: &Value) -> Option<(String, String)> {
     Some((prompt.session_id.0.to_string(), rest.trim().to_owned()))
 }
 
-/// The agent's command list with `/tma` added, so the client offers it.
-fn with_tma_command(value: &Value) -> Option<String> {
+/// The agent's command list with `/duet` added, so the client offers it.
+fn with_duet_command(value: &Value) -> Option<String> {
     let Message::Notification { method, params } = classify(value) else {
         return None;
     };
@@ -492,38 +492,38 @@ mod tests {
     }
 
     #[test]
-    fn the_tma_command_is_recognised_whole() {
+    fn the_duet_command_is_recognised_whole() {
         assert_eq!(
-            tma_command(&prompt("/tma")),
+            duet_command(&prompt("/duet")),
             Some(("s1".into(), String::new()))
         );
         assert_eq!(
-            tma_command(&prompt("  /tma mode ask ")),
+            duet_command(&prompt("  /duet mode ask ")),
             Some(("s1".into(), "mode ask".into()))
         );
-        assert_eq!(tma_command(&prompt("/tmax")), None);
-        assert_eq!(tma_command(&prompt("run /tma")), None);
+        assert_eq!(duet_command(&prompt("/duetx")), None);
+        assert_eq!(duet_command(&prompt("run /duet")), None);
         let noted = json!({ "sessionId": "s1", "prompt": [
             { "type": "text", "text": "<sheprd>note</sheprd>" },
-            { "type": "text", "text": "/tma guests" },
+            { "type": "text", "text": "/duet guests" },
         ] });
-        assert_eq!(tma_command(&noted), Some(("s1".into(), "guests".into())));
+        assert_eq!(duet_command(&noted), Some(("s1".into(), "guests".into())));
     }
 
     #[test]
-    fn tma_joins_the_agents_commands_once() {
+    fn duet_joins_the_agents_commands_once() {
         let update = json!({ "jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "s1",
             "update": { "sessionUpdate": "available_commands_update",
                         "availableCommands": [{ "name": "init", "description": "x" }] } } });
-        let changed = with_tma_command(&update).unwrap_or_default();
+        let changed = with_duet_command(&update).unwrap_or_default();
         let changed: Value = serde_json::from_str(&changed).unwrap_or_default();
         let names = &changed["params"]["update"]["availableCommands"];
         assert_eq!(names[0]["name"], "init");
         assert_eq!(names[1]["name"], COMMAND);
-        assert_eq!(with_tma_command(&changed), None);
+        assert_eq!(with_duet_command(&changed), None);
         assert_eq!(
-            with_tma_command(&json!({ "jsonrpc": "2.0", "method": "x" })),
+            with_duet_command(&json!({ "jsonrpc": "2.0", "method": "x" })),
             None
         );
     }

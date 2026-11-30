@@ -1,4 +1,4 @@
-//! End to end: `tma acp` between this test, acting as the ACP client, and
+//! End to end: `duet acp` between this test, acting as the ACP client, and
 //! a scripted ACP agent under `sh`, shared through a real relay; the test
 //! is also the guest, over HTTP MCP. Everything stays on localhost.
 
@@ -14,7 +14,7 @@ use tokio::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T = ()> = std::result::Result<T, Error>;
 
-const TMA: &str = env!("CARGO_BIN_EXE_tma");
+const DUET: &str = env!("CARGO_BIN_EXE_duet");
 const WAIT: Duration = Duration::from_secs(10);
 
 /// An ACP agent in a few lines of shell: one session, and every prompt
@@ -28,24 +28,24 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
-      case "$line" in *'<tma-guest-prompt from='*) who=guest ;; *) who=person ;; esac
+      case "$line" in *'<duet-guest-prompt from='*) who=guest ;; *) who=person ;; esac
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answered the %s"}}}}\n' "$who"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
   esac
 done
 "#;
 
-fn tma() -> Command {
-    let mut command = Command::new(TMA);
+fn duet() -> Command {
+    let mut command = Command::new(DUET);
     for var in [
         "TMUX",
         "TMUX_PANE",
         "HERDR_PANE_ID",
         "HC_TERMINAL_ID",
         "SHEPRD_CHAT_ENDPOINT",
-        "TMA_RELAY",
-        "TMA_PUBLIC_URL",
-        "TMA_VIA",
+        "DUET_RELAY",
+        "DUET_PUBLIC_URL",
+        "DUET_VIA",
     ] {
         command.env_remove(var);
     }
@@ -84,7 +84,7 @@ async fn line_with<T>(
     found.ok_or_else(|| "the process ended first".into())
 }
 
-/// The ACP client: this test, on `tma acp`'s stdio.
+/// The ACP client: this test, on `duet acp`'s stdio.
 struct Client {
     stdin: ChildStdin,
     stdout: mpsc::UnboundedReceiver<String>,
@@ -120,8 +120,8 @@ impl Client {
         self.request(id, "session/prompt", params).await
     }
 
-    /// What tma says to a `/tma` command.
-    async fn tma(&mut self, id: u64, text: &str) -> Result<String> {
+    /// What duet says to a `/duet` command.
+    async fn duet(&mut self, id: u64, text: &str) -> Result<String> {
         let params = json!({ "sessionId": "s1", "prompt": [{ "type": "text", "text": text }] });
         self.send(
             json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params }),
@@ -137,7 +137,7 @@ impl Client {
             .to_owned())
     }
 
-    /// Answer tma's next permission question.
+    /// Answer duet's next permission question.
     async fn answer(&mut self, option: &str) -> Result<Value> {
         let asked = self
             .until(|m| m["method"] == "session/request_permission")
@@ -203,18 +203,18 @@ async fn read_until(mcp: &str, token: &str, wanted: &str) -> Result<String> {
 
 #[tokio::test]
 async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() -> Result {
-    let mut relay = tma()
+    let mut relay = duet()
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
     let url = line_with(&mut relay_err, |line| {
-        line.strip_prefix("tma relay listening on ")
+        line.strip_prefix("duet relay listening on ")
             .map(str::to_owned)
     })
     .await?;
 
-    let mut acp: Child = tma()
+    let mut acp: Child = duet()
         .args([
             "acp", "--mode", "ask", "--relay", &url, "--", "sh", "-c", AGENT,
         ])
@@ -233,7 +233,7 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
         line.contains("sharing").then(|| line.to_owned())
     })
     .await?;
-    assert!(said.contains("/tma") && !said.contains("http"), "{said}");
+    assert!(said.contains("/duet") && !said.contains("http"), "{said}");
 
     let init = client
         .request(1, "initialize", json!({ "protocolVersion": 1 }))
@@ -246,11 +246,11 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     let done = client.prompt(3, "hello agent").await?;
     assert_eq!(done["result"]["stopReason"], "end_turn");
 
-    // `/tma` is the person's: tma answers it, with the link.
-    // `/tma` gives the person the link; the share opens in the background.
+    // `/duet` is the person's: duet answers it, with the link.
+    // `/duet` gives the person the link; the share opens in the background.
     let mut link = None;
     for id in 4..40 {
-        let said = client.tma(id, "/tma").await?;
+        let said = client.duet(id, "/duet").await?;
         link = said.split_once("fetch ").and_then(|(_, rest)| {
             rest.split_once(" and follow")
                 .map(|(link, _)| link.to_owned())
@@ -260,16 +260,16 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let link = link.ok_or("/tma never gave the link")?;
+    let link = link.ok_or("/duet never gave the link")?;
     let mcp = format!("{link}/mcp");
-    // The private host page (#17), for the person alone: in `/tma`, which
+    // The private host page (#17), for the person alone: in `/duet`, which
     // neither the agent nor guests see, and never on stderr.
-    let said = client.tma(41, "/tma").await?;
+    let said = client.duet(41, "/duet").await?;
     let host_page = said
         .lines()
         .map(str::trim)
         .find(|line| line.starts_with(&format!("{url}/h/")))
-        .ok_or_else(|| format!("no host page in /tma: {said}"))?
+        .ok_or_else(|| format!("no host page in /duet: {said}"))?
         .to_owned();
     assert_eq!(reqwest::get(&host_page).await?.status(), 200);
 
@@ -277,12 +277,12 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     let text = read_until(&mcp, &token, "answered the person").await?;
     // Wrapped as untrusted data, like every other source's conversation.
     assert!(
-        text.contains("---\n<tma-untrusted source=\"conversation\">\n### Person\nhello agent"),
+        text.contains("---\n<duet-untrusted source=\"conversation\">\n### Person\nhello agent"),
         "{text}"
     );
-    assert!(text.trim_end().ends_with("</tma-untrusted>"), "{text}");
+    assert!(text.trim_end().ends_with("</duet-untrusted>"), "{text}");
     assert!(
-        !text.contains("/tma\n") && !text.contains("tma: sharing"),
+        !text.contains("/duet\n") && !text.contains("duet: sharing"),
         "{text}"
     );
 
@@ -291,7 +291,7 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
         let (mcp, token) = (mcp.clone(), token.clone());
         async move { guest_call(&mcp, &token, "send_prompt", json!({ "text": "add a test" })).await }
     });
-    let asked = client.answer("tma-allow").await?;
+    let asked = client.answer("duet-allow").await?;
     let title = asked["params"]["toolCall"]["title"]
         .as_str()
         .unwrap_or_default();
@@ -303,7 +303,7 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     assert!(!refused, "{said}");
     let text = read_until(&mcp, &token, "answered the guest").await?;
     assert!(
-        text.contains("### Guest acp-guest (g1) via tma\nadd a test"),
+        text.contains("### Guest acp-guest (g1) via duet\nadd a test"),
         "{text}"
     );
 
@@ -312,7 +312,7 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
         let (mcp, token) = (mcp.clone(), token.clone());
         async move { guest_call(&mcp, &token, "send_prompt", json!({ "text": "push it" })).await }
     });
-    client.answer("tma-refuse").await?;
+    client.answer("duet-refuse").await?;
     let (said, refused) = sending.await??;
     assert!(refused, "{said}");
     let text = guest_call(&mcp, &token, "read_conversation", json!({}))
@@ -321,14 +321,14 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
     assert!(!text.contains("push it"), "{text}");
 
     // The person's controls, from the client.
-    let said = client.tma(50, "/tma guests").await?;
+    let said = client.duet(50, "/duet guests").await?;
     assert!(said.contains("acp-guest"), "{said}");
-    let said = client.tma(51, "/tma mode read-only").await?;
+    let said = client.duet(51, "/duet mode read-only").await?;
     assert!(said.contains("read-only"), "{said}");
     let (said, refused) = guest_call(&mcp, &token, "send_prompt", json!({ "text": "hi" })).await?;
     assert!(refused && said.contains("read-only"), "{said}");
 
-    // The client leaving ends the agent and tma.
+    // The client leaving ends the agent and duet.
     drop(client);
     let status = tokio::time::timeout(WAIT, acp.wait()).await??;
     assert!(status.success(), "{status}");
@@ -341,7 +341,7 @@ async fn an_acp_session_is_shared_and_guest_prompts_are_asked_in_the_client() ->
 
 /// A git repository holding `where.txt`, which names it.
 fn named_repo(name: &str) -> Result<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join(format!("tma-acp-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("duet-acp-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("where.txt"), format!("this is {name}\n"))?;
@@ -367,22 +367,22 @@ fn named_repo(name: &str) -> Result<std::path::PathBuf> {
 }
 
 /// Code reads follow the shared ACP session's working directory, never
-/// the directory the client happened to start `tma acp` in.
+/// the directory the client happened to start `duet acp` in.
 #[tokio::test]
 async fn acp_code_reads_come_from_the_shared_sessions_repository() -> Result {
     let started_in = named_repo("repo-a-other-project")?;
     let session_cwd = named_repo("repo-b-shared-session")?;
-    let mut relay = tma()
+    let mut relay = duet()
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
     let url = line_with(&mut relay_err, |line| {
-        line.strip_prefix("tma relay listening on ")
+        line.strip_prefix("duet relay listening on ")
             .map(str::to_owned)
     })
     .await?;
-    let mut acp: Child = tma()
+    let mut acp: Child = duet()
         .current_dir(&started_in)
         .args([
             "acp", "--code", "on", "--relay", &url, "--", "sh", "-c", AGENT,
@@ -404,7 +404,7 @@ async fn acp_code_reads_come_from_the_shared_sessions_repository() -> Result {
         .await?;
     let mut link = None;
     for id in 3..40 {
-        let said = client.tma(id, "/tma").await?;
+        let said = client.duet(id, "/duet").await?;
         link = said.split_once("fetch ").and_then(|(_, rest)| {
             rest.split_once(" and follow")
                 .map(|(link, _)| link.to_owned())
@@ -414,7 +414,7 @@ async fn acp_code_reads_come_from_the_shared_sessions_repository() -> Result {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let mcp = format!("{}/mcp", link.ok_or("/tma never gave the link")?);
+    let mcp = format!("{}/mcp", link.ok_or("/duet never gave the link")?);
     let token = join(&mcp).await?;
     let (read, refused) =
         guest_call(&mcp, &token, "read_file", json!({ "path": "where.txt" })).await?;
@@ -430,26 +430,26 @@ async fn acp_code_reads_come_from_the_shared_sessions_repository() -> Result {
     Ok(())
 }
 
-/// `tma acp --record`: the client is told, guests are told, and the
+/// `duet acp --record`: the client is told, guests are told, and the
 /// recording keeps the conversation, the guest's request and its outcome,
-/// and its end, though `tma acp` exits as soon as its client leaves.
+/// and its end, though `duet acp` exits as soon as its client leaves.
 #[tokio::test]
 async fn a_recorded_acp_share_keeps_its_audit_trail_to_the_end() -> Result {
     let mut nonce = [0_u8; 6];
     getrandom::fill(&mut nonce)?;
-    let data = std::env::temp_dir().join(format!("tma-e2e-acp-rec-{}", hex::encode(nonce)));
-    let mut relay = tma()
+    let data = std::env::temp_dir().join(format!("duet-e2e-acp-rec-{}", hex::encode(nonce)));
+    let mut relay = duet()
         .env("XDG_DATA_HOME", &data)
         .args(["relay", "--listen", "127.0.0.1:0"])
         .stderr(Stdio::piped())
         .spawn()?;
     let mut relay_err = lines(relay.stderr.take().ok_or("no stderr")?);
     let url = line_with(&mut relay_err, |line| {
-        line.strip_prefix("tma relay listening on ")
+        line.strip_prefix("duet relay listening on ")
             .map(str::to_owned)
     })
     .await?;
-    let mut acp: Child = tma()
+    let mut acp: Child = duet()
         .env("XDG_DATA_HOME", &data)
         .args(["acp", "--record", "--mode", "ask", "--relay", &url])
         .args(["--", "sh", "-c", AGENT])
@@ -469,7 +469,7 @@ async fn a_recorded_acp_share_keeps_its_audit_trail_to_the_end() -> Result {
     })
     .await?;
     assert!(
-        recording.starts_with(data.join("tma/recordings")),
+        recording.starts_with(data.join("duet/recordings")),
         "{recording:?}"
     );
     client
@@ -481,7 +481,7 @@ async fn a_recorded_acp_share_keeps_its_audit_trail_to_the_end() -> Result {
     client.prompt(3, "hello agent").await?;
     let mut said = String::new();
     for id in 4..40 {
-        said = client.tma(id, "/tma").await?;
+        said = client.duet(id, "/duet").await?;
         if said.contains("fetch ") {
             break;
         }
@@ -501,7 +501,7 @@ async fn a_recorded_acp_share_keeps_its_audit_trail_to_the_end() -> Result {
         let (mcp, token) = (mcp.clone(), token.clone());
         async move { guest_call(&mcp, &token, "send_prompt", json!({ "text": "add a test" })).await }
     });
-    client.answer("tma-allow").await?;
+    client.answer("duet-allow").await?;
     let (said, refused) = sending.await??;
     assert!(!refused, "{said}");
     read_until(&mcp, &token, "answered the guest").await?;

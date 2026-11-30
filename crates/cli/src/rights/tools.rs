@@ -9,11 +9,11 @@
 
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     guest::{GuestStatus, Role},
 };
+use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use super::{Budget, Rights, Rules, RulesSpec};
@@ -273,7 +273,7 @@ pub(crate) async fn unlock(share: &Share<'_>, locked: bool) -> Result<(), String
 /// unmuting a guest the person muted, or opening a closed room. A guest's
 /// prompt may have asked the agent to, so the person is asked first; with
 /// nobody to ask, nothing changes. Muting and closing never ask, and the
-/// person's own `/tma room` in an ACP client does not come here.
+/// person's own `/duet room` in an ACP client does not come here.
 pub(crate) async fn room_change(
     share: &Share<'_>,
     room: &crate::room::Room,
@@ -312,7 +312,7 @@ pub(crate) async fn confirm(share: &Share<'_>, change: String, bypass: bool) -> 
         },
         Answer::Unavailable => Err(
             "Nothing changed: giving guests more needs the user's yes, and nothing here could \
-             ask them (no approval pane, and no tma question in this harness)."
+             ask them (no approval pane, and no duet question in this harness)."
                 .into(),
         ),
     }
@@ -330,7 +330,7 @@ async fn send(share: &Share<'_>, event: Event) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use tma_protocol::guest::Guest;
+    use duet_protocol::guest::Guest;
 
     use super::*;
     use crate::surface::tests::live_channel;
@@ -608,7 +608,7 @@ mod tests {
         assert!(
             matches!(
                 out.recv().await,
-                Some(tma_protocol::wire::HostMessage::PageAsk { .. })
+                Some(duet_protocol::wire::HostMessage::PageAsk { .. })
             ),
             "other grants are asked on the page"
         );

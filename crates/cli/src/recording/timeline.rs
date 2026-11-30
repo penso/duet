@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::Kind;
 
-/// Largest recording read back. Recordings tma writes stay far below.
+/// Largest recording read back. Recordings duet writes stay far below.
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Largest screen rebuilt, as on the relay.
@@ -62,7 +62,7 @@ impl Timeline {
         Self::parse(&text)
     }
 
-    /// An asciinema v2 cast (any, not only tma's) or a tma conversation
+    /// An asciinema v2 cast (any, not only duet's) or a duet conversation
     /// recording.
     pub(crate) fn parse(text: &str) -> anyhow::Result<Self> {
         let mut lines = text.lines();
@@ -72,10 +72,10 @@ impl Timeline {
             .context("not a recording: the first line is not a JSON header")?;
         let kind = if header["version"] == 2 {
             Kind::Screen
-        } else if header["tma_recording"] == 1 && header["kind"] == "conversation" {
+        } else if header["duet_recording"] == 1 && header["kind"] == "conversation" {
             Kind::Conversation
         } else {
-            bail!("not a recording tma can play (asciinema v2 or tma conversation)");
+            bail!("not a recording duet can play (asciinema v2 or duet conversation)");
         };
         let dim = |key: &str, max: u16, default: u16| {
             header[key]

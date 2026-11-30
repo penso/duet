@@ -1,4 +1,4 @@
-//! `tma share`: run an agent in a local PTY and stream it to a relay.
+//! `duet share`: run an agent in a local PTY and stream it to a relay.
 
 use std::{
     ffi::OsString,
@@ -9,13 +9,13 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     code::CodeAccess,
     usage::Cap,
     wire::{TermSize, View},
 };
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -73,8 +73,8 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let claude = Harness::from_program(&program.to_string_lossy()) == Some(Harness::ClaudeCode);
     if !args.cap.is_none() && !claude {
         bail!(
-            "guest caps need a session that reports usage: `tma share` measures Claude Code \
-             (`tma share -- claude`); {label} reports none"
+            "guest caps need a session that reports usage: `duet share` measures Claude Code \
+             (`duet share -- claude`); {label} reports none"
         );
     }
     let ledger = Ledger::new(args.cap);
@@ -265,7 +265,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         let _ = tokio::time::timeout(CLOSE, &mut link_task).await;
     }
     drop(_raw);
-    eprintln!("\r\ntma: {label} exited; the share is closed.");
+    eprintln!("\r\nduet: {label} exited; the share is closed.");
     Ok(i32::try_from(status.exit_code()).unwrap_or(1))
 }
 

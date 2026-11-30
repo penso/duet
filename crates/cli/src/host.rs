@@ -1,14 +1,14 @@
-//! The host's link to the relay, shared by `tma share` and `tma mcp`.
+//! The host's link to the relay, shared by `duet share` and `duet mcp`.
 //!
 //! The host is the authority on what guests may do: every request from the
 //! relay is checked against the host's own mode, then against what the
-//! host's surfaces can show (`tma_protocol::visibility`): nothing reaches
+//! host's surfaces can show (`duet_protocol::visibility`): nothing reaches
 //! the agent unless the person saw it first, on the overlay, the
-//! `tma approve` pane, or their harness's own dialog (`surface`).
+//! `duet approve` pane, or their harness's own dialog (`surface`).
 
 use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 
-use tma_protocol::{
+use duet_protocol::{
     Action, Decision, Input, Mode,
     code::CodeResult,
     guest::{Guest, GuestStatus, Role},
@@ -75,7 +75,7 @@ pub(crate) struct Note {
     pub(crate) text: String,
     pub(crate) shown: Option<oneshot::Sender<bool>>,
     /// Guests or the relay caused it (a room post, a join, an audit line),
-    /// rather than the person or tma: the `tma share` bar queues these, so
+    /// rather than the person or duet: the `duet share` bar queues these, so
     /// a flood of them never holds back the person's own notes.
     pub(crate) from_guest: bool,
 }
@@ -182,7 +182,7 @@ pub(crate) enum Event {
 /// Where a share's guests reach it.
 #[derive(Clone, Debug)]
 pub(crate) enum Via {
-    /// A tma relay, which sees the session in plain text. With
+    /// A duet relay, which sees the session in plain text. With
     /// `host_page`, it also serves the person's private host page, and so
     /// can answer guest requests in their place.
     Relay { url: String, host_page: bool },
@@ -255,7 +255,7 @@ impl Route {
     /// Handle a guest's input in its own task. The sink is bound to where
     /// the input can go as it arrives (`Sink::for_request`), and the task
     /// runs inside that binding's scope (`Sink::scoped`), so a surface
-    /// asked about it knows it too (`tma acp`'s client dialog).
+    /// asked about it knows it too (`duet acp`'s client dialog).
     fn spawn(self, request_id: u64, decision: Decision, guest: Option<Guest>, input: Input) {
         let sink = self.sink.for_request();
         let route = Self {
@@ -282,7 +282,7 @@ pub(crate) fn take_input(
         events,
         supervisor,
         kicked: Kicked::default(),
-        ledger: Ledger::new(tma_protocol::usage::Cap::default()),
+        ledger: Ledger::new(duet_protocol::usage::Cap::default()),
     };
     route.spawn(1, decision, guest, input);
 }
@@ -894,8 +894,8 @@ impl Route {
             return self.refuse_for_cap(request_id, guest, usage, note).await;
         }
         // A Sheprd chat asks the person itself, on desktop and phone, for
-        // every guest prompt: its approval stands in for tma's supervisor.
-        // An older chat answers `unsupported`, and tma's own approval runs.
+        // every guest prompt: its approval stands in for duet's supervisor.
+        // An older chat answers `unsupported`, and duet's own approval runs.
         let asked = Asked {
             who: guests::who(guest.as_ref()),
             request: Request::Input(input.clone()),

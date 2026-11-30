@@ -4,7 +4,7 @@
 //! run Sheprd's tunnel (`Noise_IKpsk2_25519_ChaChaPoly_SHA256` with an
 //! ML-KEM-768 hybrid), so the relay sees ciphertext, timing, and sizes.
 //! The host serves the session's guest MCP itself, through
-//! [`tma_relay::local`], and the guest runs `tma join --mcp` as a local
+//! [`duet_relay::local`], and the guest runs `duet join --mcp` as a local
 //! stdio MCP server that proxies to it.
 //!
 //! One share, from the host's side:

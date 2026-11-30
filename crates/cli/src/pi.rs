@@ -1,15 +1,15 @@
-//! The pi extension `tma install --harness pi` writes: pi has no MCP
-//! elicitation, so the extension (`assets/pi/tma.ts`) runs `tma mcp` and is
+//! The pi extension `duet install --harness pi` writes: pi has no MCP
+//! elicitation, so the extension (`assets/pi/duet.ts`) runs `duet mcp` and is
 //! its client, with this binary's path and the relay filled in.
 
 use std::path::PathBuf;
 
 use anyhow::Context;
 
-const SOURCE: &str = include_str!("../assets/pi/tma.ts");
+const SOURCE: &str = include_str!("../assets/pi/duet.ts");
 
-/// What `tma doctor` looks for in an installed extension.
-pub(crate) const MARKER: &str = "tma-pi-extension";
+/// What `duet doctor` looks for in an installed extension.
+pub(crate) const MARKER: &str = "duet-pi-extension";
 
 const EXE_LINE: &str = "const INSTALLED_EXE: string | undefined = undefined;";
 const RELAY_LINE: &str = "const INSTALLED_RELAY: string | undefined = undefined;";
@@ -25,7 +25,7 @@ pub(crate) fn agent_dir() -> anyhow::Result<PathBuf> {
 
 /// Where the extension goes: pi loads every `extensions/*.ts` there.
 pub(crate) fn extension_path() -> anyhow::Result<PathBuf> {
-    Ok(agent_dir()?.join("extensions/tma.ts"))
+    Ok(agent_dir()?.join("extensions/duet.ts"))
 }
 
 /// The extension, running `exe` and, when given, sharing through `relay`.
@@ -74,16 +74,16 @@ mod tests {
 
     #[test]
     fn install_fills_in_the_binary_and_relay_as_string_literals() -> anyhow::Result<()> {
-        let text = extension("/opt/my \"tma\"/tma", Some("https://relay.example"))?;
+        let text = extension("/opt/my \"duet\"/duet", Some("https://relay.example"))?;
         assert!(
-            text.contains(r#"const INSTALLED_EXE: string | undefined = "/opt/my \"tma\"/tma";"#)
+            text.contains(r#"const INSTALLED_EXE: string | undefined = "/opt/my \"duet\"/duet";"#)
         );
         assert!(
             text.contains(
                 r#"const INSTALLED_RELAY: string | undefined = "https://relay.example";"#
             )
         );
-        let text = extension("/bin/tma", None)?;
+        let text = extension("/bin/duet", None)?;
         assert!(text.contains(RELAY_LINE), "no relay leaves the placeholder");
         assert!(text.contains(MARKER));
         Ok(())

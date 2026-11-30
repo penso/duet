@@ -228,7 +228,7 @@ impl Opencode {
     }
 }
 
-/// Whether the client that started `tma mcp` is opencode 1, from its
+/// Whether the client that started `duet mcp` is opencode 1, from its
 /// `clientInfo.version`: it has none of the server API above.
 pub(crate) fn is_v1(version: Option<&str>) -> bool {
     let major = version
@@ -327,7 +327,7 @@ fn usage(message: &Value) -> Option<Spent> {
     }
     let n = |value: &Value| value.as_u64().unwrap_or(0);
     Some(Spent {
-        tokens: tma_protocol::usage::Tokens {
+        tokens: duet_protocol::usage::Tokens {
             input: n(&tokens["input"])
                 .saturating_add(n(&tokens["cache"]["read"]))
                 .saturating_add(n(&tokens["cache"]["write"])),
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn charges_a_guests_turn_with_its_cost_once_per_message() -> serde_json::Result<()> {
-        use tma_protocol::{
+        use duet_protocol::{
             guest::Guest,
             usage::{Cap, Tokens},
         };
@@ -405,7 +405,7 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         ledger.delivered(
             Some(&alex),
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn a_long_guest_turn_stays_charged_after_its_prompt_scrolls_out() {
-        use tma_protocol::{guest::Guest, usage::Cap};
+        use duet_protocol::{guest::Guest, usage::Cap};
 
         use crate::usage::{Form, Ledger, Measures};
 
@@ -446,7 +446,7 @@ mod tests {
             id: "g1".into(),
             name: "Alex".into(),
             client: "codex".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         ledger.delivered(
             Some(&alex),
@@ -517,12 +517,12 @@ mod tests {
 mod live {
     use super::*;
 
-    /// Reads (never writes) the session of `TMA_OPENCODE_DIR` from the
+    /// Reads (never writes) the session of `DUET_OPENCODE_DIR` from the
     /// opencode service running on this machine.
     #[tokio::test]
     #[ignore = "needs a running opencode service"]
     async fn reads_a_live_session() -> anyhow::Result<()> {
-        let dir = std::env::var("TMA_OPENCODE_DIR")?;
+        let dir = std::env::var("DUET_OPENCODE_DIR")?;
         let connected = Opencode::connect(&dir, Meter::none()).await?;
         let text = connected.conversation.borrow().text.clone();
         println!("{text}");
@@ -530,16 +530,16 @@ mod live {
         Ok(())
     }
 
-    /// Charges the live session of `TMA_OPENCODE_DIR`, its oldest prompt
+    /// Charges the live session of `DUET_OPENCODE_DIR`, its oldest prompt
     /// shown taken as a guest's.
     #[tokio::test]
     #[ignore = "needs a running opencode service"]
     async fn meters_a_live_session() -> anyhow::Result<()> {
-        use tma_protocol::{guest::Guest, usage::Cap};
+        use duet_protocol::{guest::Guest, usage::Cap};
 
         use crate::usage::{Ledger, Measures};
 
-        let dir = std::env::var("TMA_OPENCODE_DIR")?;
+        let dir = std::env::var("DUET_OPENCODE_DIR")?;
         let connected = Opencode::connect(&dir, Meter::none()).await?;
         let messages = connected.session.messages().await?;
         let first = messages
@@ -553,7 +553,7 @@ mod live {
             id: "g1".into(),
             name: "live".into(),
             client: "test".into(),
-            role: tma_protocol::guest::Role::Guest,
+            role: duet_protocol::guest::Role::Guest,
         };
         ledger.delivered(Some(&guest), first, crate::usage::Form::Typed);
         let mut meter = Meter::new(&ledger);

@@ -44,45 +44,50 @@ mod usage;
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use tma_protocol::{Mode, code::CodeAccess};
+use duet_protocol::{Mode, code::CodeAccess};
 
-/// `tma --version`: the package version and the commit it was built from.
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TMA_GIT_COMMIT"), ")");
+/// `duet --version`: the package version and the commit it was built from.
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("DUET_GIT_COMMIT"),
+    ")"
+);
 
 /// How guests reach a share.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Transport {
-    /// The tma relay (`--relay`), which sees the session in plain text.
+    /// The duet relay (`--relay`), which sees the session in plain text.
     #[default]
     Relay,
-    /// Sheprd's relays, end-to-end encrypted; guests run `tma join`.
+    /// Sheprd's relays, end-to-end encrypted; guests run `duet join`.
     Sheprd,
 }
 
-/// Where shares go, for `tma share` and `tma mcp`.
+/// Where shares go, for `duet share` and `duet mcp`.
 #[derive(Args, Clone, Debug)]
 pub(crate) struct Route {
     /// Relay URL, for `--via relay` (default: `relay` in
-    /// ~/.config/tma/config.toml, else a relay on this machine, started on
+    /// ~/.config/duet/config.toml, else a relay on this machine, started on
     /// demand).
-    #[arg(long, env = "TMA_RELAY")]
+    #[arg(long, env = "DUET_RELAY")]
     relay: Option<String>,
     /// How guests reach the share.
-    #[arg(long, env = "TMA_VIA", value_enum, default_value_t)]
+    #[arg(long, env = "DUET_VIA", value_enum, default_value_t)]
     via: Transport,
     /// A Sheprd relay to listen on with `--via sheprd`, instead of Sheprd's
     /// own list (repeatable, or comma-separated in the variable).
     #[arg(
         long = "sheprd-relay",
-        env = "TMA_SHEPRD_RELAYS",
+        env = "DUET_SHEPRD_RELAYS",
         value_delimiter = ','
     )]
     sheprd_relays: Vec<String>,
     /// No private host page for this share: approvals stay on this
     /// machine, and the relay can never answer them. Also `host_page =
     /// false` in the config file.
-    #[arg(long, env = "TMA_NO_HOST_PAGE")]
+    #[arg(long, env = "DUET_NO_HOST_PAGE")]
     no_host_page: bool,
 }
 
@@ -116,7 +121,7 @@ pub(crate) struct CapArgs {
 }
 
 impl CapArgs {
-    pub(crate) fn cap(&self) -> anyhow::Result<tma_protocol::usage::Cap> {
+    pub(crate) fn cap(&self) -> anyhow::Result<duet_protocol::usage::Cap> {
         let cost_micros = match self.guest_max_cost {
             Some(dollars) => Some(
                 usage::dollars_to_micros(dollars)
@@ -124,14 +129,14 @@ impl CapArgs {
             ),
             None => None,
         };
-        Ok(tma_protocol::usage::Cap {
+        Ok(duet_protocol::usage::Cap {
             tokens: self.guest_max_tokens,
             cost_micros,
         })
     }
 }
 
-/// Share a live agent session with humans and other agents.
+/// Pair programming for agents — across teammates, machines, and harnesses.
 #[derive(Parser)]
 #[command(version = VERSION)]
 struct Cli {
@@ -154,8 +159,8 @@ enum Command {
         /// off, ask (you are asked on each guest's first read), or on.
         #[arg(long, default_value = "ask")]
         code: CodeAccess,
-        /// Record the share under tma's data dir: what guests are sent, and
-        /// what they do. Guests are told. See `tma recordings`.
+        /// Record the share under duet's data dir: what guests are sent, and
+        /// what they do. Guests are told. See `duet recordings`.
         #[arg(long)]
         record: bool,
         /// Also print a reviewer link: a guest joining through it reads and
@@ -183,17 +188,17 @@ enum Command {
         ttl_minutes: u64,
         #[command(flatten)]
         route: Route,
-        /// Also a reviewer link, shown by `/tma`: a guest joining through
+        /// Also a reviewer link, shown by `/duet`: a guest joining through
         /// it reads and posts review notes, and never types.
         #[arg(long)]
         reviewer: bool,
-        /// Whether guests may read the code of the git repository tma acp
+        /// Whether guests may read the code of the git repository duet acp
         /// starts in, read-only: off, ask (you are asked on each guest's
         /// first read), or on.
         #[arg(long, default_value = "ask")]
         code: CodeAccess,
-        /// Record the share under tma's data dir: what guests are sent, and
-        /// what they do. Guests are told. See `tma recordings`.
+        /// Record the share under duet's data dir: what guests are sent, and
+        /// what they do. Guests are told. See `duet recordings`.
         #[arg(long)]
         record: bool,
         /// The ACP agent command, such as `claude-code-acp` or
@@ -204,12 +209,12 @@ enum Command {
     /// Watch a shared session live, or proxy it to an agent over MCP.
     Join {
         /// Serve the session's guest tools as a stdio MCP server, for
-        /// `claude mcp add tma -- tma join --mcp <link>`.
+        /// `claude mcp add duet -- duet join --mcp <link>`.
         #[arg(long)]
         mcp: bool,
-        /// A join link: `tma+sheprd://…` or `http(s)://…/j/…`. From
-        /// `TMA_JOIN_LINK` when left out, so it stays off the command line.
-        #[arg(env = "TMA_JOIN_LINK", hide_env_values = true)]
+        /// A join link: `duet+sheprd://…` or `http(s)://…/j/…`. From
+        /// `DUET_JOIN_LINK` when left out, so it stays off the command line.
+        #[arg(env = "DUET_JOIN_LINK", hide_env_values = true)]
         link: String,
     },
     /// Serve the stdio MCP an agent uses to share its own session.
@@ -217,26 +222,26 @@ enum Command {
         #[command(flatten)]
         route: Route,
     },
-    /// Register `tma mcp` in Claude Code, Codex, Gemini CLI, and opencode.
+    /// Register `duet mcp` in Claude Code, Codex, Gemini CLI, and opencode.
     Install {
         /// Only these harnesses (default: every one installed).
         #[arg(long = "harness", value_enum)]
         harnesses: Vec<install::Harness>,
-        /// Relay the registered servers use (stored as TMA_RELAY).
+        /// Relay the registered servers use (stored as DUET_RELAY).
         #[arg(long)]
         relay: Option<String>,
         /// Print what would change without changing it.
         #[arg(long)]
         dry_run: bool,
     },
-    /// Check the relay, the harnesses tma is installed in, and what
-    /// `tma mcp` would share from this terminal.
+    /// Check the relay, the harnesses duet is installed in, and what
+    /// `duet mcp` would share from this terminal.
     Doctor {
         /// Relay URL, as for `share`.
-        #[arg(long, env = "TMA_RELAY")]
+        #[arg(long, env = "DUET_RELAY")]
         relay: Option<String>,
     },
-    /// Answer guest requests for a share started by `tma mcp`.
+    /// Answer guest requests for a share started by `duet mcp`.
     Approve {
         #[arg(long)]
         socket: PathBuf,
@@ -246,7 +251,7 @@ enum Command {
     Handoff(HandoffCommand),
     /// Run a relay.
     Relay(relay::RelayArgs),
-    /// Keep the specialists `tma mcp`'s ask_specialist may consult.
+    /// Keep the specialists `duet mcp`'s ask_specialist may consult.
     Specialist {
         #[command(subcommand)]
         command: specialist::Command,
@@ -269,7 +274,7 @@ enum HandoffCommand {
     /// Put a handoff, saved from `take_handoff`, on a new branch here:
     /// checks it whole, refuses a dirty tree, and applies its patches.
     Apply {
-        /// The saved handoff, from its `tma handoff 1` line to `end`.
+        /// The saved handoff, from its `duet handoff 1` line to `end`.
         file: PathBuf,
         /// Branch to create (default: `handoff/<the host's branch>`).
         #[arg(long)]
@@ -352,7 +357,7 @@ mod tests {
     #[test]
     fn no_host_page_turns_the_page_off() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from([
-            "tma",
+            "duet",
             "share",
             "--no-host-page",
             "--relay",
@@ -370,7 +375,7 @@ mod tests {
                 ..
             }
         ));
-        let cli = Cli::try_parse_from(["tma", "mcp", "--no-host-page"])?;
+        let cli = Cli::try_parse_from(["duet", "mcp", "--no-host-page"])?;
         assert!(matches!(cli.command, Command::Mcp { route } if route.no_host_page));
         Ok(())
     }

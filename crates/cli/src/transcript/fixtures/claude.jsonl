@@ -12,6 +12,6 @@
 {"parentUuid":"u3","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"File does not exist."}]},"uuid":"u4"}
 this line is not json
 {"type":"some-future-record","payload":{"anything":[1,2,3]}}
-{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<channel source=\"tma\">hello from a guest</channel>"}]},"uuid":"u5"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<channel source=\"duet\">hello from a guest</channel>"}]},"uuid":"u5"}
 {"type":"assistant","message":{"content":"unexpected shape"}}
 {"type":"assistant","message":{"id":"msg_3","role":"assistant","content":[{"type":"text","text":"All 12 tests pass."}],"stop_reason":"end_turn"},"uuid":"r5"}

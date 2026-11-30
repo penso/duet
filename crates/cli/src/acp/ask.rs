@@ -1,14 +1,14 @@
-//! The ACP client's own permission dialog as a surface: tma asks the
+//! The ACP client's own permission dialog as a surface: duet asks the
 //! person with `session/request_permission`, as the agent asks before a
 //! tool runs, in the shared session.
 //!
 //! Every ACP client answers that request, so this surface asks whenever a
-//! session is shared. The question is a tool call of its own (`tma-...`),
+//! session is shared. The question is a tool call of its own (`duet-...`),
 //! created first so any client can draw it, then marked done or failed
 //! once answered. "No, refuse" is the first option: approving takes
 //! picking "Let it through". Notes cannot be shown without writing into
 //! the conversation, so this surface never counts as showing: auto mode
-//! asks for every guest prompt here. Notes are kept for `/tma` instead.
+//! asks for every guest prompt here. Notes are kept for `/duet` instead.
 //!
 //! An answer faster than a person could give it (a client that approves
 //! everything by itself) is not taken: the question is asked once more,
@@ -28,9 +28,9 @@ use agent_client_protocol::v1::schema::{
     SessionNotification, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
+use duet_protocol::visibility::Reach;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use tma_protocol::visibility::Reach;
 
 use super::{command, proxy::Proxy};
 use crate::{
@@ -39,8 +39,8 @@ use crate::{
     surface::{Asked, Request, Surface},
 };
 
-const ALLOW: &str = "tma-allow";
-const REFUSE: &str = "tma-refuse";
+const ALLOW: &str = "duet-allow";
+const REFUSE: &str = "duet-refuse";
 
 /// How many times a question is asked before fast answers mean the client
 /// answers by itself.
@@ -129,7 +129,7 @@ impl Surface for ClientDialog {
                     return Answer::Unavailable;
                 };
                 // Whether it counts is decided first: the card then says
-                // what tma did with the answer, not what the client sent.
+                // what duet did with the answer, not what the client sent.
                 let counts = started.elapsed() >= human_delay;
                 // An allow that came after a switch of session delivers
                 // nothing: the card says so, never "allowed".
@@ -160,7 +160,7 @@ impl Surface for ClientDialog {
                 }
             }
             tracing::debug!(
-                "the ACP client answers tma's questions by itself; not asking it again"
+                "the ACP client answers duet's questions by itself; not asking it again"
             );
             automatic.store(true, Ordering::Relaxed);
             Answer::Unavailable
@@ -179,7 +179,7 @@ async fn ask_once(
 ) -> Option<(Answer, Card)> {
     let client = proxy.client();
     let id = client.next_id();
-    let call_id = id.as_str().unwrap_or("tma").to_owned();
+    let call_id = id.as_str().unwrap_or("duet").to_owned();
     let content: Vec<ToolCallContent> = vec![ContentBlock::from(
         "From a guest of your shared session, not from you. Refuse unless you want your agent to \
          act on it.",

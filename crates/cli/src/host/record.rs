@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     wire::{Outcome, TermSize, View},
 };
@@ -50,8 +50,8 @@ pub(super) fn open_local(
     label: &str,
     view: View,
     record: bool,
-) -> tma_relay::local::Opened {
-    let opened = tma_relay::local::open(mode, ttl, size, label, view);
+) -> duet_relay::local::Opened {
+    let opened = duet_relay::local::open(mode, ttl, size, label, view);
     opened.session.set_recorded(record);
     opened
 }

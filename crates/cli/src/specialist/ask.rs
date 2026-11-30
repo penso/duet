@@ -11,13 +11,13 @@ use std::{
     time::Duration,
 };
 
-use futures_util::future::BoxFuture;
-use serde::Deserialize;
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     visibility::Reach as SurfaceReach,
     wire::{MAX_CONVERSATION_BYTES, TermSize, View},
 };
+use futures_util::future::BoxFuture;
+use serde::Deserialize;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
@@ -82,7 +82,7 @@ pub(crate) async fn ask(
             .collect();
         return Err(match names.is_empty() {
             true => {
-                "No specialists are set up: the user adds them with `tma specialist add`.".into()
+                "No specialists are set up: the user adds them with `duet specialist add`.".into()
             },
             false => format!(
                 "No specialist named `{}`. Known: {}.",
@@ -216,9 +216,9 @@ pub(crate) async fn ask(
         Ended::Answered { text, cut } => {
             record.outcome = "answered";
             record.answer_chars = text.chars().count();
-            record.injection = tma_protocol::injection::scan(&text)
+            record.injection = duet_protocol::injection::scan(&text)
                 .into_iter()
-                .map(tma_protocol::injection::Flag::label)
+                .map(duet_protocol::injection::Flag::label)
                 .collect();
             Ok(message::framed(&specialist.name, &text, cut))
         },
@@ -331,7 +331,7 @@ fn offer() -> host::Offer {
     host::Offer {
         reviewers: false,
         admit: Some(1),
-        code: tma_protocol::code::CodeAccess::Off,
+        code: duet_protocol::code::CodeAccess::Off,
         ..host::Offer::default()
     }
 }
@@ -408,7 +408,7 @@ impl Opening<'_> {
         let surface = NotesOnly(Elicitation::new(self.peer.clone(), false));
         let supervisor = Supervisor::new(vec![Arc::new(surface)]);
         // Read-only for its one guest, which never types: nothing to count.
-        let ledger = crate::usage::Ledger::new(tma_protocol::usage::Cap::default());
+        let ledger = crate::usage::Ledger::new(duet_protocol::usage::Cap::default());
         let task = tokio::spawn(link.run(events_rx, events_tx.clone(), sink, supervisor, ledger));
         let watcher = tokio::spawn(watch(
             watch_rx,
@@ -530,7 +530,7 @@ mod tests {
         let offer = offer();
         assert!(!offer.reviewers);
         assert_eq!(offer.admit, Some(1));
-        assert_eq!(offer.code, tma_protocol::code::CodeAccess::Off);
+        assert_eq!(offer.code, duet_protocol::code::CodeAccess::Off);
     }
     use crate::{
         mcp_peer::{Client, tests::pair},

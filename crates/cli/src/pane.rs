@@ -1,12 +1,12 @@
 //! A terminal multiplexer pane the agent already runs in: tmux or Herdr.
 //!
-//! `tma mcp` runs as a child of the agent, so it inherits the pane's
+//! `duet mcp` runs as a child of the agent, so it inherits the pane's
 //! environment and can find, read, and type into that pane through the
 //! multiplexer's own CLI.
 
 use anyhow::{Context, bail};
+use duet_protocol::{Key, wire::TermSize};
 use serde_json::Value;
-use tma_protocol::{Key, wire::TermSize};
 use tokio::process::Command;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,8 +55,8 @@ impl Pane {
             });
         }
         bail!(
-            "this session is not in a tmux or Herdr pane, so tma cannot see its screen. \
-             Run the agent with `tma share -- <agent>` instead."
+            "this session is not in a tmux or Herdr pane, so duet cannot see its screen. \
+             Run the agent with `duet share -- <agent>` instead."
         )
     }
 
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn shell_quoting_is_safe() {
-        assert_eq!(shell_quote("/usr/bin/tma"), "/usr/bin/tma");
+        assert_eq!(shell_quote("/usr/bin/duet"), "/usr/bin/duet");
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote("$(rm -rf /)"), "'$(rm -rf /)'");

@@ -20,8 +20,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use duet_protocol::{Mode, wire::View};
 use serde::Serialize;
-use tma_protocol::{Mode, wire::View};
 
 pub(crate) use desk::Desk;
 pub(crate) use viewer::page as viewer_page;
@@ -37,11 +37,11 @@ pub(crate) const CSP: &str = "default-src 'none'; script-src 'self'; style-src '
                               connect-src 'self'; img-src 'self'; base-uri 'none'; \
                               form-action 'none'; frame-ancestors 'none'";
 
-const SCRIPT: &str = include_str!("assets/tma.js");
-const STYLE: &str = include_str!("assets/tma.css");
+const SCRIPT: &str = include_str!("assets/duet.js");
+const STYLE: &str = include_str!("assets/duet.css");
 
 /// What another local server needs to show a terminal the way the viewer
-/// does: `tma replay --serve` plays recordings with it.
+/// does: `duet replay --serve` plays recordings with it.
 pub mod viewer_assets {
     /// The pages' script: it draws each state from `<page>/events`.
     pub const SCRIPT: &str = super::SCRIPT;
@@ -73,11 +73,11 @@ pub(crate) fn routes() -> Router<AppState> {
 pub(crate) fn assets() -> Router<AppState> {
     Router::new()
         .route(
-            "/static/tma.js",
+            "/static/duet.js",
             get(|| async { asset("text/javascript; charset=utf-8", SCRIPT) }),
         )
         .route(
-            "/static/tma.css",
+            "/static/duet.css",
             get(|| async { asset("text/css; charset=utf-8", STYLE) }),
         )
         // Browsers ask for it; the pages have no icon.
@@ -279,7 +279,7 @@ mod tests {
             for handler in ["onclick", "onerror", "onload", "javascript:"] {
                 assert!(!page.contains(handler), "inline handler {handler}");
             }
-            assert!(page.contains(r#"<script src="/static/tma.js" defer></script>"#));
+            assert!(page.contains(r#"<script src="/static/duet.js" defer></script>"#));
         }
     }
 }

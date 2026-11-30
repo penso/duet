@@ -3,8 +3,8 @@
 //! does (`rights::tools::confirm`): a guest past its cap could have asked
 //! the host's agent to raise it.
 
+use duet_protocol::usage::{Cap, describe_cap};
 use serde_json::Value;
-use tma_protocol::usage::{Cap, describe_cap};
 
 use super::{Ledger, dollars_to_micros, loosens};
 use crate::{guests, host::Event, rights::tools::Share};
@@ -71,11 +71,11 @@ pub(crate) fn cap_of(tokens: Option<u64>, dollars: Option<f64>) -> Result<Cap, S
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-    use tma_protocol::{
+    use duet_protocol::{
         Mode,
         guest::{Guest, GuestStatus, Role},
     };
+    use serde_json::json;
     use tokio::sync::mpsc;
 
     use super::*;
@@ -207,7 +207,7 @@ mod tests {
         Ok(())
     }
 
-    /// `share_guests` (and `/tma guests` in ACP) shows each guest's usage
+    /// `share_guests` (and `/duet guests` in ACP) shows each guest's usage
     /// after its rights (#23).
     #[test]
     fn the_guest_list_shows_usage_after_rights() {

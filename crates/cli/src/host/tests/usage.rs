@@ -48,7 +48,7 @@ async fn a_guest_past_its_cap_is_refused_before_anyone_is_asked() -> anyhow::Res
     meter.spend(
         None,
         Spent {
-            tokens: tma_protocol::usage::Tokens {
+            tokens: duet_protocol::usage::Tokens {
                 input: 5_000,
                 output: 0,
             },
@@ -131,7 +131,7 @@ async fn a_prompt_sheprd_refuses_is_not_counted() -> anyhow::Result<()> {
 }
 
 /// A relay too old to name guests gets no prompt through a capped share:
-/// tma could not charge it to anyone.
+/// duet could not charge it to anyone.
 #[tokio::test]
 async fn a_capped_share_refuses_input_from_no_guest() {
     let asked = Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
@@ -195,7 +195,7 @@ async fn the_host_page_is_not_asked_about_a_capped_guest() -> anyhow::Result<()>
     meter.spend(
         None,
         Spent {
-            tokens: tma_protocol::usage::Tokens {
+            tokens: duet_protocol::usage::Tokens {
                 input: 5_000,
                 output: 0,
             },
@@ -252,7 +252,7 @@ async fn a_typed_prompt_is_counted_by_its_framed_line() -> anyhow::Result<()> {
     );
     let line = String::from_utf8(keys.recv()?)?;
     assert!(
-        line.starts_with("[tma guest prompt from guest Alex (codex, g1)"),
+        line.starts_with("[duet guest prompt from guest Alex (codex, g1)"),
         "{line}"
     );
     assert!(ledger.budget(Some(&alex())).1.waiting);
@@ -262,7 +262,7 @@ async fn a_typed_prompt_is_counted_by_its_framed_line() -> anyhow::Result<()> {
     meter.spend(
         None,
         Spent {
-            tokens: tma_protocol::usage::Tokens {
+            tokens: duet_protocol::usage::Tokens {
                 input: 10,
                 output: 0,
             },
@@ -274,7 +274,7 @@ async fn a_typed_prompt_is_counted_by_its_framed_line() -> anyhow::Result<()> {
     meter.spend(
         None,
         Spent {
-            tokens: tma_protocol::usage::Tokens {
+            tokens: duet_protocol::usage::Tokens {
                 input: 300,
                 output: 0,
             },
@@ -310,7 +310,7 @@ async fn a_forwarded_review_note_is_the_persons_turn() -> anyhow::Result<()> {
     meter.spend(
         None,
         Spent {
-            tokens: tma_protocol::usage::Tokens {
+            tokens: duet_protocol::usage::Tokens {
                 input: 400,
                 output: 0,
             },
@@ -340,7 +340,7 @@ async fn the_link_tells_the_guest_and_the_person_about_caps() -> anyhow::Result<
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
 
-    let dir = std::env::temp_dir().join(format!("tma-host-caps-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("duet-host-caps-{}", std::process::id()));
     let (link, mut relay) = fake_relay_recording(Some(Store::at(dir.clone()))).await?;
     let path = link.recording.clone().context("not recording")?;
     let ledger = capped();
@@ -350,7 +350,7 @@ async fn the_link_tells_the_guest_and_the_person_about_caps() -> anyhow::Result<
     meter.spend(
         None,
         Spent {
-            tokens: tma_protocol::usage::Tokens {
+            tokens: duet_protocol::usage::Tokens {
                 input: 5_000,
                 output: 0,
             },
@@ -389,7 +389,7 @@ async fn the_link_tells_the_guest_and_the_person_about_caps() -> anyhow::Result<
     assert!(
         matches!(
             sent.iter().rev().nth(1),
-            Some(HostMessage::Usage { guest, usage }) if guest == "g1" && usage.budget() == tma_protocol::usage::Budget::Reached
+            Some(HostMessage::Usage { guest, usage }) if guest == "g1" && usage.budget() == duet_protocol::usage::Budget::Reached
         ),
         "the relay got no usage right before the refusal: {sent:?}"
     );

@@ -13,12 +13,12 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
-use tma_protocol::{
+use duet_protocol::{
     guest::GuestStatus,
     wire::{PageCommand, RelayMessage},
 };
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use super::{
     Snapshot,

@@ -1,6 +1,6 @@
-//! `tma mcp`'s side of a two-way JSON-RPC connection over stdio.
+//! `duet mcp`'s side of a two-way JSON-RPC connection over stdio.
 //!
-//! The client (the harness) calls tools; tma also sends it requests of its
+//! The client (the harness) calls tools; duet also sends it requests of its
 //! own (`elicitation/create`) and notifications (`notifications/message`,
 //! Claude Code channel events). One writer task owns stdout and every
 //! outgoing line goes through it; the reader hands responses to the
@@ -18,7 +18,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::catalog::TmaCommand;
+use crate::catalog::DuetCommand;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
@@ -34,11 +34,11 @@ pub(crate) struct Client {
     pub(crate) version: Option<String>,
     /// It takes `elicitation/create` requests in form mode.
     pub(crate) elicitation_form: bool,
-    /// It feeds tma its own conversation and takes guest prompts
+    /// It feeds duet its own conversation and takes guest prompts
     /// (`client_source`).
     pub(crate) feeds_source: bool,
-    /// How its user types tma's command: `$tma` in Codex, else `/tma`.
-    pub(crate) command: TmaCommand,
+    /// How its user types duet's command: `$duet` in Codex, else `/duet`.
+    pub(crate) command: DuetCommand,
 }
 
 impl Client {
@@ -52,7 +52,7 @@ impl Client {
             && (elicitation.get("form").is_some() || elicitation.get("url").is_none());
         let name = text(&info["name"]);
         Self {
-            command: TmaCommand::of_client(name.as_deref()),
+            command: DuetCommand::of_client(name.as_deref()),
             name,
             version: text(&info["version"]),
             elicitation_form,
@@ -163,7 +163,10 @@ impl Peer {
 
     /// Send a request to the client and wait for its result.
     pub(crate) async fn request(&self, method: &str, params: Value, timeout: Duration) -> Reply {
-        let id = format!("tma-{}", self.0.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+        let id = format!(
+            "duet-{}",
+            self.0.next_id.fetch_add(1, Ordering::Relaxed) + 1
+        );
         let (tx, rx) = oneshot::channel();
         locked(&self.0.pending).insert(id.clone(), tx);
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -241,38 +244,38 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// The client's end of a peer under test: lines tma wrote, and a way
-    /// to write lines to tma.
+    /// The client's end of a peer under test: lines duet wrote, and a way
+    /// to write lines to duet.
     pub(crate) struct FakeClient {
-        pub(crate) from_tma: Lines<BufReader<ReadHalf<DuplexStream>>>,
-        pub(crate) to_tma: WriteHalf<DuplexStream>,
+        pub(crate) from_duet: Lines<BufReader<ReadHalf<DuplexStream>>>,
+        pub(crate) to_duet: WriteHalf<DuplexStream>,
     }
 
     impl FakeClient {
         pub(crate) async fn next(&mut self) -> anyhow::Result<Value> {
-            let line = tokio::time::timeout(Duration::from_secs(5), self.from_tma.next_line())
+            let line = tokio::time::timeout(Duration::from_secs(5), self.from_duet.next_line())
                 .await??
-                .ok_or_else(|| anyhow::anyhow!("tma closed"))?;
+                .ok_or_else(|| anyhow::anyhow!("duet closed"))?;
             Ok(serde_json::from_str(&line)?)
         }
 
         pub(crate) async fn send(&mut self, message: Value) -> anyhow::Result<()> {
-            self.to_tma
+            self.to_duet
                 .write_all(format!("{message}\n").as_bytes())
                 .await?;
-            Ok(self.to_tma.flush().await?)
+            Ok(self.to_duet.flush().await?)
         }
     }
 
     /// A peer wired to a fake client, and the requests the peer receives.
     pub(crate) fn pair() -> (Peer, mpsc::Receiver<Value>, FakeClient) {
-        let (tma_side, client_side) = tokio::io::duplex(64 * 1024);
-        let (tma_read, tma_write) = tokio::io::split(tma_side);
+        let (duet_side, client_side) = tokio::io::duplex(64 * 1024);
+        let (duet_read, duet_write) = tokio::io::split(duet_side);
         let (client_read, client_write) = tokio::io::split(client_side);
-        let (peer, requests) = Peer::spawn(BufReader::new(tma_read), tma_write);
+        let (peer, requests) = Peer::spawn(BufReader::new(duet_read), duet_write);
         let client = FakeClient {
-            from_tma: BufReader::new(client_read).lines(),
-            to_tma: client_write,
+            from_duet: BufReader::new(client_read).lines(),
+            to_duet: client_write,
         };
         (peer, requests, client)
     }
@@ -293,7 +296,7 @@ pub(crate) mod tests {
         assert!(Client::from_initialize(&both).elicitation_form);
         assert!(!Client::from_initialize(&json!({})).elicitation_form);
         assert!(!client.feeds_source);
-        let pi = json!({ "capabilities": { "experimental": { "tma/source": {} } } });
+        let pi = json!({ "capabilities": { "experimental": { "duet/source": {} } } });
         assert!(Client::from_initialize(&pi).feeds_source);
     }
 
@@ -312,7 +315,7 @@ pub(crate) mod tests {
         let client = Client::from_initialize(&tui);
         assert_eq!(client.name.as_deref(), Some("codex-mcp-client"));
         assert!(client.elicitation_form);
-        assert_eq!(client.command, TmaCommand::Skill);
+        assert_eq!(client.command, DuetCommand::Skill);
         // A Codex that declares no elicitation is never asked.
         let older = json!({
             "capabilities": {},
@@ -346,7 +349,7 @@ pub(crate) mod tests {
         assert_eq!(client.next().await?["id"], 7);
         // An answer to an id nobody waits for is dropped, not passed on.
         client
-            .send(json!({ "jsonrpc": "2.0", "id": "tma-99", "result": {} }))
+            .send(json!({ "jsonrpc": "2.0", "id": "duet-99", "result": {} }))
             .await?;
         client
             .send(json!({ "jsonrpc": "2.0", "id": sent["id"], "result": { "action": "accept" } }))

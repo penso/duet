@@ -1,6 +1,6 @@
 //! The host's half of `Offer::admit`: the relay is told, and an
 //! end-to-end session applies it itself. The relay's own half is tested
-//! in `tma-relay`; without either, a second guest could slip in before the
+//! in `duet-relay`; without either, a second guest could slip in before the
 //! lock that follows the first join.
 
 use super::*;

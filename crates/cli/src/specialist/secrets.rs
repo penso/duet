@@ -1,5 +1,5 @@
 //! What never leaves for a specialist: files named like secrets, and text
-//! holding a credential tma can recognise. Checks are deliberately
+//! holding a credential duet can recognise. Checks are deliberately
 //! conservative (well-known token shapes and private keys), so a hit is
 //! almost always real; the person still reviews everything sent.
 

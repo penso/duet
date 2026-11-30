@@ -1,22 +1,22 @@
 /**
- * tma for pi: share this pi session with another person or agent.
+ * duet for pi: share this pi session with another person or agent.
  *
- * tma-pi-extension (`tma doctor` looks for this marker)
+ * duet-pi-extension (`duet doctor` looks for this marker)
  *
- * pi has no MCP elicitation, so this extension runs `tma mcp` as its own
+ * pi has no MCP elicitation, so this extension runs `duet mcp` as its own
  * child and is its MCP client:
  *
- * - `/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record]`,
- *   `/tma status|stop|guests|guest-mode|limits|rules|kick <guest>|lock|unlock|audit|reviews|forward <n>|handoff`,
- *   `/tma room [text | mute <guest> | unmute <guest> | close | open]`, and the same
+ * - `/duet share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record]`,
+ *   `/duet status|stop|guests|guest-mode|limits|rules|kick <guest>|lock|unlock|audit|reviews|forward <n>|handoff`,
+ *   `/duet room [text | mute <guest> | unmute <guest> | close | open]`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
- *   tma as it changes (no reasoning);
- * - every guest request tma asks about shows as a pi dialog with the whole
+ *   duet as it changes (no reasoning);
+ * - every guest request duet asks about shows as a pi dialog with the whole
  *   text, labelled as coming from a guest, refusal first: pi's own confirm
  *   preselects Yes, so an Enter meant for the editor would approve it, and
  *   here it refuses instead; joins, leaves, and
- *   other tma notes show as notifications, and the footer says while the
+ *   other duet notes show as notifications, and the footer says while the
  *   session is shared;
  * - prompts you approve (or that the mode lets through after you saw them)
  *   are queued into this session as follow-up user messages, framed as a
@@ -26,8 +26,8 @@
  * question nobody answers in time is refused. The share ends with the pi
  * session (/new, /resume, /reload, or quitting).
  *
- * Installed by `tma install --harness pi`. To try it without installing:
- * `pi -e <path to this file>`, with `tma` on PATH or `TMA_BIN` set.
+ * Installed by `duet install --harness pi`. To try it without installing:
+ * `pi -e <path to this file>`, with `duet` on PATH or `DUET_BIN` set.
  */
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
@@ -35,28 +35,28 @@ import { createInterface } from "node:readline";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-// `tma install` fills these in.
+// `duet install` fills these in.
 const INSTALLED_EXE: string | undefined = undefined;
 const INSTALLED_RELAY: string | undefined = undefined;
 
-/** Tools of `tma mcp` that only make sense for harnesses without delivery, and `share_cap`: pi sends no usage, so no cap could apply. */
+/** Tools of `duet mcp` that only make sense for harnesses without delivery, and `share_cap`: pi sends no usage, so no cap could apply. */
 const SKIPPED_TOOLS = new Set(["share_inbox", "share_wait", "share_post", "share_cap"]);
 
-/** tma waits 110 s for an answer; close the dialog before it gives up. */
+/** duet waits 110 s for an answer; close the dialog before it gives up. */
 const ANSWER_MS = 100_000;
 
-/** Entries sent to tma; it keeps 80. */
+/** Entries sent to duet; it keeps 80. */
 const MAX_ITEMS = 80;
 
 /** How long conversation updates settle before they are sent. */
 const SETTLE_MS = 250;
 
-/** How tma frames a guest's prompt (`framing::block`): an opening tag naming
+/** How duet frames a guest's prompt (`framing::block`): an opening tag naming
  * the guest, a note, a blank line, the text, and the closing tag. */
-const GUEST_OPEN = '<tma-guest-prompt from="';
-const GUEST_CLOSE = "\n</tma-guest-prompt>";
+const GUEST_OPEN = '<duet-guest-prompt from="';
+const GUEST_CLOSE = "\n</duet-guest-prompt>";
 
-/** The guest and text of a prompt tma framed, or undefined for anyone else's. */
+/** The guest and text of a prompt duet framed, or undefined for anyone else's. */
 function guestPrompt(text: string): { name: string; text: string } | undefined {
 	if (!text.startsWith(GUEST_OPEN) || !text.endsWith(GUEST_CLOSE)) return undefined;
 	const nameEnd = text.indexOf('">', GUEST_OPEN.length);
@@ -71,7 +71,7 @@ function guestPrompt(text: string): { name: string; text: string } | undefined {
 const MODES = ["read-only", "ask", "auto", "bypass"];
 const COMMANDS = ["share", "status", "stop", "guests", "guest-mode", "limits", "rules", "kick", "lock", "unlock", "audit", "room", "reviews", "forward", "handoff"];
 
-/** Words of a `/tma` command line; "double" or 'single' quotes keep spaces. */
+/** Words of a `/duet` command line; "double" or 'single' quotes keep spaces. */
 function words(line: string): string[] {
 	const found: string[] = [];
 	for (const match of line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
@@ -80,27 +80,27 @@ function words(line: string): string[] {
 	return found;
 }
 
-/** `/tma limits [prompts N] [chars N] [per-minute N]`: what `share_limits` takes. */
+/** `/duet limits [prompts N] [chars N] [per-minute N]`: what `share_limits` takes. */
 function limits(rest: string[]): Json | string {
 	const keys: Record<string, string> = { prompts: "max_prompts", chars: "max_prompt_chars", "per-minute": "requests_per_minute" };
 	const call: Json = {};
 	for (let i = 0; i < rest.length; i += 2) {
 		const key = keys[rest[i]];
 		const value = rest[i + 1];
-		if (!key || value === undefined || !/^\d+$/.test(value)) return "usage: /tma limits [prompts N] [chars N] [per-minute N]";
+		if (!key || value === undefined || !/^\d+$/.test(value)) return "usage: /duet limits [prompts N] [chars N] [per-minute N]";
 		call[key] = Number(value);
 	}
 	return call;
 }
 
-/** `/tma rules [deny <pattern>]... [allow <pattern>]... [questions-only]`: what `share_rules` takes. */
+/** `/duet rules [deny <pattern>]... [allow <pattern>]... [questions-only]`: what `share_rules` takes. */
 function rules(rest: string[]): Json | string {
 	const call: Json = { deny: [], allow: [], questions_only: false };
 	for (let i = 0; i < rest.length; i++) {
 		const word = rest[i];
 		if (word === "questions-only") call.questions_only = true;
 		else if ((word === "deny" || word === "allow") && rest[i + 1] !== undefined) call[word].push(rest[++i]);
-		else return 'usage: /tma rules [deny "<pattern>"]... [allow "<pattern>"]... [questions-only]';
+		else return 'usage: /duet rules [deny "<pattern>"]... [allow "<pattern>"]... [questions-only]';
 	}
 	return call;
 }
@@ -122,8 +122,8 @@ interface ToolResult {
 	isError: boolean;
 }
 
-/** A JSON-RPC connection to `tma mcp` over its stdio. */
-class Tma {
+/** A JSON-RPC connection to `duet mcp` over its stdio. */
+class Duet {
 	private child: ChildProcessWithoutNullStreams;
 	private nextId = 0;
 	private pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
@@ -137,7 +137,7 @@ class Tma {
 		private onExit: () => void,
 	) {
 		const env = { ...process.env };
-		if (INSTALLED_RELAY && !env.TMA_RELAY) env.TMA_RELAY = INSTALLED_RELAY;
+		if (INSTALLED_RELAY && !env.DUET_RELAY) env.DUET_RELAY = INSTALLED_RELAY;
 		this.child = spawn(exe, ["mcp"], { env, stdio: ["pipe", "pipe", "pipe"] });
 		this.child.on("error", (error) => {
 			this.stderr.push(String(error));
@@ -154,7 +154,7 @@ class Tma {
 	private close() {
 		if (this.exited) return;
 		this.exited = true;
-		const why = new Error(`tma mcp exited${this.stderr.length ? `: ${this.stderr.join("\n")}` : ""}`);
+		const why = new Error(`duet mcp exited${this.stderr.length ? `: ${this.stderr.join("\n")}` : ""}`);
 		for (const waiting of this.pending.values()) waiting.reject(why);
 		this.pending.clear();
 		this.onExit();
@@ -176,7 +176,7 @@ class Tma {
 			const waiting = this.pending.get(message.id);
 			if (!waiting) return;
 			this.pending.delete(message.id);
-			if (message.error) waiting.reject(new Error(message.error.message ?? "tma error"));
+			if (message.error) waiting.reject(new Error(message.error.message ?? "duet error"));
 			else waiting.resolve(message.result);
 			return;
 		}
@@ -191,7 +191,7 @@ class Tma {
 	}
 
 	request(method: string, params: Json = {}): Promise<Json> {
-		if (this.exited) return Promise.reject(new Error("tma mcp is not running"));
+		if (this.exited) return Promise.reject(new Error("duet mcp is not running"));
 		const id = ++this.nextId;
 		return new Promise((resolve, reject) => {
 			this.pending.set(id, { resolve, reject });
@@ -214,7 +214,7 @@ class Tma {
 
 	stop() {
 		if (this.exited) return;
-		// Closing stdin ends `tma mcp`, which stops the share.
+		// Closing stdin ends `duet mcp`, which stops the share.
 		this.child.stdin.end();
 		setTimeout(() => {
 			if (!this.exited) this.child.kill();
@@ -240,7 +240,7 @@ function toolTitle(name: string, args: Json): string {
 	return `${name}: ${line.length > 200 ? `${line.slice(0, 200)}…` : line}`;
 }
 
-/** The current branch as tma's conversation entries, newest last. */
+/** The current branch as duet's conversation entries, newest last. */
 function snapshot(ctx: ExtensionContext): Json[] {
 	const items: Json[] = [];
 	const results = new Map<string, boolean>();
@@ -260,7 +260,7 @@ function snapshot(ctx: ExtensionContext): Json[] {
 			const text = contentText(message.content);
 			const guest = guestPrompt(text);
 			if (guest) {
-				items.push({ type: "guest", name: `${guest.name} via tma`, text: guest.text });
+				items.push({ type: "guest", name: `${guest.name} via duet`, text: guest.text });
 			} else {
 				items.push({ type: "person", text });
 			}
@@ -282,7 +282,7 @@ function snapshot(ctx: ExtensionContext): Json[] {
 }
 
 export default function (pi: ExtensionAPI) {
-	let tma: Tma | undefined;
+	let duet: Duet | undefined;
 	let ui: ExtensionContext | undefined;
 	let shared = false;
 	let mode = "read-only";
@@ -290,18 +290,18 @@ export default function (pi: ExtensionAPI) {
 	let settle: ReturnType<typeof setTimeout> | undefined;
 	let latest: ExtensionContext | undefined;
 	let registered = false;
-	/** Questions are shown one at a time, in the order tma asks. */
+	/** Questions are shown one at a time, in the order duet asks. */
 	let questions: Promise<unknown> = Promise.resolve();
 
-	const exe = process.env.TMA_BIN ?? INSTALLED_EXE ?? "tma";
+	const exe = process.env.DUET_BIN ?? INSTALLED_EXE ?? "duet";
 
 	function setStatus() {
-		ui?.ui.setStatus("tma", shared ? `tma: shared (${mode})` : undefined);
+		ui?.ui.setStatus("duet", shared ? `duet: shared (${mode})` : undefined);
 	}
 
 	function sendConversation(ctx: ExtensionContext | undefined) {
-		if (!tma || !ctx) return;
-		tma.notify("notifications/tma/conversation", {
+		if (!duet || !ctx) return;
+		duet.notify("notifications/duet/conversation", {
 			items: snapshot(ctx),
 			status: working ? "working" : "idle",
 		});
@@ -323,7 +323,7 @@ export default function (pi: ExtensionAPI) {
 			const left = deadline - Date.now();
 			if (!ui?.hasUI || left <= 0) throw new Error("nobody answered");
 			const signal = AbortSignal.timeout(left);
-			const allowed = await ask(ui, "tma asks", String(params?.message ?? ""), signal);
+			const allowed = await ask(ui, "duet asks", String(params?.message ?? ""), signal);
 			if (signal.aborted) throw new Error("nobody answered in time");
 			return allowed ? { action: "accept", content: { allow: true } } : { action: "decline" };
 		});
@@ -344,7 +344,7 @@ export default function (pi: ExtensionAPI) {
 		switch (method) {
 			case "elicitation/create":
 				return elicit(params);
-			case "tma/prompt":
+			case "duet/prompt":
 				return deliver(params);
 			case "ping":
 				return {};
@@ -355,27 +355,27 @@ export default function (pi: ExtensionAPI) {
 
 	function onNotification(method: string, params: Json) {
 		if (method === "notifications/message" && typeof params?.data === "string") {
-			ui?.ui.notify(`tma: ${params.data}`, "info");
+			ui?.ui.notify(`duet: ${params.data}`, "info");
 		}
 	}
 
-	async function start(ctx: ExtensionContext): Promise<Tma> {
-		if (tma && !tma.exited) return tma;
-		const connection = new Tma(exe, onRequest, onNotification, () => {
-			if (tma === connection) {
-				tma = undefined;
-				if (shared) ui?.ui.notify("tma: sharing ended (tma mcp exited)", "warning");
+	async function start(ctx: ExtensionContext): Promise<Duet> {
+		if (duet && !duet.exited) return duet;
+		const connection = new Duet(exe, onRequest, onNotification, () => {
+			if (duet === connection) {
+				duet = undefined;
+				if (shared) ui?.ui.notify("duet: sharing ended (duet mcp exited)", "warning");
 				shared = false;
 				setStatus();
 			}
 		});
-		tma = connection;
+		duet = connection;
 		await connection.request("initialize", {
 			protocolVersion: "2025-06-18",
-			clientInfo: { name: "pi", version: "tma-extension" },
+			clientInfo: { name: "pi", version: "duet-extension" },
 			capabilities: {
 				...(ctx.hasUI ? { elicitation: { form: {} } } : {}),
-				experimental: { "tma/source": {} },
+				experimental: { "duet/source": {} },
 			},
 		});
 		connection.notify("notifications/initialized");
@@ -386,14 +386,14 @@ export default function (pi: ExtensionAPI) {
 		return connection;
 	}
 
-	async function registerTools(connection: Tma) {
+	async function registerTools(connection: Duet) {
 		const listed = await connection.request("tools/list");
 		for (const tool of listed?.tools ?? []) {
 			if (SKIPPED_TOOLS.has(tool.name)) continue;
 			pi.registerTool({
 				name: tool.name,
-				label: `tma ${tool.name.replace(/^share_?/, "") || "share"}`,
-				description: `${tool.description} (tma)`,
+				label: `duet ${tool.name.replace(/^share_?/, "") || "share"}`,
+				description: `${tool.description} (duet)`,
 				parameters: tool.inputSchema,
 				async execute(_id: string, params: Json, _signal: unknown, _update: unknown, ctx: ExtensionContext) {
 					const result = await run(ctx, tool.name, params ?? {}, true);
@@ -404,7 +404,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	/** Call a tma tool, for the model (`fromModel`) or for `/tma`. */
+	/** Call a duet tool, for the model (`fromModel`) or for `/duet`. */
 	async function run(ctx: ExtensionContext, name: string, args: Json, fromModel: boolean): Promise<ToolResult> {
 		ui = ctx;
 		// Always ask: `shared` is only this extension's view, and a share can
@@ -413,8 +413,8 @@ export default function (pi: ExtensionAPI) {
 			const what = `${args.mode ?? "read-only"}, ${args.ttl_minutes ?? 30} minutes${args.via ? `, via ${args.via}` : ""}, code ${args.code ?? "ask"}${args.reviewer ? ", with a reviewer link" : ""}${args.record ? ", recorded on this machine" : ""}`;
 			const allowed = await ask(
 				ctx,
-				"tma: share this session?",
-				`The agent wants to share this pi session with tma (${what}). Guests will read the conversation${args.code === "off" ? "" : ", and may read this repository's code"}.`,
+				"duet: share this session?",
+				`The agent wants to share this pi session with duet (${what}). Guests will read the conversation${args.code === "off" ? "" : ", and may read this repository's code"}.`,
 			);
 			if (!allowed) return { text: "The user did not allow sharing this session.", isError: true };
 		}
@@ -430,7 +430,7 @@ export default function (pi: ExtensionAPI) {
 		return result;
 	}
 
-	/** `/tma <command>` as tool calls. */
+	/** `/duet <command>` as tool calls. */
 	function parse(args: string): { name: string; args: Json } | string {
 		const [command = "", ...rest] = words(args.trim());
 		switch (command) {
@@ -462,7 +462,7 @@ export default function (pi: ExtensionAPI) {
 					else if (/^\d+$/.test(word)) call.minutes = Number(word);
 					else guest.push(word);
 				}
-				if (!call.mode) return "say which mode: /tma guest-mode [guest] <read-only|ask|auto|bypass|default> [minutes]";
+				if (!call.mode) return "say which mode: /duet guest-mode [guest] <read-only|ask|auto|bypass|default> [minutes]";
 				if (guest.length) call.guest = guest.join(" ");
 				return { name: "share_guest_mode", args: call };
 			}
@@ -474,9 +474,9 @@ export default function (pi: ExtensionAPI) {
 			case "forward":
 				return /^\d+$/.test(rest[0] ?? "")
 					? { name: "share_forward_review", args: { id: Number(rest[0]) } }
-					: "say which note: /tma forward <number from /tma reviews>";
+					: "say which note: /duet forward <number from /duet reviews>";
 			case "kick":
-				return rest.length ? { name: "share_kick", args: { guest: rest.join(" ") } } : "say which guest: /tma kick <name or id>";
+				return rest.length ? { name: "share_kick", args: { guest: rest.join(" ") } } : "say which guest: /duet kick <name or id>";
 			case "lock":
 				return { name: "share_lock", args: { locked: true } };
 			case "unlock":
@@ -495,7 +495,7 @@ export default function (pi: ExtensionAPI) {
 				if (sub === "mute" || sub === "unmute") {
 					return who.length
 						? { name: "share_room_mute", args: { guest: who.join(" "), muted: sub === "mute" } }
-						: `say which guest: /tma room ${sub} <name or id>`;
+						: `say which guest: /duet room ${sub} <name or id>`;
 				}
 				if (rest.length === 1 && (sub === "close" || sub === "open")) {
 					return { name: "share_room_close", args: { closed: sub === "close" } };
@@ -508,10 +508,10 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/tma share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record] | status | stop | guests | guest-mode [guest] <mode> [minutes] | limits [prompts N] [chars N] [per-minute N] | rules [deny "<pattern>"] [allow "<pattern>"] [questions-only] | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n> | handoff [guest] [note]";
+		"/duet share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record] | status | stop | guests | guest-mode [guest] <mode> [minutes] | limits [prompts N] [chars N] [per-minute N] | rules [deny "<pattern>"] [allow "<pattern>"] [questions-only] | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n> | handoff [guest] [note]";
 
-	pi.registerCommand("tma", {
-		description: "Share this session with tma: share, status, stop, guests, guest-mode, limits, rules, kick, lock, audit, room, reviews, handoff",
+	pi.registerCommand("duet", {
+		description: "Share this session with duet: share, status, stop, guests, guest-mode, limits, rules, kick, lock, audit, room, reviews, handoff",
 		getArgumentCompletions: (prefix: string) => {
 			const items = COMMANDS.filter((c) => c.startsWith(prefix)).map((c) => ({ value: c, label: c }));
 			return items.length ? items : null;
@@ -519,14 +519,14 @@ export default function (pi: ExtensionAPI) {
 		handler: async (args: string, ctx: ExtensionContext) => {
 			const parsed = parse(args);
 			if (typeof parsed === "string") {
-				ctx.ui.notify(parsed ? `tma: ${parsed}\n${USAGE}` : USAGE, parsed ? "warning" : "info");
+				ctx.ui.notify(parsed ? `duet: ${parsed}\n${USAGE}` : USAGE, parsed ? "warning" : "info");
 				return;
 			}
 			try {
 				const result = await run(ctx, parsed.name, parsed.args, false);
 				ctx.ui.notify(result.text, result.isError ? "error" : "info");
 			} catch (error) {
-				ctx.ui.notify(`tma: ${(error as Error).message}`, "error");
+				ctx.ui.notify(`duet: ${(error as Error).message}`, "error");
 			}
 		},
 	});
@@ -537,7 +537,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			await start(ctx);
 		} catch {
-			// `tma` is missing or broken: /tma reports it when used.
+			// `duet` is missing or broken: /duet reports it when used.
 		}
 	});
 
@@ -559,8 +559,8 @@ export default function (pi: ExtensionAPI) {
 		settle = undefined;
 		shared = false;
 		setStatus();
-		tma?.stop();
-		tma = undefined;
+		duet?.stop();
+		duet = undefined;
 		ui = undefined;
 	});
 }

@@ -7,11 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Deserialize;
-use tma_protocol::{
+use duet_protocol::{
     Input, Key,
     wire::{Budget as Kind, Refusal},
 };
+use serde::Deserialize;
 
 /// The window requests per minute are counted over.
 const MINUTE: Duration = Duration::from_secs(60);

@@ -1,4 +1,4 @@
-//! `tma doctor`: what works here, and what to fix.
+//! `duet doctor`: what works here, and what to fix.
 //!
 //! Read-only: it never opens a session, starts a relay, or changes a
 //! harness's configuration.
@@ -16,14 +16,14 @@ use crate::{
 };
 
 pub(crate) async fn run(relay: &str) -> anyhow::Result<()> {
-    println!("tma {VERSION}\n");
+    println!("duet {VERSION}\n");
     println!("relay  {relay}: {}", relay_status(relay).await);
-    println!("\nharnesses (`tma install` registers tma in them)");
+    println!("\nharnesses (`duet install` registers duet in them)");
     for harness in install::ALL {
         println!("  {:<9} {}", harness.program(), harness_status(harness));
     }
-    println!("\n`tma mcp` here would share: {}", source_status().await);
-    println!("`tma share -- <agent>` always shares the terminal it starts.");
+    println!("\n`duet mcp` here would share: {}", source_status().await);
+    println!("`duet share -- <agent>` always shares the terminal it starts.");
     Ok(())
 }
 
@@ -31,10 +31,10 @@ async fn relay_status(relay: &str) -> String {
     match host::probe(relay).await {
         Ok(()) => "reachable".into(),
         Err(_) if host::starts_on_demand(relay) => {
-            "not running; `tma share` and `tma mcp` start one here when needed".into()
+            "not running; `duet share` and `duet mcp` start one here when needed".into()
         },
         Err(error) => format!(
-            "UNREACHABLE ({error:#}); pick another with --relay, TMA_RELAY, or ~/.config/tma/config.toml"
+            "UNREACHABLE ({error:#}); pick another with --relay, DUET_RELAY, or ~/.config/duet/config.toml"
         ),
     }
 }
@@ -54,17 +54,17 @@ fn harness_status(harness: Harness) -> String {
         Err(_) => "unknown",
     };
     let hint = if mcp == "NO" || command == "NO" {
-        "  -> run `tma install`"
+        "  -> run `duet install`"
     } else {
         ""
     };
     format!(
         "mcp: {mcp}, {} command: {command}{hint}",
-        harness.tma_command().name()
+        harness.duet_command().name()
     )
 }
 
-/// Whether the harness's user config registers a `tma` MCP server.
+/// Whether the harness's user config registers a `duet` MCP server.
 fn registration(harness: Harness) -> anyhow::Result<bool> {
     let path = config_path(harness)?;
     let text = match std::fs::read_to_string(&path) {
@@ -72,7 +72,7 @@ fn registration(harness: Harness) -> anyhow::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error).with_context(|| path.display().to_string()),
     };
-    Ok(registers_tma(harness, &text))
+    Ok(registers_duet(harness, &text))
 }
 
 fn config_path(harness: Harness) -> anyhow::Result<PathBuf> {
@@ -98,16 +98,16 @@ fn config_path(harness: Harness) -> anyhow::Result<PathBuf> {
 }
 
 /// `text` is the harness's config file, as [`config_path`] finds it.
-fn registers_tma(harness: Harness, text: &str) -> bool {
+fn registers_duet(harness: Harness, text: &str) -> bool {
     let json = || serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
     match harness {
-        Harness::Claude | Harness::Gemini => json()["mcpServers"]["tma"].is_object(),
-        Harness::Opencode => json()["mcp"]["tma"].is_object(),
+        Harness::Claude | Harness::Gemini => json()["mcpServers"]["duet"].is_object(),
+        Harness::Opencode => json()["mcp"]["duet"].is_object(),
         Harness::Pi => text.contains(crate::pi::MARKER),
         Harness::Codex => text.lines().any(|line| {
             matches!(
                 line.trim(),
-                "[mcp_servers.tma]" | "[mcp_servers.\"tma\"]" | "[mcp_servers.'tma']"
+                "[mcp_servers.duet]" | "[mcp_servers.\"duet\"]" | "[mcp_servers.'duet']"
             )
         }),
     }
@@ -147,25 +147,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_tma_in_each_harness_config() {
-        let servers = r#"{"mcpServers": {"tma": {"command": "/bin/tma", "args": ["mcp"]}}}"#;
-        assert!(registers_tma(Harness::Claude, servers));
-        assert!(registers_tma(Harness::Gemini, servers));
-        assert!(!registers_tma(Harness::Opencode, servers));
-        let opencode = r#"{"mcp": {"tma": {"type": "local", "command": ["/bin/tma", "mcp"]}}}"#;
-        assert!(registers_tma(Harness::Opencode, opencode));
-        let codex = "model = \"x\"\n\n[mcp_servers.tma]\ncommand = \"/bin/tma\"\n";
-        assert!(registers_tma(Harness::Codex, codex));
+    fn finds_duet_in_each_harness_config() {
+        let servers = r#"{"mcpServers": {"duet": {"command": "/bin/duet", "args": ["mcp"]}}}"#;
+        assert!(registers_duet(Harness::Claude, servers));
+        assert!(registers_duet(Harness::Gemini, servers));
+        assert!(!registers_duet(Harness::Opencode, servers));
+        let opencode = r#"{"mcp": {"duet": {"type": "local", "command": ["/bin/duet", "mcp"]}}}"#;
+        assert!(registers_duet(Harness::Opencode, opencode));
+        let codex = "model = \"x\"\n\n[mcp_servers.duet]\ncommand = \"/bin/duet\"\n";
+        assert!(registers_duet(Harness::Codex, codex));
     }
 
     #[test]
     fn other_servers_and_bad_configs_do_not_count() {
-        let other = r#"{"mcpServers": {"tmax": {}}, "tma": {}}"#;
-        assert!(!registers_tma(Harness::Claude, other));
-        assert!(!registers_tma(Harness::Claude, "not json"));
-        assert!(!registers_tma(
+        let other = r#"{"mcpServers": {"duetx": {}}, "duet": {}}"#;
+        assert!(!registers_duet(Harness::Claude, other));
+        assert!(!registers_duet(Harness::Claude, "not json"));
+        assert!(!registers_duet(
             Harness::Codex,
-            "[mcp_servers.tmax]\n# [mcp_servers.tma]"
+            "[mcp_servers.duetx]\n# [mcp_servers.duet]"
         ));
     }
 

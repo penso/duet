@@ -16,14 +16,14 @@ Engineering guidance for agents working in this repository. Read this alongside
 
 ## Architecture
 
-`tma` runs an agent in a local PTY and shares it through a relay. Guests are
+`duet` runs an agent in a local PTY and shares it through a relay. Guests are
 humans or agents; agents connect through a per-session MCP endpoint. See
 `docs/design.md` for roles, flow, and milestones, and update it when the
 design changes.
 
-- Keep dependency direction from CLI to relay to protocol. `tma-protocol` holds
+- Keep dependency direction from CLI to relay to protocol. `duet-protocol` holds
   wire types and access policy only: no I/O, no async runtime.
-- Access decisions live in one place (`tma_protocol::Mode::decide`). Never
+- Access decisions live in one place (`duet_protocol::Mode::decide`). Never
   re-implement the permission policy in the relay or CLI.
 - **File size limit: 1,000 lines**, tests included. Split by responsibility.
 - Keep `lib.rs` and `main.rs` for wiring; put logic in sibling modules.

@@ -1,4 +1,4 @@
-//! End to end: caps on what guests cost, with the real `tma` binary. The
+//! End to end: caps on what guests cost, with the real `duet` binary. The
 //! rest of their coverage drives the host in-process (`host::tests::usage`,
 //! `usage::tests`); here, what only the command line decides.
 
@@ -6,11 +6,11 @@ mod common;
 
 use common::*;
 
-/// A cap needs a session that reports usage: `tma share` of anything but
+/// A cap needs a session that reports usage: `duet share` of anything but
 /// Claude Code refuses one before sharing anything.
 #[tokio::test]
 async fn caps_on_an_unmeasured_agent_are_refused() -> Result {
-    let output = tma()
+    let output = duet()
         .args([
             "share",
             "--guest-max-tokens",

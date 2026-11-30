@@ -5,12 +5,12 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
-use futures_util::{SinkExt, StreamExt};
-use tma_protocol::{
+use duet_protocol::{
     Mode,
     code::CodeAccess,
     wire::{HOST_PATH, HostMessage, MAX_FRAME_BYTES, RelayMessage, TermSize, View},
 };
+use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 use super::{
@@ -141,7 +141,7 @@ pub(super) fn local_session(
     view: View,
     offer: Offer,
     record: bool,
-) -> tma_relay::local::Opened {
+) -> duet_relay::local::Opened {
     let opened = open_local(mode, ttl, size, label, view, record);
     if let Some(count) = offer.admit {
         opened.session.admit_at_most(count);
@@ -164,7 +164,7 @@ pub(super) async fn open_session(
         Via::Relay { url, host_page } => (url.trim_end_matches('/'), *host_page),
         Via::Sheprd(_) if offer.reviewers => {
             bail!(
-                "reviewer links need a tma relay for now: an end-to-end share has one secret, \
+                "reviewer links need a duet relay for now: an end-to-end share has one secret, \
                  and it lets a guest in"
             )
         },
@@ -274,7 +274,7 @@ pub(crate) async fn probe(relay: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether a relay URL is one `tma share` and `tma mcp` start on demand.
+/// Whether a relay URL is one `duet share` and `duet mcp` start on demand.
 pub(crate) fn starts_on_demand(relay: &str) -> bool {
     loopback_listen_address(relay.trim_end_matches('/')).is_some()
 }

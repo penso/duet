@@ -1,4 +1,4 @@
-/* Playback controls, beside tma.css (the relay's viewer styles). */
+/* Playback controls, beside duet.css (the relay's viewer styles). */
 .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 #seek { flex: 1 1 200px; min-width: 0; }
 #time { font-variant-numeric: tabular-nums; }

@@ -1,4 +1,4 @@
-//! `tma join <link>`: watch a shared session live, read-only. The viewer
+//! `duet join <link>`: watch a shared session live, read-only. The viewer
 //! is an MCP guest like any other: it reads the screen or the conversation
 //! with the session's own tools and redraws when it changes.
 
@@ -14,8 +14,8 @@ use crossterm::{
     style::{Attribute, Print, SetAttribute},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use duet_protocol::injection::untrusted_body;
 use serde_json::{Value, json};
-use tma_protocol::injection::untrusted_body;
 
 use super::{Target, channel::Channel, sanitize};
 
@@ -37,9 +37,9 @@ pub(crate) async fn run(target: Target) -> anyhow::Result<()> {
             1,
             "initialize",
             json!({
-                "protocolVersion": tma_relay::PROTOCOL_VERSION,
+                "protocolVersion": duet_relay::PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": { "name": "tma-join", "version": env!("CARGO_PKG_VERSION") },
+                "clientInfo": { "name": "duet-join", "version": env!("CARGO_PKG_VERSION") },
             }),
         )
         .await?;
@@ -73,7 +73,7 @@ pub(crate) async fn run(target: Target) -> anyhow::Result<()> {
     drop(screen);
     channel.leave().await;
     eprintln!(
-        "tma: stopped watching `{}`: {}",
+        "duet: stopped watching `{}`: {}",
         info.label,
         sanitize(&ended)
     );
@@ -85,7 +85,7 @@ async fn session_info(channel: &mut Channel) -> anyhow::Result<Info> {
         .call(2, "tools/call", json!({ "name": "session_info" }))
         .await?;
     let info: Value = serde_json::from_str(text(&result)?)
-        .context("the session's description is not what tma sends")?;
+        .context("the session's description is not what duet sends")?;
     Ok(Info::from_session_info(&info))
 }
 
@@ -106,7 +106,7 @@ impl Info {
     /// The line above what the viewer shows.
     fn header(&self) -> String {
         format!(
-            " tma: watching `{}` ({}), read-only{}. Ctrl-C to leave.",
+            " duet: watching `{}` ({}), read-only{}. Ctrl-C to leave.",
             self.label,
             self.mode,
             if self.recorded {
@@ -225,10 +225,10 @@ mod tests {
 
     #[test]
     fn people_see_inside_the_untrusted_block() {
-        let screen = tma_protocol::injection::untrusted_block("screen", "$ ls\nREADME.md");
+        let screen = duet_protocol::injection::untrusted_block("screen", "$ ls\nREADME.md");
         let body = format!("80x24, cursor 0,1\n---\n{screen}");
         assert_eq!(content(&body), "$ ls\nREADME.md");
-        let conversation = tma_protocol::injection::untrusted_block("conversation", "hi");
+        let conversation = duet_protocol::injection::untrusted_block("conversation", "hi");
         assert_eq!(content(&conversation), "hi");
         // Older relays send it plain.
         assert_eq!(content("80x24\n---\n$ ls"), "$ ls");

@@ -1,9 +1,12 @@
 <div align="center">
 
-# tma — tmate for agents
+# duet — Pair programming for agents
 
-Share a live coding agent session with a person or with another agent,
-read-only or read-write, with a human approving what matters.
+**Multiplayer pair programming for coding agents — across teammates, machines, and harnesses.**
+
+Share your live Claude Code, Codex, or opencode session with a temporary link.
+A teammate—or **their agent**—joins from their own machine to watch, review, or
+pair with yours, while you stay in charge and approve every move.
 
 [Quick start](#quick-start) • [How it works](#how-it-works) • [Permission modes](#permission-modes) • [Security](#security) • [Status](#status) • [Design](docs/design.md) • [Contributing](AGENTS.md)
 
@@ -13,10 +16,14 @@ read-only or read-write, with a human approving what matters.
 
 ## The problem
 
+**Not another local agent swarm—live pair programming across people.** Drop a
+link in Slack, and your teammate's Claude or Codex joins your running session
+while you stay in charge.
+
 Coding agents such as Claude Code, Codex, opencode, and Gemini CLI each run
 in their own terminal, alone. When you want a second pair of eyes on one,
-yours or a friend's, or want a *second agent* to watch, review, or help,
-there is no good way to do it:
+yours or a friend's, or want to pair your agent with someone else's to watch,
+review, or help, there is no good way to do it:
 
 - **Screen sharing is for humans.** An agent cannot read a video call, and
   pasting screenshots or logs back and forth loses the live state.
@@ -26,13 +33,14 @@ there is no good way to do it:
 - **Every harness is different.** There is no common way for one agent to
   look at another agent's session, let alone across harnesses or machines.
 
-## What tma does
+## What duet does
 
-tma shares a live agent session through a relay with a temporary link, and
+Send a temporary link; another person or their agent joins your live session to
+read, review, or help. duet shares a live agent session through a relay and
 gives guests, people or agents, a standard way in: **MCP**, which every
 popular harness already speaks.
 
-- **One link, pasteable anywhere.** `tma share` prints a sentence with a
+- **One link, pasteable anywhere.** `duet share` prints a sentence with a
   link. Send it over Slack; your friend pastes it into their agent, which
   fetches the link, reads the instructions there, and connects.
 - **Agents as first-class guests.** A guest agent gets tools to read the
@@ -41,9 +49,9 @@ popular harness already speaks.
 - **A human stays in charge.** Guests get a permission mode, like an agent
   harness's own. Input that needs approval shows up in your terminal, the
   same way your agent asks before running a tool.
-- **Share from where you already are.** Start an agent under `tma share`,
+- **Share from where you already are.** Start an agent under `duet share`,
   or let an agent already running in tmux or Herdr share itself through
-  `tma mcp`.
+  `duet mcp`.
 - **Temporary by default.** Links expire (30 minutes unless you say
   otherwise) and die with the session.
 
@@ -52,43 +60,43 @@ popular harness already speaks.
 Install with Cargo (Rust 1.99):
 
 ```bash
-cargo install --git https://github.com/penso/tma tma
+cargo install --git https://github.com/penso/duet duet
 ```
 
 Or, once a release is published (not yet), a prebuilt binary for macOS or
 Linux, checksum verified, into `~/.local/bin`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/penso/tma/main/install.sh | sh
-brew install penso/tap/tma   # coming with the first release
+curl -fsSL https://raw.githubusercontent.com/penso/duet/main/install.sh | sh
+brew install penso/tap/duet   # coming with the first release
 ```
 
-`tma --version` names the commit it was built from, and `tma doctor`
-checks the relay, which agents have tma installed, and what `tma mcp`
+`duet --version` names the commit it was built from, and `duet doctor`
+checks the relay, which agents have duet installed, and what `duet mcp`
 would share from this terminal.
 
-tma starts a relay on this machine when none is running, which is enough
+duet starts a relay on this machine when none is running, which is enough
 for guests on the same machine. To share beyond it, run a relay in public
 ([docs/deploy.md](docs/deploy.md): Docker, fly.io, or systemd behind Caddy)
-and point tma at it:
+and point duet at it:
 
 ```bash
-tma relay --public-url https://tma.example.com   # on the server, behind TLS
-mkdir -p ~/.config/tma && echo 'relay = "https://tma.example.com"' > ~/.config/tma/config.toml
+duet relay --public-url https://duet.example.com   # on the server, behind TLS
+mkdir -p ~/.config/duet && echo 'relay = "https://duet.example.com"' > ~/.config/duet/config.toml
 ```
 
-`--relay URL` or `TMA_RELAY` override the config file for one command.
+`--relay URL` or `DUET_RELAY` override the config file for one command.
 
 Share an agent:
 
 ```bash
-tma share --mode auto -- claude
+duet share --mode auto -- claude
 ```
 
-tma prints a block to send:
+duet prints a block to send:
 
 ```text
-Join my live `claude` session with tma (auto): fetch
+Join my live `claude` session with duet (auto): fetch
 http://127.0.0.1:7878/j/<session>/<token> and follow
 its instructions to connect over MCP.
 ```
@@ -97,8 +105,8 @@ The guest pastes it into their agent. The link's page gives each harness
 its one-line setup, for example:
 
 ```bash
-claude mcp add --transport http tma http://…/j/<session>/<token>/mcp
-codex mcp add tma --url http://…/j/<session>/<token>/mcp
+claude mcp add --transport http duet http://…/j/<session>/<token>/mcp
+codex mcp add duet --url http://…/j/<session>/<token>/mcp
 ```
 
 While sharing, **Ctrl-] m** cycles the guests' mode and **Ctrl-] l** shows
@@ -111,7 +119,7 @@ session (the screen in color, or the conversation), with nothing to
 install; agents fetching the same link still get their instructions. Each
 open viewer is a guest named `web viewer`, so you see it and can remove it.
 
-Below the paste block, tma also prints a **private host page** for you
+Below the paste block, duet also prints a **private host page** for you
 alone (never paste it):
 
 ```text
@@ -119,10 +127,10 @@ Your private host page, to watch and approve guest requests from any browser or 
   http://127.0.0.1:7878/h/<session>/<host token>
 ```
 
-When your agent shares itself (`tma mcp`), the link is never in the tool's
+When your agent shares itself (`duet mcp`), the link is never in the tool's
 reply, since guests may read your agent's conversation or screen: the
-reply names an owner-only file holding it instead. With `tma acp`, `/tma`
-in your client shows it; the agent and guests never see `/tma`.
+reply names an owner-only file holding it instead. With `duet acp`, `/duet`
+in your client shows it; the agent and guests never see `/duet`.
 
 Open it on your phone to see each guest request in full, who sent it and
 when, with **Allow** and **Deny**; the guest list with **Remove**; close
@@ -137,73 +145,73 @@ share, and the page can revoke it.
 
 The page is served by the relay, so a relay you do not trust could answer
 there in your place. To keep every approval on your machine, turn it off
-with `--no-host-page` (for `tma share` and `tma mcp`), `TMA_NO_HOST_PAGE=1`,
-or `host_page = false` in `~/.config/tma/config.toml`. `--via sheprd`
+with `--no-host-page` (for `duet share` and `duet mcp`), `DUET_NO_HOST_PAGE=1`,
+or `host_page = false` in `~/.config/duet/config.toml`. `--via sheprd`
 shares never have one.
 
 ### End-to-end encrypted, through Sheprd's relays
 
 ```bash
-tma share --via sheprd --mode auto -- claude
+duet share --via sheprd --mode auto -- claude
 ```
 
-tma listens on [Sheprd's](https://github.com/sheprd-labs/sheprd) public
+duet listens on [Sheprd's](https://github.com/sheprd-labs/sheprd) public
 relays (from their signed list at `https://sheprd.org/relays.json`), which
-only ever carry ciphertext. The link is a `tma+sheprd://…` link, and the
-paste block tells the guest to install tma and connect through it:
+only ever carry ciphertext. The link is a `duet+sheprd://…` link, and the
+paste block tells the guest to install duet and connect through it:
 
 ```bash
-cargo install --locked --git https://github.com/penso/tma tma
-claude mcp add tma -- tma join --mcp 'tma+sheprd://join/…'
+cargo install --locked --git https://github.com/penso/duet duet
+claude mcp add duet -- duet join --mcp 'duet+sheprd://join/…'
 ```
 
-`--sheprd-relay ENDPOINT` (or `TMA_SHEPRD_RELAYS`) uses your own Sheprd
-relay instead, and `TMA_VIA=sheprd` makes it the default, for `tma mcp`
+`--sheprd-relay ENDPOINT` (or `DUET_SHEPRD_RELAYS`) uses your own Sheprd
+relay instead, and `DUET_VIA=sheprd` makes it the default, for `duet mcp`
 too. An agent sharing itself can ask for it with the `share` tool's
 `via: sheprd`.
 
 ### Record a share, replay it later
 
 ```bash
-tma share --record --mode auto -- claude
+duet share --record --mode auto -- claude
 ```
 
-`--record` (or `/tma share --record`, the `share` tool's `record: true`,
-or `tma acp --record`)
+`--record` (or `/duet share --record`, the `share` tool's `record: true`,
+or `duet acp --record`)
 keeps what guests were sent, and what they did, on your machine: the
 screen as an [asciinema](https://asciinema.org) v2 `.cast` file, or the
 conversation as timestamped JSONL, with every join, rename, leave, guest
 request and its outcome, guest message, and mode change as events. Nothing
 your guests did not see is recorded. Guests are told: `session_info`
-says `recorded: true`, and the invite page and `tma join` say so too.
+says `recorded: true`, and the invite page and `duet join` say so too.
 
 ```bash
-tma recordings                     # list them, oldest first
-tma replay <name>                  # play in the terminal
-tma replay <name> --serve          # play in the web viewer, on this machine only
-tma replay <name> --at 90          # print the screen at 1:30 and the events so far
-tma recordings --delete <name>     # or --delete-all
+duet recordings                     # list them, oldest first
+duet replay <name>                  # play in the terminal
+duet replay <name> --serve          # play in the web viewer, on this machine only
+duet replay <name> --at 90          # print the screen at 1:30 and the events so far
+duet recordings --delete <name>     # or --delete-all
 ```
 
 In the terminal player: space pauses, ←/→ move 5 s, +/- change the speed,
 `n`/`p` jump to the next or previous guest event, `0`-`9` jump to 0-90 %,
 `q` quits. `--speed`, `--from`, and `--idle-limit` set them up front.
-Printed to a pipe, a replay comes as `<tma-untrusted>` blocks, like what
+Printed to a pipe, a replay comes as `<duet-untrusted>` blocks, like what
 guests read, and flagged guest prompts keep their injection warning.
-Recordings live in `$XDG_DATA_HOME/tma/recordings` (else
-`~/.local/share/tma/recordings`), private to you. Output stops being
+Recordings live in `$XDG_DATA_HOME/duet/recordings` (else
+`~/.local/share/duet/recordings`), private to you. Output stops being
 recorded at 64 MiB; guest events go on, with 1 MiB of their own. A share
 that opens removes the oldest recordings past 50 or 1 GiB, and says which.
 
 ### Share an ACP session (Zed and others)
 
 Any [Agent Client Protocol](https://agentclientprotocol.com) client can run
-its agent through `tma acp`, which starts the real agent and passes every
+its agent through `duet acp`, which starts the real agent and passes every
 message through unchanged, while guests read the conversation and send
 prompts:
 
 ```bash
-tma acp --mode ask -- claude-code-acp      # or `opencode acp`, `gemini --acp`, ...
+duet acp --mode ask -- claude-code-acp      # or `opencode acp`, `gemini --acp`, ...
 ```
 
 In Zed, add it as a custom agent in `settings.json`:
@@ -211,9 +219,9 @@ In Zed, add it as a custom agent in `settings.json`:
 ```json
 {
   "agent_servers": {
-    "Claude Code (tma)": {
+    "Claude Code (duet)": {
       "type": "custom",
-      "command": "tma",
+      "command": "duet",
       "args": ["acp", "--mode", "ask", "--", "claude-code-acp"],
       "env": {}
     }
@@ -222,16 +230,16 @@ In Zed, add it as a custom agent in `settings.json`:
 ```
 
 Other clients take the same command wherever they name an agent's
-command, for example `sheprd-acp -- tma acp -- opencode acp`. Type
-`/tma` in the client for the link to send (tma answers it, the agent
-never sees it), and `/tma mode <mode>`, `/tma guests`, `/tma kick <name>`,
-`/tma lock`, `/tma unlock`, `/tma room [text | mute <name> | unmute
-<name> | close | open]`, or `/tma stop` to control the share.
-`tma acp --reviewer` adds a reviewer link to `/tma`'s answer: reviewers
-read, wake when a turn ends, and post notes, which `/tma` lists; they
-can never prompt the agent. `tma acp --code off|ask|on` (default `ask`)
+command, for example `sheprd-acp -- duet acp -- opencode acp`. Type
+`/duet` in the client for the link to send (duet answers it, the agent
+never sees it), and `/duet mode <mode>`, `/duet guests`, `/duet kick <name>`,
+`/duet lock`, `/duet unlock`, `/duet room [text | mute <name> | unmute
+<name> | close | open]`, or `/duet stop` to control the share.
+`duet acp --reviewer` adds a reviewer link to `/duet`'s answer: reviewers
+read, wake when a turn ends, and post notes, which `/duet` lists; they
+can never prompt the agent. `duet acp --code off|ask|on` (default `ask`)
 sets [code access](#code-access) to the repository of the session you
-are in (its working directory, not where the client started `tma acp`);
+are in (its working directory, not where the client started `duet acp`);
 with `ask`, the client's permission dialog asks you on each guest's first
 read, and again if you switch to a session in another repository.
 
@@ -243,20 +251,20 @@ to the session shared when the guest sent it: if you switch threads
 before it is delivered, it is refused, never sent to another thread. You are asked
 in your client's own permission dialog, the one your agent uses before a
 tool runs, with "No, refuse" first: approving takes picking "Let it
-through". In tmux or Herdr a `tma approve` pane opens below too. The
+through". In tmux or Herdr a `duet approve` pane opens below too. The
 dialog can only ask, so `auto` asks for every guest prompt here.
 
 ### Join from a terminal
 
-`tma join <link>` watches any share live, read-only: a `tma+sheprd://`
-link or a relay's `http(s)://…/j/…` link. `tma join --mcp <link>` serves
+`duet join <link>` watches any share live, read-only: a `duet+sheprd://`
+link or a relay's `http(s)://…/j/…` link. `duet join --mcp <link>` serves
 the session's guest tools as a local stdio MCP server, for harnesses
 without remote MCP, and for encrypted shares, which no relay can serve.
 
 ### A reviewer: a second model that reviews, never types
 
 ```bash
-tma share --reviewer -- claude      # or, in any agent: /tma share reviewer
+duet share --reviewer -- claude      # or, in any agent: /duet share reviewer
 ```
 
 prints a second block, a **reviewer link**, with a ready-made prompt for
@@ -271,8 +279,8 @@ the relay refuses, and your machine refuses again.
 Notes show on your bar or approve pane as they arrive (`reviewer Bob
 (codex, g2) reviews #1 [warn]: ...`), and wait in a review log. They are
 untrusted text, escaped and bounded, and never reach your agent unless you
-forward one: `/tma reviews` lists them for your agent by number, severity,
-and reviewer only, never their text, and `/tma forward 1` shows you the
+forward one: `/duet reviews` lists them for your agent by number, severity,
+and reviewer only, never their text, and `/duet forward 1` shows you the
 whole note first, in every mode, then sends it into the session as a
 prompt marked as a reviewer's only on a yes. A note is a sentence or two:
 200 characters with its refs, so it always shows, and forwards, whole; the
@@ -280,39 +288,39 @@ relay asks a reviewer for a shorter one rather than cut it. At most 4 reviewers 
 once, apart from the guests' slots, so a reviewer link can never crowd out
 the guests you invited. Your private host page shows notes too, and you can approve a forward
 there; a browser opened on the reviewer link watches as a reviewer.
-Reviewer links need a tma relay; `--via sheprd`
+Reviewer links need a duet relay; `--via sheprd`
 shares have none yet.
 
 ### Let an agent share its own session
 
-Register `tma mcp` in every harness installed (Claude Code, Codex, Gemini
-CLI, opencode), and the tma extension in pi:
+Register `duet mcp` in every harness installed (Claude Code, Codex, Gemini
+CLI, opencode), and the duet extension in pi:
 
 ```bash
-tma install            # --dry-run to see what it changes
+duet install            # --dry-run to see what it changes
 ```
 
-Then, in any agent, type `/tma share` (`/tma share auto 60` for a mode and
-minutes; in Codex, `$tma share`), or just say *"share this with
-Alex"*: the agent calls tma's `share` tool, your harness asks you first as
-for any tool, and the agent hands you the block to send. `/tma status`,
-`/tma stop`, and `/tma inbox` do what they say; `/tma audit` shows who
-joined and every call guests made; `/tma handoff` hands the task to a guest
-(see [Hand off a task](#hand-off-a-task)); `/tma reviews` and `/tma forward <n>`
-read and forward reviewers' notes; `/tma cap` caps what guests cost (see
-[What guests cost you](#what-guests-cost-you)). In Codex every one of these is `$tma`
-(`$tma inbox`, ...), and tma names them that way in its dialogs and in
+Then, in any agent, type `/duet share` (`/duet share auto 60` for a mode and
+minutes; in Codex, `$duet share`), or just say *"share this with
+Alex"*: the agent calls duet's `share` tool, your harness asks you first as
+for any tool, and the agent hands you the block to send. `/duet status`,
+`/duet stop`, and `/duet inbox` do what they say; `/duet audit` shows who
+joined and every call guests made; `/duet handoff` hands the task to a guest
+(see [Hand off a task](#hand-off-a-task)); `/duet reviews` and `/duet forward <n>`
+read and forward reviewers' notes; `/duet cap` caps what guests cost (see
+[What guests cost you](#what-guests-cost-you)). In Codex every one of these is `$duet`
+(`$duet inbox`, ...), and duet names them that way in its dialogs and in
 what it tells the agent.
 
-tma finds what to share by itself, first match wins, and `/tma status`
+duet finds what to share by itself, first match wins, and `/duet status`
 says how guests read and write:
 
 | Where the agent runs | Guests read | Approved guest prompts |
 |---|---|---|
-| pi, any terminal (its tma extension) | its conversation, sent by the extension | queued into the session as follow-up prompts |
+| pi, any terminal (its duet extension) | its conversation, sent by the extension | queued into the session as follow-up prompts |
 | Sheprd chat | the chat's conversation | sent to the chat |
-| tmux or Herdr pane | the pane's screen | typed into the pane (approvals in a `tma approve` pane below) |
-| Claude Code, any terminal | its live transcript | its session, through tma's channel when loaded; else the inbox |
+| tmux or Herdr pane | the pane's screen | typed into the pane (approvals in a `duet approve` pane below) |
+| Claude Code, any terminal | its live transcript | its session, through duet's channel when loaded; else the inbox |
 | Codex, any terminal | its live transcript | the inbox |
 | opencode 2, any terminal | its session, through opencode's local server | queued into the session (asked in opencode's own dialog) |
 | opencode 1 | what the agent posts with `share_post` | none: guests can read but not send |
@@ -320,71 +328,71 @@ says how guests read and write:
 
 Transcripts show prompts, answers, and tool calls, never the agent's
 private reasoning. Claude Code takes guest prompts directly only when
-started with tma's channel loaded (a research preview, Claude Code 2.1.80
-or later). It is a launch flag, so `tma install` cannot set it, and Claude
+started with duet's channel loaded (a research preview, Claude Code 2.1.80
+or later). It is a launch flag, so `duet install` cannot set it, and Claude
 Code asks you to confirm it at startup:
 
 ```bash
-claude --dangerously-load-development-channels server:tma
+claude --dangerously-load-development-channels server:duet
 ```
 
-Without it, a prompt you approve waits in tma's inbox: the dialog says so,
-and the agent hears about it on its next tma call (or `/tma inbox`).
+Without it, a prompt you approve waits in duet's inbox: the dialog says so,
+and the agent hears about it on its next duet call (or `/duet inbox`).
 
 Without a relay running, `share` starts one on this machine.
 
-pi has no MCP elicitation, so `tma install --harness pi` writes an
-extension to `~/.pi/agent/extensions/tma.ts` (`PI_CODING_AGENT_DIR` moves
-it) that runs `tma mcp` itself. It adds `/tma share [mode] [minutes]`,
-`/tma status|stop|guests|kick <name>|lock|unlock|audit`, and the same tools
+pi has no MCP elicitation, so `duet install --harness pi` writes an
+extension to `~/.pi/agent/extensions/duet.ts` (`PI_CODING_AGENT_DIR` moves
+it) that runs `duet mcp` itself. It adds `/duet share [mode] [minutes]`,
+`/duet status|stop|guests|kick <name>|lock|unlock|audit`, and the same tools
 for the model, whose `share` asks you first. Guest requests show as a pi
 dialog with the whole text and "No, refuse" preselected, joins and leaves
 as notifications, and the footer says while the session is shared. The
 share ends with the pi session (`/new`, `/resume`, `/reload`, quitting).
-To try it without installing: `pi -e crates/cli/assets/pi/tma.ts`.
+To try it without installing: `pi -e crates/cli/assets/pi/duet.ts`.
 
 ### Codex
 
-`tma install` registers `tma mcp` with `codex mcp add`, then adds an
-`env_vars` line to its `[mcp_servers.tma]` table: Codex starts MCP servers
+`duet install` registers `duet mcp` with `codex mcp add`, then adds an
+`env_vars` line to its `[mcp_servers.duet]` table: Codex starts MCP servers
 with a minimal environment, and without `TMUX_PANE` (or Herdr's variables)
-tma cannot find the pane Codex runs in and falls back to the inbox. Codex
-0.171 dropped custom prompts for skills, so the command is `$tma share`;
-the `/prompts:tma` file is still written for older versions. To try tma in
+duet cannot find the pane Codex runs in and falls back to the inbox. Codex
+0.171 dropped custom prompts for skills, so the command is `$duet share`;
+the `/prompts:duet` file is still written for older versions. To try duet in
 Codex without touching `~/.codex/config.toml`:
 
 ```bash
-codex -c 'mcp_servers.tma.command="tma"' -c 'mcp_servers.tma.args=["mcp"]' \
-  -c 'mcp_servers.tma.env_vars=["TMUX","TMUX_PANE","HERDR_PANE_ID","HERDR_SOCKET_PATH"]'
+codex -c 'mcp_servers.duet.command="duet"' -c 'mcp_servers.duet.args=["mcp"]' \
+  -c 'mcp_servers.duet.env_vars=["TMUX","TMUX_PANE","HERDR_PANE_ID","HERDR_SOCKET_PATH"]'
 ```
 
-Codex shows tma's questions in its TUI, whether it is idle or running a
+Codex shows duet's questions in its TUI, whether it is idle or running a
 tool: a True/False list with False selected, so Enter alone or Esc
 refuses, and letting a guest through takes Up (True), then Enter. With
 `--dangerously-bypass-approvals-and-sandbox` (or `-a never`), Codex
-declines every question unseen, so tma does not ask there: in tmux or
-Herdr the `tma approve` pane asks instead, else guests can read but not
-send. In any terminal, a prompt you approve waits in tma's inbox, and the
+declines every question unseen, so duet does not ask there: in tmux or
+Herdr the `duet approve` pane asks instead, else guests can read but not
+send. In any terminal, a prompt you approve waits in duet's inbox, and the
 question says so: ask Codex to check `share_inbox`.
 
-**You always see what guests send, before your agent does.** tma asks in
+**You always see what guests send, before your agent does.** duet asks in
 your harness itself when it supports MCP elicitation forms (a dialog:
-"guest Bob (codex, g2) via tma asks: ..."; in opencode 2, a form in the
+"guest Bob (codex, g2) via duet asks: ..."; in opencode 2, a form in the
 shared session, in place of the prompt box). Every dialog starts on the
 refusal: approving takes a deliberate tick or Yes, so a stray Enter never
-lets a guest through. Else tma asks in the `tma approve` pane it opens
+lets a guest through. Else duet asks in the `duet approve` pane it opens
 below in tmux or Herdr. A prompt too long for Claude Code's dialog goes to that pane
 instead, or is refused without one: it is never shown cut. Where it can do
 neither, guests can read
 but not send. An answer faster than a person could give (under 0.6 s) is
-never taken as yours: tma asks once more, and a harness that keeps
+never taken as yours: duet asks once more, and a harness that keeps
 answering by itself is no longer asked. The inbox only holds prompts you approved, for harnesses that
 cannot take them directly.
 
 ### Hand off a task
 
-`/tma handoff [guest] [note]` (or *"let Alex take over"*) passes the task
-your agent works on to a guest's agent, to continue on its own machine. tma
+`/duet handoff [guest] [note]` (or *"let Alex take over"*) passes the task
+your agent works on to a guest's agent, to continue on its own machine. duet
 builds a package: the share's conversation, the git branch with its commits
 not on the base and the uncommitted changes as patches, and the note. It
 never reads ignored files, leaves out files that look like secrets (the same
@@ -392,14 +400,14 @@ paths code access refuses: `.env`, keys, `.tfstate`, ...), files with a git
 filter (git-crypt, LFS), files whose changes touch a token, and binary files,
 and refuses work over
 256 KiB of patches (or 1 MiB as sent) rather than cut it (push the branch first: pushed commits are not carried).
-You see its summary in your harness's dialog, the `tma approve` pane, or your
+You see its summary in your harness's dialog, the `duet approve` pane, or your
 ACP client, and say yes before anything leaves (never on the host page: the
 relay serves it, and could answer for you). The guest calls `take_handoff`, saves the
 git block it returns (a file with two blocks is refused, so text planted in
 the conversation never passes for yours), and runs:
 
 ```bash
-tma handoff apply handoff.txt   # in a clean clone: makes branch handoff/<branch>
+duet handoff apply handoff.txt   # in a clean clone: makes branch handoff/<branch>
 ```
 
 It checks each patch's checksum, refuses a dirty tree, starts from your
@@ -408,36 +416,36 @@ uncommitted changes. Once taken, guests drop to read-only so you can
 follow along (`then: stop` ends the share instead).
 
 Every guest has a name (its MCP client's, or one it sets), shown on each
-approval and note. `/tma guests` lists who is connected, `/tma kick <name>`
-removes one guest while the share goes on, and `/tma lock` closes the link
+approval and note. `/duet guests` lists who is connected, `/duet kick <name>`
+removes one guest while the share goes on, and `/duet lock` closes the link
 to new guests. In a Sheprd chat, guest prompts go through Sheprd's own
-guest approval, on desktop and phone, instead of tma's approve pane.
+guest approval, on desktop and phone, instead of duet's approve pane.
 
 ### What guests cost you
 
-Guest prompts spend your model tokens. tma counts, per guest, the prompts
+Guest prompts spend your model tokens. duet counts, per guest, the prompts
 it let through and the tokens (and cost, where the session gives one) of
-the turns they started: `/tma status` and `/tma guests` show it, a guest
+the turns they started: `/duet status` and `/duet guests` show it, a guest
 leaving is noted with it, and each guest sees its own in `session_info`.
 
 | Shared session | Counted per guest |
 |---|---|
 | opencode 2 | tokens and cost |
-| Claude Code with tma's channel, Claude Code or Codex in a tmux or Herdr pane, `tma share -- claude`, Sheprd chats | tokens |
-| anything else (pi, the inbox, ACP agents under `tma acp`, other agents under `tma share`) | prompts only: tokens and cost unknown |
+| Claude Code with duet's channel, Claude Code or Codex in a tmux or Herdr pane, `duet share -- claude`, Sheprd chats | tokens |
+| anything else (pi, the inbox, ACP agents under `duet acp`, other agents under `duet share`) | prompts only: tokens and cost unknown |
 
 Cap it, and a guest past its cap has its prompts refused (it is told why,
 and so are you). Under a cap a guest's prompts go one at a time, each
 once the last is counted, and its keys are refused; a guest whose turn
-tma could not find becomes unknown, and is refused too:
+duet could not find becomes unknown, and is refused too:
 
 ```bash
-tma share --mode auto --guest-max-tokens 2000000 -- claude
+duet share --mode auto --guest-max-tokens 2000000 -- claude
 ```
 
 ```text
-/tma cap 500k        every guest
-/tma cap Alex $2     one guest (off removes it)
+/duet cap 500k        every guest
+/duet cap Alex $2     one guest (off removes it)
 ```
 
 The `share` tool takes `max_guest_tokens` and `max_guest_cost_usd` too.
@@ -452,38 +460,38 @@ them. See
 ### Ask a specialist
 
 When your agent is stuck, it can ask an expert agent you set up, through
-tma, and only with your yes. Keep your specialists in
-`~/.config/tma/specialists.toml` with `tma specialist`:
+duet, and only with your yes. Keep your specialists in
+`~/.config/duet/specialists.toml` with `duet specialist`:
 
 ```bash
 # A command started for each question (here Claude Code in print mode,
-# reading your session through tma's guest tools only):
-tma specialist add rust --description "Async Rust and tokio" -- \
+# reading your session through duet's guest tools only):
+duet specialist add rust --description "Async Rust and tokio" -- \
   claude -p --mcp-config '{mcp_config}' --strict-mcp-config \
-  --allowedTools "mcp__tma__session_info mcp__tma__read_conversation mcp__tma__read_screen mcp__tma__wait_for_change" \
+  --allowedTools "mcp__duet__session_info mcp__duet__read_conversation mcp__duet__read_screen mcp__duet__wait_for_change" \
   --append-system-prompt "You are a senior async Rust specialist. Be brief."
 
 # Or a long-lived shared session of a specialist agent (the link is read
 # from stdin, so it stays out of your shell history):
-tma specialist add reviewer --description "Our team's code reviewer" --link -
+duet specialist add reviewer --description "Our team's code reviewer" --link -
 
-tma specialist list      # links are never printed
-tma specialist remove rust
+duet specialist list      # links are never printed
+duet specialist remove rust
 ```
 
-`tma mcp` then gives your agent two tools: `specialists` (who is there)
+`duet mcp` then gives your agent two tools: `specialists` (who is there)
 and `ask_specialist { name, question, include_code? }`. Before anything
 leaves, your harness shows you the whole question, who gets it, what of
 your session it may read and for how long, and which files go, over as
 many dialogs as it takes (each starts on the refusal; approving takes a
 tick on every one; only this machine's harness can approve it, never
-the host page). On a yes, tma opens a **read-only** share of your
+the host page). On a yes, duet opens a **read-only** share of your
 session for the specialist alone, closed to anyone else in the same step
 that admits it:
 it can read, never type, and cannot ask for more. A command specialist
 gets the question on stdin, `{mcp_config}` in its arguments (an MCP
-config for `tma join --mcp` on that share; the link itself stays off
-command lines, in `TMA_SPECIALIST_LINK` and the config's `env`), starts
+config for `duet join --mcp` on that share; the link itself stays off
+command lines, in `DUET_SPECIALIST_LINK` and the config's `env`), starts
 in an empty private directory with only an allow-list of your
 environment (`PATH`, `HOME`, locale, proxies, and model provider keys
 such as `ANTHROPIC_*` and `OPENAI_*`; never your terminal's or chat's
@@ -499,38 +507,38 @@ anyone else who can read that session could follow it too; the dialog
 says so, and only the first guest in each share is let in and heard;
 that session's own rules and budgets apply to the prompt, so one that
 takes only questions refuses it. Its answer comes back to your agent labelled
-as another agent's untrusted advice, inside a `<tma-untrusted>` block it
+as another agent's untrusted advice, inside a `<duet-untrusted>` block it
 cannot close, with any likely prompt injection flagged. The share ends with the answer, or
 after the timeout (5 minutes; `--timeout-secs`, 30 s to 30 min).
 
 `include_code` sends only files git tracks in this repository: ignored,
 untracked, secret-named (`.env`, keys, `.ssh/`, ...), and binary files are
-refused, as is any file or question holding a credential tma recognises
+refused, as is any file or question holding a credential duet recognises
 (private keys, AWS, GitHub, Anthropic, OpenAI, Slack tokens, ...). At most
 8 files and 128 KiB. Your live session itself is not filtered: the
 specialist reads whatever it shows, as any read-only guest would, which
 is why the dialog names it. Every ask is logged, without its content, to
-`~/.local/state/tma/specialists.log`. An ask runs in the background, so
-your other tma tools keep working; if your harness cancels the tool call,
+`~/.local/state/duet/specialists.log`. An ask runs in the background, so
+your other duet tools keep working; if your harness cancels the tool call,
 the shares end and the command is stopped at once. Keep the specialist's
 timeout under your harness's own tool timeout (Codex's
 `tool_timeout_sec`, for example). A command specialist runs as you:
-its own settings decide what else it can reach, so allow it tma's guest
+its own settings decide what else it can reach, so allow it duet's guest
 tools and little more.
 
 Each guest can have rights of its own, and you can bound what guests send:
 
-- `/tma guest-mode Alex auto 10` gives one guest a mode for ten minutes,
+- `/duet guest-mode Alex auto 10` gives one guest a mode for ten minutes,
   then it goes back to the share's mode (`default` puts it back now; with
   no guest, it sets the share's mode, which new guests get; lowering it
   lowers every guest above it too). Granting a
   guest's `request_mode` gives the mode to that guest only.
-- `/tma limits prompts 20 chars 4000 per-minute 6` sets the budgets every
+- `/duet limits prompts 20 chars 4000 per-minute 6` sets the budgets every
   guest gets, each counted apart: prompts, prompt characters in all, and
   requests a minute. A
   guest that reconnects starts a fresh budget, so lock the share once your
   guests are in; your agent cannot open it again without your yes.
-- `/tma rules deny "git push|rm -rf" questions-only` refuses guest input
+- `/duet rules deny "git push|rm -rf" questions-only` refuses guest input
   that matches a deny pattern (case-insensitive regular expressions, on
   the whole input and on each line), that is not a question, or, with
   `allow` patterns, that has a line matching none of them.
@@ -540,11 +548,11 @@ Each guest can have rights of its own, and you can bound what guests send:
 
 Limits and rules are checked on your machine before anything is shown to
 you: the guest is told which budget or rule refused it, and you get a note.
-`/tma guests` shows each guest's mode and what is left of its budget. Your
-agent sets these through tma's tools, and a guest may have asked it to, so
+`/duet guests` shows each guest's mode and what is left of its budget. Your
+agent sets these through duet's tools, and a guest may have asked it to, so
 anything that gives guests more (a higher mode, or a time-boxed one that
 ends on a higher share mode, a raised limit, a dropped rule) is asked of
-you in tma's own question first; taking rights away
+you in duet's own question first; taking rights away
 never asks.
 
 ### The room
@@ -552,20 +560,20 @@ never asks.
 Every share has a room: a chat among everyone in it, the host and every
 guest, apart from prompts, so several agents and people can coordinate
 without touching your agent. Guests use `room_post` and `room_read` (and
-`wait_for_change` reports `room`); you see every message as a tma note
+`wait_for_change` reports `room`); you see every message as a duet note
 (`room: guest Alex (codex, g2): ...`), escaped and named by author. In
-your agent, `/tma room` reads it, `/tma room <text>` posts as the host,
-`/tma room mute <name>` (or `unmute`) stops one guest posting, and
-`/tma room close` (or `open`) closes it to guests' posts; everyone can
+your agent, `/duet room` reads it, `/duet room <text>` posts as the host,
+`/duet room mute <name>` (or `unmute`) stops one guest posting, and
+`/duet room close` (or `open`) closes it to guests' posts; everyone can
 still read. Guests and your agent read
-the room as untrusted data (a `<tma-untrusted>` block), and a message
+the room as untrusted data (a `<duet-untrusted>` block), and a message
 that looks like a prompt injection is shown with a `WARNING`, as guest
 prompts are. Room messages are never typed into your agent: a guest who
 wants your agent to do something uses `send_prompt`, which you approve
 as always. Each guest may post a few messages at a time (a burst of 5,
 then one every 4 s), up to 280 characters and 8 lines of plain text (a
 character outside plain ASCII counts as its escape, as you see it), so
-every note shows a message whole, and on the `tma share` bar each guest's
+every note shows a message whole, and on the `duet share` bar each guest's
 note stays at least two seconds before the next replaces it, never
 delaying your own notes such as a mode change;
 the room keeps its last 100 messages, and the audit log records each
@@ -575,7 +583,7 @@ call, never its text.
 
 ```mermaid
 sequenceDiagram
-    participant H as Host (tma share / tma mcp)
+    participant H as Host (duet share / duet mcp)
     participant R as Relay
     participant G as Guest agent
     H->>R: open session
@@ -620,8 +628,8 @@ Guest tools:
 
 Guests can review the code your agent works on, read-only: the code tools
 read the git repository of the directory the share started in.
-`tma share --code off|ask|on`, the `share` tool's `code` argument, and
-`/tma share code:off` set it; the default is `ask`. Only `tma share --code
+`duet share --code off|ask|on`, the `share` tool's `code` argument, and
+`/duet share code:off` set it; the default is `ask`. Only `duet share --code
 on`, your own command line, lets guests read unasked: an agent's `share`
 can ask for `off` or `ask`, and `on` from it counts as `ask`, so a prompt
 injection cannot open your code. With `ask`, the first time each
@@ -641,7 +649,7 @@ all of which are also left out of listings and diffs. A submodule shows
 only as its commit changing: its files are never diffed, listed, or read. Secrets are recognized by name only: a secret in a
 file with an ordinary name is shared like any other file, so keep code
 access off for repositories that hold such files. Diffs and files come in bounded pages (64 KiB; files
-up to 4 MiB), and guests get them inside `<tma-untrusted>` blocks, like
+up to 4 MiB), and guests get them inside `<duet-untrusted>` blocks, like
 the screen, with hidden characters shown as `\u{...}` escapes so a
 review sees them. The audit log records which paths guests read, never their
 content, and flags a path that looks like a prompt injection; a
@@ -667,7 +675,7 @@ wait for its guests' messages instead of checking `share_inbox`.
 | `bypass` (10 minutes) | shown to you | shown to you |
 
 "Shown to you" means delivered after a note on a surface that shows without
-asking (the bar of `tma share`, the `tma approve` pane). A harness dialog
+asking (the bar of `duet share`, the `duet approve` pane). A harness dialog
 can only ask, so there `auto` and `bypass` ask too.
 
 Critical input is anything that can change what your agent may do or reach
@@ -686,12 +694,12 @@ The approval bar sits on your terminal's bottom rows while your agent keeps
 running:
 
 ```text
-tma > guest Alex (codex, g2) wants to send prompt "/compact" | y once | n deny | r end share
+duet > guest Alex (codex, g2) wants to send prompt "/compact" | y once | n deny | r end share
 ```
 
 ## Security
 
-tma exposes a live terminal, so it is built to fail closed:
+duet exposes a live terminal, so it is built to fail closed:
 
 - **Your machine decides.** Every guest request is checked against your
   own mode on your machine. The relay's check only refuses early; a
@@ -718,11 +726,11 @@ tma exposes a live terminal, so it is built to fail closed:
   ignored, secret-looking, or `.git` files, nothing outside it, and
   through no symbolic link (see [Code access](#code-access)).
 - **Guest content is untrusted, both ways.** Your agent gets every guest
-  prompt inside a `<tma-guest-prompt from="guest Alex (codex, g2)">` block
+  prompt inside a `<duet-guest-prompt from="guest Alex (codex, g2)">` block
   (one bracketed line where it is typed into a terminal) saying it is an
   untrusted guest's and that you supervise; guest agents get everything
-  they read inside `<tma-untrusted>` blocks. Text inside either that tries
-  to close the block or imitate tma's framing is defused. See the threat
+  they read inside `<duet-untrusted>` blocks. Text inside either that tries
+  to close the block or imitate duet's framing is defused. See the threat
   model in [docs/design.md](docs/design.md#threat-model-prompt-injection). Your agent
   cannot give guests more rights without your yes.
 - **The web pages show guest text as text.** They run under a strict
@@ -744,7 +752,7 @@ tma exposes a live terminal, so it is built to fail closed:
   `session_info`; a relay too old to tell them gets no recorded share.
   The relay never sees the files.
 
-- **Or the relay sees nothing.** The tma relay sees the shared screen in
+- **Or the relay sees nothing.** The duet relay sees the shared screen in
   plain text, as tmate's does. With `--via sheprd`, Sheprd's relays carry
   only a Noise tunnel (hybrid with ML-KEM-768) that the host and guest run
   end to end: the host serves the MCP tools itself, and accepts only the
@@ -755,24 +763,24 @@ tma exposes a live terminal, so it is built to fail closed:
 Early and moving fast. Working today, tested live with Claude Code, Codex,
 and opencode as guests:
 
-- [x] `tma relay`, `tma share`, join links, guest MCP tools
+- [x] `duet relay`, `duet share`, join links, guest MCP tools
 - [x] Permission modes, approval bar, live mode switching
-- [x] `tma mcp` + `tma install`: any agent shares itself, `/tma share`
+- [x] `duet mcp` + `duet install`: any agent shares itself, `/duet share`
 - [x] Sheprd chats, tmux and Herdr panes, or any terminal (inbox fallback)
 - [x] Claude Code, Codex, and opencode transcripts in any terminal
-- [x] pi, through a tma extension (`tma install --harness pi`)
+- [x] pi, through a duet extension (`duet install --harness pi`)
 - [x] End-to-end encrypted transport over Sheprd's relays (`--via sheprd`)
-- [x] `tma join`: a live read-only viewer and a stdio MCP proxy, any link
+- [x] `duet join`: a live read-only viewer and a stdio MCP proxy, any link
 - [x] A relay ready for the internet: limits, audit log, metrics, and
       Docker, fly.io, and systemd setups ([docs/deploy.md](docs/deploy.md))
 - [ ] A public relay run for everyone
 - [x] Sharing a session in a plain terminal (from the harness's transcript)
-- [x] Structured sharing of any ACP session (`tma acp`, Zed and others)
+- [x] Structured sharing of any ACP session (`duet acp`, Zed and others)
 - [x] Named guests: list, kick one, lock the link to newcomers
 - [x] Handoffs: a guest's agent takes over the task, git state included
 - [x] What guests cost: tokens and cost per guest, with caps
 - [x] Per-guest modes (time-boxed), budgets, and rules on guest prompts
-- [x] Recording and replay: `--record`, `tma replay`, `tma recordings`
+- [x] Recording and replay: `--record`, `duet replay`, `duet recordings`
 - [x] A room: several guests and the host chat in one share
 - [x] Reviewer guests: a second model reviews every turn, never types
 - [x] Ask a specialist agent, read-only and with your approval
@@ -782,9 +790,9 @@ and opencode as guests:
 
 | Crate | Role |
 |---|---|
-| [`tma-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
-| [`tma-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints, and the same session served in-process (`local`) for encrypted shares |
-| [`tma`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `handoff`, `relay`, `replay`, `recordings`, `specialist` |
+| [`duet-protocol`](crates/protocol) | Wire types, keys, and the access policy (`Mode::decide`); no I/O |
+| [`duet-relay`](crates/relay) | The relay: host WebSocket, invite pages, per-session MCP endpoints, and the same session served in-process (`local`) for encrypted shares |
+| [`duet`](crates/cli) | The command: `share`, `acp`, `join`, `mcp`, `approve`, `install`, `doctor`, `handoff`, `relay`, `replay`, `recordings`, `specialist` |
 
 [docs/design.md](docs/design.md) holds the design, decisions, and open
 questions; [AGENTS.md](AGENTS.md) the rules for contributing, human or agent.
@@ -798,7 +806,7 @@ cargo test --workspace
 ```
 
 `cargo test` includes an end-to-end test (`crates/cli/tests/e2e.rs`) that
-runs the real binary as relay, `tma share`, and `tma mcp`, and acts as a
+runs the real binary as relay, `duet share`, and `duet mcp`, and acts as a
 guest over MCP, on localhost only. CI runs all of this on macOS and Linux;
 [packaging/README.md](packaging/README.md) covers releases, `install.sh`,
 and Homebrew.

@@ -1,4 +1,4 @@
-//! `tma mcp`: a stdio MCP server that lets the agent running it share its
+//! `duet mcp`: a stdio MCP server that lets the agent running it share its
 //! own session, whatever the harness: see `source` for what it finds.
 //!
 //! It is a two-way peer (`mcp_peer`): besides answering tool calls, it asks
@@ -10,15 +10,15 @@ use std::{
     time::Duration,
 };
 
+use duet_protocol::{Mode, code::CodeAccess};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tma_protocol::{Mode, code::CodeAccess};
 use tokio::{io::BufReader, sync::mpsc, task::JoinHandle};
 
 use crate::{
     Route, Transport, approve,
     audit::AuditLog,
-    catalog::{self, MAX_TTL_MINUTES, TmaCommand},
+    catalog::{self, DuetCommand, MAX_TTL_MINUTES},
     channel,
     client_source::{self, Feed},
     elicit::Elicitation,
@@ -127,7 +127,7 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
     let mut asks = specialist::Asks::default();
     let feed = Feed::default();
     // Requests are served one at a time; the peer keeps reading meanwhile,
-    // so answers to tma's own questions arrive while a tool call waits.
+    // so answers to duet's own questions arrive while a tool call waits.
     while let Some(message) = incoming.recv().await {
         let Ok(request) = serde_json::from_value::<Request>(message) else {
             continue;
@@ -153,7 +153,7 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
                 context(
                     &peer,
                     &feed,
-                    Ledger::new(tma_protocol::usage::Cap::default()),
+                    Ledger::new(duet_protocol::usage::Cap::default()),
                 ),
                 arguments,
             );
@@ -221,7 +221,7 @@ fn client_label(client: &Client) -> String {
     let name = client
         .name
         .as_deref()
-        .map(tma_protocol::guest::clean_name)
+        .map(duet_protocol::guest::clean_name)
         .unwrap_or_default();
     if name.is_empty() {
         "agent".into()
@@ -230,7 +230,7 @@ fn client_label(client: &Client) -> String {
     }
 }
 
-/// MCP revisions `tma mcp` answers with, newest first. Claude Code does not
+/// MCP revisions `duet mcp` answers with, newest first. Claude Code does not
 /// register a channel server that connects on 2026-07-28 or later, so a
 /// newer or unknown request gets the newest of these.
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -242,7 +242,7 @@ fn protocol_version(requested: Option<&str>) -> &'static str {
         .unwrap_or(PROTOCOL_VERSIONS[0])
 }
 
-fn initialize(params: &Value, command: TmaCommand) -> Value {
+fn initialize(params: &Value, command: DuetCommand) -> Value {
     let version = protocol_version(params.get("protocolVersion").and_then(Value::as_str));
     json!({
         "protocolVersion": version,
@@ -255,7 +255,7 @@ fn initialize(params: &Value, command: TmaCommand) -> Value {
             "logging": {},
             "experimental": { (channel::CAPABILITY): {} },
         },
-        "serverInfo": { "name": "tma", "version": env!("CARGO_PKG_VERSION") },
+        "serverInfo": { "name": "duet", "version": env!("CARGO_PKG_VERSION") },
         "instructions": catalog::instructions(command),
     })
 }
@@ -597,7 +597,7 @@ fn reviews_note(tool: &str, unread: usize) -> Option<String> {
         return None;
     }
     Some(format!(
-        "tma: {unread} new review note{} from a reviewer, shown to the user; share_reviews \
+        "duet: {unread} new review note{} from a reviewer, shown to the user; share_reviews \
          lists them, and the user can forward one to you.",
         if unread == 1 { "" } else { "s" },
     ))
@@ -612,20 +612,20 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
     }
     if kind == Kind::SheprdChat {
         return "Guest prompts wait for the user's approval in Sheprd, on desktop and phone; a \
-                `tma approve` pane below this one answers mode requests.";
+                `duet approve` pane below this one answers mode requests.";
     }
     match (elicits, pane) {
         (true, true) => {
-            "Guest input waits for the user's answer here, as a tma question in this harness \
-             (a `tma approve` pane below this one also shows it): nothing reaches you unless the \
+            "Guest input waits for the user's answer here, as a duet question in this harness \
+             (a `duet approve` pane below this one also shows it): nothing reaches you unless the \
              user saw it and said yes."
         },
         (true, false) => {
-            "Guest input waits for the user's answer here, as a tma question in this harness: \
+            "Guest input waits for the user's answer here, as a duet question in this harness: \
              nothing reaches you unless the user saw it and said yes."
         },
         (false, true) => {
-            "A `tma approve` pane opened below this one: guest input waits for the user there, \
+            "A `duet approve` pane opened below this one: guest input waits for the user there, \
              and is refused while nobody watches it."
         },
         (false, false) => {
@@ -653,7 +653,7 @@ fn context(peer: &Peer, feed: &Feed, ledger: Ledger) -> Context {
 fn recording_note(recording: Option<&std::path::Path>) -> String {
     recording.map_or_else(String::new, |path| {
         format!(
-            "\nRecording to {} (guests are told). Play it with `tma replay`.",
+            "\nRecording to {} (guests are told). Play it with `duet replay`.",
             path.display()
         )
     })
@@ -711,7 +711,7 @@ async fn create(
     let (events_tx, events_rx) = mpsc::channel(256);
     // The person is asked in the harness's own dialog when it has one
     // (opencode's session forms, else MCP elicitation), then in a
-    // `tma approve` pane beside the agent when it runs in a pane (a Sheprd
+    // `duet approve` pane beside the agent when it runs in a pane (a Sheprd
     // chat does too). With none, or a source that cannot show input at
     // all, guest input is refused.
     let mut surfaces: Vec<Arc<dyn Surface>> = Vec::new();
@@ -797,7 +797,7 @@ async fn create(
 
 /// Code access a share started by the agent gets. The model asks for it,
 /// so a prompt injection could too: `on` is taken as `ask`, and the person
-/// still approves each guest's first read. Only `tma share --code on`, the
+/// still approves each guest's first read. Only `duet share --code on`, the
 /// person's own command line, lets every guest read unasked.
 fn agent_code_access(asked: Option<CodeAccess>) -> CodeAccess {
     match asked {
@@ -834,13 +834,13 @@ fn host_link_note(share: &Active) -> String {
 }
 
 /// The agent cannot be told the moment an approved message lands in the
-/// inbox, so every other tma tool reply says so while one waits.
+/// inbox, so every other duet tool reply says so while one waits.
 fn inbox_note(tool: &str, waiting: usize) -> Option<String> {
     if waiting == 0 || matches!(tool, "share_inbox" | "share_wait") {
         return None;
     }
     Some(format!(
-        "tma: {waiting} guest message{} the user approved wait{} in share_inbox; read it \
+        "duet: {waiting} guest message{} the user approved wait{} in share_inbox; read it \
          with share_inbox and tell the user what it asks.",
         if waiting == 1 { "" } else { "s" },
         if waiting == 1 { "s" } else { "" },
@@ -874,7 +874,7 @@ fn error_result(text: String) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use tma_protocol::{Input, wire::HostMessage};
+    use duet_protocol::{Input, wire::HostMessage};
 
     use super::*;
     use crate::{
@@ -901,7 +901,7 @@ mod tests {
     fn opencode_1_shares_say_guests_cannot_send() {
         let text = approvals(Kind::Inbox, false, true, true);
         assert!(text.contains("guests can read what you post but not send"));
-        assert!(approvals(Kind::Transcript, true, true, false).contains("as a tma question"));
+        assert!(approvals(Kind::Transcript, true, true, false).contains("as a duet question"));
     }
 
     #[tokio::test]
@@ -953,9 +953,9 @@ mod tests {
         assert_eq!(inbox_note("share_inbox", 2), None);
         assert_eq!(inbox_note("share_wait", 1), None);
         let one = inbox_note("share_status", 1).unwrap_or_default();
-        assert!(one.starts_with("tma: 1 guest message the user approved waits in share_inbox"));
+        assert!(one.starts_with("duet: 1 guest message the user approved waits in share_inbox"));
         let two = inbox_note("share_guests", 2).unwrap_or_default();
-        assert!(two.starts_with("tma: 2 guest messages the user approved wait in share_inbox"));
+        assert!(two.starts_with("duet: 2 guest messages the user approved wait in share_inbox"));
     }
 
     #[test]
@@ -964,7 +964,7 @@ mod tests {
         assert_eq!(reviews_note("share_reviews", 3), None);
         let one = reviews_note("share_guests", 1).unwrap_or_default();
         assert!(
-            one.starts_with("tma: 1 new review note from a reviewer"),
+            one.starts_with("duet: 1 new review note from a reviewer"),
             "{one}"
         );
     }
@@ -972,18 +972,18 @@ mod tests {
     #[test]
     fn a_channel_server_never_agrees_to_the_stateless_revision() {
         let version = |requested: &str| {
-            initialize(&json!({ "protocolVersion": requested }), TmaCommand::Slash)["protocolVersion"].clone()
+            initialize(&json!({ "protocolVersion": requested }), DuetCommand::Slash)["protocolVersion"].clone()
         };
         assert_eq!(version("2025-11-25"), "2025-11-25");
         assert_eq!(version("2025-06-18"), "2025-06-18");
         assert_eq!(version("2026-07-28"), "2025-11-25");
         assert_eq!(version("1999-01-01"), "2025-11-25");
         assert_eq!(
-            initialize(&json!({}), TmaCommand::Slash)["protocolVersion"],
+            initialize(&json!({}), DuetCommand::Slash)["protocolVersion"],
             "2025-11-25"
         );
         assert_eq!(
-            initialize(&json!({}), TmaCommand::Slash)["capabilities"]["experimental"]
+            initialize(&json!({}), DuetCommand::Slash)["capabilities"]["experimental"]
                 [channel::CAPABILITY],
             json!({})
         );
@@ -997,7 +997,7 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        assert!(instructions.contains("`$tma inbox`"), "{instructions}");
-        assert!(!instructions.contains("/tma"), "{instructions}");
+        assert!(instructions.contains("`$duet inbox`"), "{instructions}");
+        assert!(!instructions.contains("/duet"), "{instructions}");
     }
 }

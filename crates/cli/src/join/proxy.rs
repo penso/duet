@@ -1,4 +1,4 @@
-//! `tma join --mcp`: the session's guest MCP as a local stdio server.
+//! `duet join --mcp`: the session's guest MCP as a local stdio server.
 //! Lines from the harness go to the session, answers come back, several
 //! at once, so a call waiting on the host's supervisor holds nothing up.
 
@@ -206,7 +206,7 @@ fn failed(id: &Value, message: &str) -> String {
 mod tests {
     use std::time::Duration;
 
-    use tma_protocol::{
+    use duet_protocol::{
         Mode,
         wire::{TermSize, View},
     };
@@ -215,7 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn lines_cross_the_tunnel_both_ways() -> anyhow::Result<()> {
-        let opened = tma_relay::local::open(
+        let opened = duet_relay::local::open(
             Mode::ReadOnly,
             Duration::from_secs(60),
             TermSize { cols: 20, rows: 3 },

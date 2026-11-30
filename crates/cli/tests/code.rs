@@ -1,4 +1,4 @@
-//! End to end: a guest reviewing the host's code through a real `tma
+//! End to end: a guest reviewing the host's code through a real `duet
 //! share` and relay, and the code access settings.
 
 mod common;
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 /// A git repository with a committed file changed since, and a secret.
 fn code_repo(name: &str) -> Result<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join(format!("tma-e2e-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("duet-e2e-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src"))?;
     let git = |args: &[&str]| -> Result {
@@ -66,8 +66,8 @@ async fn guests_review_the_hosts_changes_when_code_is_on() -> Result {
     assert!(file.contains("2  fn changed() {}"), "{file}");
     for (read, source) in [(&diff, "diff"), (&files, "files"), (&file, "file")] {
         assert!(
-            read.starts_with(&format!("<tma-untrusted source=\"{source}\">\n"))
-                && read.ends_with("\n</tma-untrusted>"),
+            read.starts_with(&format!("<duet-untrusted source=\"{source}\">\n"))
+                && read.ends_with("\n</duet-untrusted>"),
             "code comes as untrusted data: {read}"
         );
     }

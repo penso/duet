@@ -1,4 +1,4 @@
-//! `tma replay`: play a recording in the terminal, or serve it to a browser.
+//! `duet replay`: play a recording in the terminal, or serve it to a browser.
 
 use std::{
     io::{IsTerminal, Write},
@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::bail;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use tma_protocol::injection;
+use duet_protocol::injection;
 
 use super::{
     Kind, Store, serve,
@@ -16,7 +16,7 @@ use super::{
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct ReplayArgs {
-    /// A recording: its name in `tma recordings`, or a path to a file.
+    /// A recording: its name in `duet recordings`, or a path to a file.
     recording: String,
     /// Playback speed, from 0.25 to 16.
     #[arg(long, default_value_t = 1.0)]

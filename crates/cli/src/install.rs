@@ -1,6 +1,6 @@
-//! `tma install`: register `tma mcp` in every agent harness found, so any
+//! `duet install`: register `duet mcp` in every agent harness found, so any
 //! session can share itself. pi has no MCP elicitation, so it gets an
-//! extension that runs `tma mcp` itself (`pi`).
+//! extension that runs `duet mcp` itself (`pi`).
 //!
 //! The share tool is never pre-approved: each harness keeps asking the user
 //! before an agent shares its session.
@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    catalog::{self, TmaCommand},
+    catalog::{self, DuetCommand},
     pi,
 };
 
@@ -33,11 +33,11 @@ pub(crate) const ALL: [Harness; 5] = [
 ];
 
 impl Harness {
-    /// How the user types tma's command in this harness.
-    pub(crate) fn tma_command(self) -> TmaCommand {
+    /// How the user types duet's command in this harness.
+    pub(crate) fn duet_command(self) -> DuetCommand {
         match self {
-            Self::Codex => TmaCommand::Skill,
-            Self::Claude | Self::Gemini | Self::Opencode | Self::Pi => TmaCommand::Slash,
+            Self::Codex => DuetCommand::Skill,
+            Self::Claude | Self::Gemini | Self::Opencode | Self::Pi => DuetCommand::Slash,
         }
     }
 
@@ -54,7 +54,7 @@ impl Harness {
     /// The registration command, for harnesses that have one.
     fn command(self, exe: &str, relay: Option<&str>) -> Option<Vec<String>> {
         let env: Vec<String> = relay
-            .map(|relay| format!("TMA_RELAY={relay}"))
+            .map(|relay| format!("DUET_RELAY={relay}"))
             .into_iter()
             .collect();
         let s = |v: &[&str]| v.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
@@ -66,7 +66,7 @@ impl Harness {
         };
         // Env options go after the name and before `--`: Claude's and
         // Gemini's `-e` take several values and would swallow the name.
-        args.push("tma".into());
+        args.push("duet".into());
         for pair in &env {
             args.push(if self == Self::Codex { "--env" } else { "-e" }.into());
             args.push(pair.clone());
@@ -96,7 +96,7 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
             (_, Some(args)) => {
                 run_command(&args, dry_run).and_then(|()| write_slash_command(harness, dry_run))
             },
-            // The extension registers `/tma` itself.
+            // The extension registers `/duet` itself.
             (Harness::Pi, None) => pi_extension(&exe, relay, dry_run),
             (_, None) => {
                 opencode(&exe, relay, dry_run).and_then(|()| write_slash_command(harness, dry_run))
@@ -115,7 +115,7 @@ pub(crate) fn run(only: &[Harness], relay: Option<&str>, dry_run: bool) -> anyho
     }
     if done > 0 && !dry_run {
         println!(
-            "\nRestart running agents, then type `/tma share` (in Codex, `$tma share`) or just \
+            "\nRestart running agents, then type `/duet share` (in Codex, `$duet share`) or just \
              ask: \"share this session\". In a running pi, `/reload` loads the extension."
         );
     }
@@ -131,15 +131,15 @@ fn launch_note(harness: Harness) -> Option<&'static str> {
 }
 
 const CLAUDE_CHANNEL_NOTE: &str = "  \
-note: guest prompts you approve reach Claude Code directly only through tma's channel, a
+note: guest prompts you approve reach Claude Code directly only through duet's channel, a
   research preview (Claude Code 2.1.80 or later). It is a launch flag, not a setting
   install can make, so start Claude Code with it when you want that:
-    claude --dangerously-load-development-channels server:tma
+    claude --dangerously-load-development-channels server:duet
   Claude Code asks you to confirm it at startup. Without it, approved prompts wait in
-  tma's inbox until your agent reads them (`/tma inbox`). Either way you approve every
+  duet's inbox until your agent reads them (`/duet inbox`). Either way you approve every
   guest prompt first, in Claude Code's own dialog.";
 
-/// Where a harness keeps the user's slash commands, and the file for `/tma`.
+/// Where a harness keeps the user's slash commands, and the file for `/duet`.
 pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String)> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
@@ -152,56 +152,56 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
         format!(
             "---\ndescription: {}\n{hint}---\n\n{}",
             catalog::COMMAND_DESCRIPTION,
-            catalog::command_body(TmaCommand::Slash, "$ARGUMENTS")
+            catalog::command_body(DuetCommand::Slash, "$ARGUMENTS")
         )
     };
     Ok(match harness {
         Harness::Claude => (
             env_dir("CLAUDE_CONFIG_DIR")
                 .unwrap_or_else(|| home.join(".claude"))
-                .join("commands/tma.md"),
+                .join("commands/duet.md"),
             markdown(true),
         ),
-        // Codex 0.171 dropped custom prompts (`/prompts:tma`) for skills,
-        // typed `$tma`; older versions get the prompt too (`codex_prompt`).
-        Harness::Codex => (codex_home()?.join("skills/tma/SKILL.md"), codex_skill()),
+        // Codex 0.171 dropped custom prompts (`/prompts:duet`) for skills,
+        // typed `$duet`; older versions get the prompt too (`codex_prompt`).
+        Harness::Codex => (codex_home()?.join("skills/duet/SKILL.md"), codex_skill()),
         Harness::Opencode => (
-            opencode_config()?.with_file_name("command").join("tma.md"),
+            opencode_config()?.with_file_name("command").join("duet.md"),
             markdown(false),
         ),
-        // The extension is the command; this is the file `tma doctor` checks.
+        // The extension is the command; this is the file `duet doctor` checks.
         Harness::Pi => (pi::extension_path()?, String::new()),
         Harness::Gemini => (
-            home.join(".gemini/commands/tma.toml"),
+            home.join(".gemini/commands/duet.toml"),
             format!(
                 "description = \"{}\"\nprompt = \"\"\"\n{}\"\"\"\n",
                 catalog::COMMAND_DESCRIPTION,
-                catalog::command_body(TmaCommand::Slash, "{{args}}")
+                catalog::command_body(DuetCommand::Slash, "{{args}}")
             ),
         ),
     })
 }
 
-/// The `$tma` skill of current Codex versions.
+/// The `$duet` skill of current Codex versions.
 fn codex_skill() -> String {
     format!(
-        "---\nname: tma\ndescription: \"{}. Use when the user types $tma or asks to share this \
-         session.\"\n---\n\nThe user's words after `$tma` are the command. Handle {}",
+        "---\nname: duet\ndescription: \"{}. Use when the user types $duet or asks to share this \
+         session.\"\n---\n\nThe user's words after `$duet` are the command. Handle {}",
         catalog::COMMAND_DESCRIPTION,
-        catalog::command_body(TmaCommand::Skill, "<command>")
+        catalog::command_body(DuetCommand::Skill, "<command>")
     )
 }
 
-/// `/prompts:tma`, for Codex versions before skills.
+/// `/prompts:duet`, for Codex versions before skills.
 fn codex_prompt() -> anyhow::Result<(PathBuf, String)> {
     Ok((
-        codex_home()?.join("prompts/tma.md"),
+        codex_home()?.join("prompts/duet.md"),
         format!(
             "---\ndescription: {}\nargument-hint: share [read-only|ask|auto|bypass] [minutes] [code:off|ask] [--record] | \
              status | stop | inbox | guests | kick <name> | lock | audit | room [text] | handoff \
              [guest] [note]\n---\n\n{}",
             catalog::COMMAND_DESCRIPTION,
-            catalog::command_body(TmaCommand::Slash, "$ARGUMENTS")
+            catalog::command_body(DuetCommand::Slash, "$ARGUMENTS")
         ),
     ))
 }
@@ -252,7 +252,7 @@ fn run_command(args: &[String], dry_run: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What `tma mcp` reads to find the pane (tmux, Herdr) or Sheprd chat it
+/// What `duet mcp` reads to find the pane (tmux, Herdr) or Sheprd chat it
 /// runs in, and Codex's own directory. Codex starts MCP servers with a
 /// minimal environment and passes on only the variables a server names.
 const CODEX_ENV_VARS: &[&str] = &[
@@ -268,30 +268,30 @@ const CODEX_ENV_VARS: &[&str] = &[
 ];
 
 /// `codex mcp add` has no option for `env_vars`: add the line to the
-/// `[mcp_servers.tma]` table it just wrote, leaving the rest of the file
+/// `[mcp_servers.duet]` table it just wrote, leaving the rest of the file
 /// as it is.
 fn codex_env_vars(dry_run: bool) -> anyhow::Result<()> {
     let path = codex_home()?.join("config.toml");
-    println!("  write env_vars for tma in {}", path.display());
+    println!("  write env_vars for duet in {}", path.display());
     if dry_run {
         return Ok(());
     }
     let config =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let updated = with_env_vars(&config)
-        .with_context(|| format!("no [mcp_servers.tma] table in {}", path.display()))?;
+        .with_context(|| format!("no [mcp_servers.duet] table in {}", path.display()))?;
     std::fs::write(&path, updated)?;
     Ok(())
 }
 
-/// `config` with `env_vars` set in its `[mcp_servers.tma]` table, or
+/// `config` with `env_vars` set in its `[mcp_servers.duet]` table, or
 /// `None` without that table.
 fn with_env_vars(config: &str) -> Option<String> {
     let header = |line: &str| line.trim_start().starts_with('[');
     let lines: Vec<&str> = config.lines().collect();
     let start = lines
         .iter()
-        .position(|line| line.trim() == "[mcp_servers.tma]")?;
+        .position(|line| line.trim() == "[mcp_servers.duet]")?;
     let end = lines[start + 1..]
         .iter()
         .position(|line| header(line))
@@ -327,12 +327,12 @@ fn opencode(exe: &str, relay: Option<&str>, dry_run: bool) -> anyhow::Result<()>
     let path = opencode_config()?;
     let mut entry = json!({ "type": "local", "command": [exe, "mcp"], "enabled": true });
     if let Some(relay) = relay {
-        entry["environment"] = json!({ "TMA_RELAY": relay });
+        entry["environment"] = json!({ "DUET_RELAY": relay });
     }
     let mut config: Value = match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).with_context(|| {
             format!(
-                "{} is not plain JSON; add this under \"mcp\" yourself: \"tma\": {entry}",
+                "{} is not plain JSON; add this under \"mcp\" yourself: \"duet\": {entry}",
                 path.display()
             )
         })?,
@@ -348,7 +348,7 @@ fn opencode(exe: &str, relay: Option<&str>, dry_run: bool) -> anyhow::Result<()>
     let Some(mcp) = mcp.as_object_mut() else {
         bail!("\"mcp\" in {} is not an object", path.display());
     };
-    mcp.insert("tma".into(), entry);
+    mcp.insert("duet".into(), entry);
     println!("  write {}", path.display());
     if dry_run {
         return Ok(());
@@ -389,36 +389,36 @@ mod tests {
     #[test]
     fn slash_commands_use_each_harness_placeholder() -> anyhow::Result<()> {
         let (claude, text) = slash_command(Harness::Claude)?;
-        assert!(claude.ends_with("commands/tma.md"));
+        assert!(claude.ends_with("commands/duet.md"));
         assert!(text.starts_with("---\ndescription: "));
-        assert!(text.contains("`/tma $ARGUMENTS`, with"));
+        assert!(text.contains("`/duet $ARGUMENTS`, with"));
         let (gemini, text) = slash_command(Harness::Gemini)?;
-        assert!(gemini.ends_with(".gemini/commands/tma.toml"));
-        assert!(text.contains("`/tma {{args}}`, with"));
+        assert!(gemini.ends_with(".gemini/commands/duet.toml"));
+        assert!(text.contains("`/duet {{args}}`, with"));
         assert!(text.contains("prompt = \"\"\"\n"));
         let (codex, text) = slash_command(Harness::Codex)?;
         assert!(
-            codex.ends_with("skills/tma/SKILL.md"),
+            codex.ends_with("skills/duet/SKILL.md"),
             "{}",
             codex.display()
         );
         assert!(
-            text.starts_with("---\nname: tma\ndescription: \""),
+            text.starts_with("---\nname: duet\ndescription: \""),
             "{text}"
         );
-        assert!(text.contains("Handle `$tma <command>`, with"), "{text}");
-        assert!(!text.contains("/tma"), "{text}");
-        // What `tma doctor` names for each harness.
-        assert_eq!(Harness::Codex.tma_command().name(), "$tma");
+        assert!(text.contains("Handle `$duet <command>`, with"), "{text}");
+        assert!(!text.contains("/duet"), "{text}");
+        // What `duet doctor` names for each harness.
+        assert_eq!(Harness::Codex.duet_command().name(), "$duet");
         for harness in ALL.into_iter().filter(|harness| *harness != Harness::Codex) {
-            assert_eq!(harness.tma_command().name(), "/tma", "{harness:?}");
+            assert_eq!(harness.duet_command().name(), "/duet", "{harness:?}");
         }
         let (prompt, text) = codex_prompt()?;
-        assert!(prompt.ends_with("prompts/tma.md"));
-        assert!(text.contains("`/tma $ARGUMENTS`, with"));
+        assert!(prompt.ends_with("prompts/duet.md"));
+        assert!(text.contains("`/duet $ARGUMENTS`, with"));
         let (opencode, _) = slash_command(Harness::Opencode)?;
         assert!(
-            opencode.ends_with("opencode/command/tma.md"),
+            opencode.ends_with("opencode/command/duet.md"),
             "{}",
             opencode.display()
         );
@@ -427,21 +427,21 @@ mod tests {
 
     #[test]
     fn codex_gets_the_variables_that_find_its_pane() {
-        // As `codex mcp add tma --env TMA_RELAY=x -- /bin/tma mcp` writes it.
-        let config = "# mine\nmodel = \"x\"\n\n[mcp_servers.tma]\ncommand = \"/bin/tma\"\n\
-                      args = [\"mcp\"]\n\n[mcp_servers.tma.env]\nTMA_RELAY = \"x\"\n";
+        // As `codex mcp add duet --env DUET_RELAY=x -- /bin/duet mcp` writes it.
+        let config = "# mine\nmodel = \"x\"\n\n[mcp_servers.duet]\ncommand = \"/bin/duet\"\n\
+                      args = [\"mcp\"]\n\n[mcp_servers.duet.env]\nDUET_RELAY = \"x\"\n";
         let updated = with_env_vars(config).unwrap_or_default();
         let parsed: toml::Table = toml::from_str(&updated).unwrap_or_default();
-        let tma = &parsed["mcp_servers"]["tma"];
-        let names: Vec<&str> = tma["env_vars"]
+        let duet = &parsed["mcp_servers"]["duet"];
+        let names: Vec<&str> = duet["env_vars"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|name| name.as_str())
             .collect();
         assert_eq!(names, CODEX_ENV_VARS);
-        assert_eq!(tma["command"].as_str(), Some("/bin/tma"));
-        assert_eq!(tma["env"]["TMA_RELAY"].as_str(), Some("x"));
+        assert_eq!(duet["command"].as_str(), Some("/bin/duet"));
+        assert_eq!(duet["env"]["DUET_RELAY"].as_str(), Some("x"));
         assert!(updated.starts_with("# mine\nmodel = \"x\"\n"), "{updated}");
         // Installing again replaces the line rather than adding another.
         let again = with_env_vars(&updated).unwrap_or_default();
@@ -455,34 +455,34 @@ mod tests {
     #[test]
     fn commands_register_a_stdio_server() {
         let claude = Harness::Claude
-            .command("/bin/tma", None)
+            .command("/bin/duet", None)
             .unwrap_or_default();
         assert_eq!(
             claude.join(" "),
-            "claude mcp add --scope user tma -- /bin/tma mcp"
+            "claude mcp add --scope user duet -- /bin/duet mcp"
         );
         let codex = Harness::Codex
-            .command("/bin/tma", Some("https://r"))
+            .command("/bin/duet", Some("https://r"))
             .unwrap_or_default();
         assert_eq!(
             codex.join(" "),
-            "codex mcp add tma --env TMA_RELAY=https://r -- /bin/tma mcp"
+            "codex mcp add duet --env DUET_RELAY=https://r -- /bin/duet mcp"
         );
         let gemini = Harness::Gemini
-            .command("/bin/tma", None)
+            .command("/bin/duet", None)
             .unwrap_or_default();
         assert_eq!(
             gemini.join(" "),
-            "gemini mcp add --scope user tma -- /bin/tma mcp"
+            "gemini mcp add --scope user duet -- /bin/duet mcp"
         );
-        assert!(Harness::Opencode.command("/bin/tma", None).is_none());
-        assert!(Harness::Pi.command("/bin/tma", None).is_none());
+        assert!(Harness::Opencode.command("/bin/duet", None).is_none());
+        assert!(Harness::Pi.command("/bin/duet", None).is_none());
     }
 
     #[test]
     fn pi_gets_an_extension_in_its_agent_dir() -> anyhow::Result<()> {
         let (path, _) = slash_command(Harness::Pi)?;
-        assert!(path.ends_with("extensions/tma.ts"), "{}", path.display());
+        assert!(path.ends_with("extensions/duet.ts"), "{}", path.display());
         assert_eq!(path, pi::extension_path()?);
         Ok(())
     }
@@ -495,9 +495,9 @@ mod tests {
             crate::channel::SERVER_NAME
         );
         assert!(note.contains(&flag), "{note}");
-        assert!(note.contains("/tma inbox"));
+        assert!(note.contains("/duet inbox"));
         let registered = Harness::Claude
-            .command("/bin/tma", None)
+            .command("/bin/duet", None)
             .unwrap_or_default();
         assert!(registered.contains(&crate::channel::SERVER_NAME.to_owned()));
         for other in [

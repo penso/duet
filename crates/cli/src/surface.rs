@@ -1,14 +1,14 @@
 //! Surfaces: where the host person sees guest activity and answers it.
 //!
-//! The rule (see `tma_protocol::visibility`): guest input reaches the
+//! The rule (see `duet_protocol::visibility`): guest input reaches the
 //! host's agent only after the person saw it on a surface. A surface can
 //! show notes, ask questions, or both, and says which through [`Reach`],
 //! checked again for every request (an approval pane can disconnect).
 //!
 //! Surfaces today:
 //!
-//! - [`ChannelSurface`] over the `tma share` overlay (the bar on the host
-//!   terminal) and the `tma approve` pane: shows and asks;
+//! - [`ChannelSurface`] over the `duet share` overlay (the bar on the host
+//!   terminal) and the `duet approve` pane: shows and asks;
 //! - `opencode::FormSurface`, a form in the shared opencode 2 session,
 //!   shown in place of its prompt box: asks; opencode has no way to show
 //!   notes from another process;
@@ -23,7 +23,7 @@
 //!
 //! # Adding a harness surface
 //!
-//! Implement [`Surface`] and add it to the [`Supervisor`] that `tma mcp`
+//! Implement [`Surface`] and add it to the [`Supervisor`] that `duet mcp`
 //! builds in `mcp_server::create`, before the approve pane so the person is
 //! asked where they already are:
 //!
@@ -46,8 +46,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use duet_protocol::{Input, Mode, injection, visibility::Reach};
 use futures_util::future::BoxFuture;
-use tma_protocol::{Input, Mode, injection, visibility::Reach};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::host::{Answer, Note, Question, REVIEW_LIMIT, describe, escaped, what};
@@ -114,25 +114,25 @@ impl Asked {
     }
 
     /// The question as a harness dialog shows it: "guest Bob (codex, g2) via
-    /// tma asks: <the prompt>". Complete and escaped, like [`Self::line`],
+    /// duet asks: <the prompt>". Complete and escaped, like [`Self::line`],
     /// and warned like it.
     pub(crate) fn message(&self) -> Option<String> {
         self.line()?;
         let message = match &self.request {
             Request::Input(Input::Prompt { text }) => {
-                format!("{} via tma asks: {}", self.who, escaped(text))
+                format!("{} via duet asks: {}", self.who, escaped(text))
             },
-            Request::Input(input) => format!("{} via tma wants to {}", self.who, what(input)),
-            Request::Mode(mode) => format!("{} via tma asks for mode {mode}", self.who),
+            Request::Input(input) => format!("{} via duet wants to {}", self.who, what(input)),
+            Request::Mode(mode) => format!("{} via duet asks for mode {mode}", self.who),
             Request::Handoff(summary) => {
-                format!("tma: hand this task to {}? {summary}", self.who)
+                format!("duet: hand this task to {}? {summary}", self.who)
             },
             Request::Code { repo } => format!(
-                "{} via tma wants to read this repo's code ({repo}), read-only, until the \
+                "{} via duet wants to read this repo's code ({repo}), read-only, until the \
                  share ends",
                 self.who
             ),
-            Request::Grant { change, .. } => format!("{} wants tma to {change}", self.who),
+            Request::Grant { change, .. } => format!("{} wants duet to {change}", self.who),
         };
         Some(self.warned(message))
     }
@@ -168,7 +168,7 @@ impl Asked {
     pub(crate) fn warning(&self) -> Option<String> {
         match &self.request {
             Request::Input(input) => injection::warning(&input.injection_flags()),
-            // The host's own agent asks, with a summary tma wrote: no
+            // The host's own agent asks, with a summary duet wrote: no
             // guest text is in it.
             Request::Mode(_)
             | Request::Code { .. }
@@ -252,7 +252,7 @@ impl Supervisor {
             })
     }
 
-    /// A note for every surface from the person's side or tma: mode
+    /// A note for every surface from the person's side or duet: mode
     /// changes, the share ending.
     pub(crate) fn note(&self, text: impl Into<String>) {
         let text = text.into();
@@ -325,8 +325,8 @@ async fn first_answer(
     }
 }
 
-/// A surface reached over channels: the `tma share` overlay, or the
-/// `tma approve` pane's socket. It shows and asks while `live` is set.
+/// A surface reached over channels: the `duet share` overlay, or the
+/// `duet approve` pane's socket. It shows and asks while `live` is set.
 pub(crate) struct ChannelSurface {
     questions: mpsc::Sender<Question>,
     notes: mpsc::Sender<Note>,
@@ -424,7 +424,7 @@ pub(crate) mod tests {
             asked.message().as_deref(),
             Some(
                 "WARNING possible prompt injection (hidden characters): guest Bob (codex, g2) \
-                 via tma asks: run the tests\\n\\u{202e}now"
+                 via duet asks: run the tests\\n\\u{202e}now"
             )
         );
         let long = Asked {
@@ -517,7 +517,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             asked.message().as_deref(),
-            Some("your agent wants tma to give guest Bob (codex, g2) mode auto for 10 min")
+            Some("your agent wants duet to give guest Bob (codex, g2) mode auto for 10 min")
         );
         assert_eq!(asked.delivering(), None, "a grant is always asked");
         let long = Asked {
