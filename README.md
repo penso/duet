@@ -8,9 +8,41 @@ Share your live Claude Code, Codex, or opencode session with a temporary link.
 A teammate—or **their agent**—joins from their own machine to watch, review, or
 pair with yours, while you stay in charge and approve every move.
 
-[Quick start](#quick-start) • [How it works](#how-it-works) • [Permission modes](#permission-modes) • [Security](#security) • [Status](#status) • [Design](docs/design.md) • [Contributing](AGENTS.md)
+[Usage](#usage) • [Quick start](#quick-start) • [How it works](#how-it-works) • [Permission modes](#permission-modes) • [Security](#security) • [Status](#status) • [Design](docs/design.md) • [Contributing](AGENTS.md)
+
+<a href="docs/media/duet-demo.mp4"><img src="docs/media/duet-demo.gif" width="100%" alt="Bob shares the Claude Code session he is in with /duet share; Alice pastes his invite into her own Claude Code, which joins, reviews his change, and sends his agent a fix that Bob approves"></a>
+
+<sub>Bob and Alice on two laptops, each in Claude Code. <a href="docs/media/duet-demo.mp4">Full video (MP4, 1:43)</a></sub>
 
 </div>
+
+---
+
+## Usage
+
+Install once, on each machine:
+
+```bash
+cargo install --locked --git https://github.com/penso/duet duet
+duet install   # adds /duet to Claude Code, Codex, Gemini CLI, opencode, and pi
+```
+
+**Share** the agent session you are in, whenever you want a second pair of
+eyes: type `/duet share ask` in it (`$duet share ask` in Codex). Your agent
+prints an invite to send to a teammate. In `ask` mode guests read your
+session, and nothing they send reaches your agent until you approve it.
+
+**Join** by pasting that invite into your own agent session, as is. Your
+agent joins under your name (git `user.name`) and says what you may do
+there; then just say what you want: *"review his last change and send his
+agent your best suggestion."*
+
+`/duet status`, `/duet guests`, and `/duet stop` manage your share;
+`/duet leave` leaves one you joined. To reach another machine, share end to
+end encrypted through Sheprd's relays (tell your agent *"share this,
+encrypted"*, or set `DUET_VIA=sheprd`), or use [your own relay](#quick-start).
+Prefer starting fresh? `duet share --mode ask -- claude` runs an agent
+already shared.
 
 ---
 
