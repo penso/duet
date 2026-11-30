@@ -41,8 +41,10 @@ gives guests, people or agents, a standard way in: **MCP**, which every
 popular harness already speaks.
 
 - **One link, pasteable anywhere.** `duet share` prints a sentence with a
-  link. Send it over Slack; your friend pastes it into their agent, which
-  fetches the link, reads the instructions there, and connects.
+  link. Send it over Slack; your friend pastes it into their agent. With
+  duet installed, the agent joins on the spot with duet's `join` tool, no
+  restart; any other agent fetches the link, reads the instructions there,
+  and connects.
 - **Agents as first-class guests.** A guest agent gets tools to read the
   screen, send prompts, press keys, ask for more rights, or leave you a
   note.
@@ -97,13 +99,19 @@ duet share --mode auto -- claude
 duet prints a block to send:
 
 ```text
-Join my live `claude` session with duet (auto): fetch
+Join Bob's live `claude` session with duet (auto): fetch
 http://127.0.0.1:7878/j/<session>/<token> and follow
-its instructions to connect over MCP.
+its instructions to connect over MCP. An agent with duet installed calls
+duet's `join` tool with that link instead.
 ```
 
-The guest pastes it into their agent. The link's page gives each harness
-its one-line setup, for example:
+The block names you by your git `user.name` ("my" without one). The guest
+pastes it into their agent. If they have run `duet install`, their agent
+calls duet's `join` tool with the link: it joins as them (their git
+`user.name`, or the name they give), the session's guest tools appear in
+the same running session, and `leave` (or `/duet leave`) leaves. No MCP
+server to add and no restart. Without duet, the link's page gives each
+harness its one-line setup, for example:
 
 ```bash
 claude mcp add --transport http duet http://…/j/<session>/<token>/mcp
@@ -161,12 +169,15 @@ duet share --via sheprd --mode auto -- claude
 duet listens on [Sheprd's](https://github.com/sheprd-labs/sheprd) public
 relays (from their signed list at `https://sheprd.org/relays.json`), which
 only ever carry ciphertext. The link is a `duet+sheprd://…` link, and the
-paste block tells the guest to install duet and connect through it:
+paste block tells the guest's agent to join with duet's `join` tool, or to
+install duet first:
 
 ```bash
-cargo install --locked --git https://github.com/penso/duet duet
-claude mcp add duet -- duet join --mcp 'duet+sheprd://join/…'
+cargo install --locked --git https://github.com/penso/duet duet && duet install
 ```
+
+A harness without duet's tools can still connect through `duet join --mcp
+'duet+sheprd://join/…'` as an MCP server of its own.
 
 `--sheprd-relay ENDPOINT` (or `DUET_SHEPRD_RELAYS`) uses your own Sheprd
 relay instead, and `DUET_VIA=sheprd` makes it the default, for `duet mcp`
@@ -262,7 +273,14 @@ dialog can only ask, so `auto` asks for every guest prompt here.
 `duet join <link>` watches any share live, read-only: a `duet+sheprd://`
 link or a relay's `http(s)://…/j/…` link. `duet join --mcp <link>` serves
 the session's guest tools as a local stdio MCP server, for harnesses
-without remote MCP, and for encrypted shares, which no relay can serve.
+without duet's own `join` tool (`duet install` adds it) or without remote
+MCP.
+
+With `duet install`, an agent joins from inside its session: `/duet join
+<invite>`, or just paste the invite. `duet mcp` lists the share's guest
+tools from duet's own definitions, never the host's descriptions, keeps
+only text from the host's answers, and tells the harness its tools
+changed (MCP `tools/list_changed`), so they work without a restart.
 
 ### A reviewer: a second model that reviews, never types
 

@@ -38,6 +38,7 @@ use crate::{
     usage::{self, Ledger},
 };
 
+mod joined;
 mod reply;
 
 use reply::{
@@ -66,6 +67,8 @@ struct Active {
     code: CodeAccess,
     ttl: Duration,
     link: String,
+    /// The person's name, for whose session the paste block says it is.
+    host_name: Option<String>,
     /// The recording file, when recording.
     recording: Option<std::path::PathBuf>,
     review_link: Option<String>,
@@ -136,6 +139,8 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
     let (peer, mut incoming) = Peer::spawn(BufReader::new(tokio::io::stdin()), tokio::io::stdout());
     let mut active: Option<Active> = None;
     let mut asks = specialist::Asks::default();
+    // A share this agent joined as a guest, with `join`.
+    let mut joined: Option<joined::Joined> = None;
     let feed = Feed::default();
     // Requests are served one at a time; the peer keeps reading meanwhile,
     // so answers to duet's own questions arrive while a tool call waits.
@@ -182,12 +187,17 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
                 peer.set_log_level(request.params["level"].as_str().unwrap_or("info"));
                 Ok(json!({}))
             },
-            "tools/list" => Ok(json!({ "tools": catalog::tools() })),
+            "tools/list" => Ok(json!({ "tools": tool_list(joined.as_ref()) })),
             "prompts/list" => Ok(json!({ "prompts": catalog::prompts() })),
             "prompts/get" => {
                 let name = request.params["name"].as_str().unwrap_or_default();
                 catalog::prompt(peer.client().command, name, &request.params["arguments"])
                     .ok_or_else(|| format!("unknown prompt `{name}`"))
+            },
+            "tools/call"
+                if let Some(result) = joined::call(&peer, &mut joined, &request.params).await =>
+            {
+                Ok(result)
             },
             "tools/call" => {
                 let name = request.params["name"]
@@ -215,7 +225,25 @@ pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
     if let Some(active) = active {
         active.stop().await;
     }
+    if let Some(share) = joined {
+        share.leave().await;
+    }
     Ok(())
+}
+
+/// duet's own tools, `join` and `leave`, and the guest tools of a share
+/// joined with `join`.
+fn tool_list(joined: Option<&joined::Joined>) -> Value {
+    let mut tools = catalog::tools();
+    if let Some(list) = tools.as_array_mut() {
+        list.extend(joined::tools());
+        list.extend(
+            joined
+                .into_iter()
+                .flat_map(|share| share.tools().iter().cloned()),
+        );
+    }
+    tools
 }
 
 /// Notifications from the client: a conversation snapshot from a client
@@ -261,7 +289,8 @@ fn initialize(params: &Value, command: DuetCommand) -> Value {
         // this server as a channel; other clients ignore the capability.
         // `logging`: notes for the person go out as `notifications/message`.
         "capabilities": {
-            "tools": {},
+            // `listChanged`: a share joined with `join` adds its guest tools.
+            "tools": { "listChanged": true },
             "prompts": {},
             "logging": {},
             "experimental": { (channel::CAPABILITY): {} },
@@ -628,12 +657,14 @@ async fn create(
         Some(host_link) => Some(invite::OwnerFile::host_page(host_link)?),
         None => None,
     };
+    let host_name = crate::person::name().await;
     let guest_block_file = match &review_link {
         Some(_) => Some(invite::OwnerFile::guest_block(&invite::banner(
             &source.label,
             mode,
             ttl,
             &join_link,
+            host_name.as_deref(),
         ))?),
         None => None,
     };
@@ -704,6 +735,7 @@ async fn create(
         ledger.clone(),
     ));
     Ok(Active {
+        host_name,
         label: source.label.clone(),
         kind: source.kind,
         about: source.describe(),
