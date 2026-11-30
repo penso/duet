@@ -43,6 +43,13 @@ pub use mcp::PROTOCOL_VERSION;
 use session::Sessions;
 pub use web::viewer_assets;
 
+/// Every tool a guest of a share can be offered, as this build defines
+/// them. `duet mcp` lists these, never a host's own descriptions, for a
+/// share it joins.
+pub fn guest_tools() -> serde_json::Value {
+    tools::list(duet_protocol::guest::Role::Guest)
+}
+
 /// How a relay runs.
 #[derive(Clone, Debug, Default)]
 pub struct Config {

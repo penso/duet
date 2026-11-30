@@ -27,6 +27,7 @@ mod opencode;
 mod overlay;
 mod page;
 mod pane;
+mod person;
 mod pi;
 mod recording;
 mod relay;
