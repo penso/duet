@@ -2077,8 +2077,13 @@ sequenceDiagram
   Then it sends `notifications/tools/list_changed`, and the
   initialize answer declares `tools.listChanged`. Calls to those tools go
   to the share; answers pass as text only (no images, resources,
-  structured content, or `_meta`). A share that stops answering is left,
-  and its tools withdrawn; `leave` does the same on request. One share is
+  structured content, or `_meta`); its `session_info`, quoted in the
+  `join` reply, goes in a separate untrusted block, never in duet's own
+  words. Joining is bounded (30 s) and so is each guest call (170 s, past
+  the share's own longest wait): a share that stops answering, or answers
+  too slowly, is left and its tools withdrawn; `leave` does the same on
+  request. The git name is sent to the host on join: the guest chose to
+  join that share, and `name` overrides it. One share is
   joined at a time, and a long guest call (`send_prompt` waiting on the
   host's supervisor) holds `duet mcp`'s other calls until it returns.
   Invites name the host by their git `user.name` ("my" without one).

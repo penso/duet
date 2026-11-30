@@ -140,7 +140,9 @@ async fn a_pasted_invite_joins_with_the_users_name() -> Result {
         "{said}"
     );
     // The session knows the guest by the person's name from git.
-    let (_, info) = said.split_once("session_info:").ok_or("no session_info")?;
+    let (_, info) = said
+        .split_once("<duet-untrusted source=\"session_info\">")
+        .ok_or("no session_info, apart and untrusted")?;
     assert!(info.contains("Alice"), "{info}");
     assert!(
         info.contains("e2e-harness"),
