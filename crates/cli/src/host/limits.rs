@@ -1,7 +1,7 @@
 //! The host link's side of guest rights (`crate::rights`): refusing on
 //! the host's own limits and rules, and giving guests modes of their own.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use duet_protocol::{
     Mode,
@@ -141,7 +141,8 @@ impl Link {
             .await;
             return Ok(());
         };
-        let lease = self.rights.grant(&guest, mode, lasting, Instant::now());
+        let now = crate::clock::now();
+        let lease = self.rights.grant(&guest, mode, lasting, now);
         self.conn
             .send(&HostMessage::GuestMode {
                 guest: guest.clone(),
@@ -160,7 +161,8 @@ impl Link {
         if let Some(lasting) = lasting {
             let events_tx = events_tx.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(lasting).await;
+                // Sleep counted: a guest's own mode gains no time either.
+                crate::clock::sleep_until(now + lasting).await;
                 let _ = events_tx
                     .send(Event::GuestLeaseEnd { guest, who, lease })
                     .await;
@@ -186,6 +188,26 @@ impl Link {
             let text = format!("{who}'s own mode ran out: it is back to the share's, {share}");
             self.note(text, supervisor).await;
         }
+        Ok(())
+    }
+
+    /// The share's bypass `lease` ran out: back to the mode before it,
+    /// unless it was chosen again or left since. Guests' own modes stay
+    /// (`Rights::lease_end`).
+    pub(super) async fn lease_end(
+        &mut self,
+        lease: u64,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        let Some((mode, others_keep_theirs)) = self.rights.lease_end(lease) else {
+            return Ok(());
+        };
+        self.conn.send(&HostMessage::SetMode { mode }).await?;
+        let mut note = format!("bypass ended: guests are now in mode {mode}");
+        if others_keep_theirs {
+            note.push_str(", but for guests with a mode of their own");
+        }
+        self.note(note, supervisor).await;
         Ok(())
     }
 }

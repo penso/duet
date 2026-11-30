@@ -37,7 +37,7 @@ use axum::{
 use duet_protocol::wire::HOST_PATH;
 use tokio::net::TcpListener;
 
-use budget::ScreenBudget;
+use budget::MemoryBudget;
 pub use limits::Limits;
 pub use mcp::PROTOCOL_VERSION;
 use session::Sessions;
@@ -63,25 +63,29 @@ pub struct Config {
     pub client_ip_header: Option<String>,
     pub limits: Limits,
     /// Set on a relay a host started on demand: it proves to its user's
-    /// hosts that it is theirs (see [`owner`]).
+    /// hosts that it is theirs, at the address it listens on (see
+    /// [`owner`]).
     pub owner_key: Option<owner::OwnerKey>,
 }
 
 #[derive(Clone)]
 struct AppState {
     sessions: Arc<Sessions>,
-    /// What every session's screen may hold together.
-    screens: Arc<ScreenBudget>,
+    /// What every session's state may hold together.
+    memory: Arc<MemoryBudget>,
     config: Arc<Config>,
     guards: Arc<guard::Guards>,
     metrics: Arc<metrics::Metrics>,
+    /// The address the relay listens on, which its owner proofs cover.
+    listen: SocketAddr,
 }
 
 impl AppState {
-    fn new(config: Config) -> Self {
+    fn new(config: Config, listen: SocketAddr) -> Self {
         Self {
+            listen,
             sessions: Arc::default(),
-            screens: ScreenBudget::new(config.limits.max_screen_mib.saturating_mul(1 << 20)),
+            memory: MemoryBudget::new(config.limits.max_session_mib.saturating_mul(1 << 20)),
             guards: Arc::new(guard::Guards::new(&config.limits)),
             config: Arc::new(config),
             metrics: Arc::default(),
@@ -127,7 +131,7 @@ pub async fn serve_with_metrics(
     metrics: Option<TcpListener>,
     config: Config,
 ) -> std::io::Result<()> {
-    let state = AppState::new(config);
+    let state = AppState::new(config, listener.local_addr()?);
     if let Some(metrics) = metrics {
         let routes = Router::new()
             .route("/metrics", get(metrics::metrics))

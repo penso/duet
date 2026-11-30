@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 /// Audit entries waiting to go out to the host; more are dropped.
-const AUDIT_QUEUE: usize = 64;
+pub(crate) const AUDIT_QUEUE: usize = 64;
 
 /// Seconds of host output a session may send in one burst.
 const BURST_SECS: u64 = 4;
@@ -26,11 +26,13 @@ const BURST_SECS: u64 = 4;
 use crate::{
     AppState,
     audit::Audit,
+    budget::NoRoom,
     changes::Change,
     client::Client,
     guard,
     guest::Guests,
     limits::{Bucket, Slot},
+    metrics::Refusal,
     owner,
     session::{Applied, Session, Sessions, SharedSession, TO_HOST_QUEUE, dims, lock},
     token::{TokenHash, random_hex},
@@ -39,6 +41,10 @@ use crate::{
 
 /// What the host hears when the relay has no room for its session.
 const FULL: &str = "relay is full, try again later";
+
+/// What the host hears when its address holds its share of the relay.
+const ADDRESS_FULL: &str =
+    "relay is full for your address: it holds its share of the relay's memory, try again later";
 
 /// What the host hears when its output broke the relay's terminal emulator.
 const BROKEN: &str = "the relay could not draw this terminal's output; the share ended";
@@ -81,10 +87,11 @@ pub(crate) async fn upgrade(
         Ok(slot) => slot,
         Err(refusal) => return refusal.into_response(),
     };
-    // A relay started on demand proves it is its user's own.
+    // A relay started on demand proves it is its user's own, at the
+    // address it listens on: never for another one's.
     let proof = state.config.owner_key.as_ref().and_then(|key| {
         let nonce = headers.get(owner::NONCE_HEADER)?.to_str().ok()?;
-        HeaderValue::from_str(&key.proof(nonce)?).ok()
+        HeaderValue::from_str(&key.proof(state.listen, nonce)?).ok()
     });
     let mut response = ws
         .max_message_size(MAX_FRAME_BYTES)
@@ -110,6 +117,16 @@ async fn refuse(mut socket: WebSocket, message: impl Into<String>) {
         },
     )
     .await;
+}
+
+/// Refuse a session the relay's memory budget has no room for.
+async fn refuse_no_room(state: &AppState, socket: WebSocket, no_room: NoRoom) {
+    let (why, message) = match no_room {
+        NoRoom::Relay => (Refusal::RelayFull, FULL),
+        NoRoom::Address => (Refusal::TooManySessionsFromIp, ADDRESS_FULL),
+    };
+    state.metrics.refused(why);
+    refuse(socket, message).await;
 }
 
 /// Host output allowance: `rate` bytes a second, a few seconds of burst.
@@ -141,6 +158,14 @@ impl Bandwidth {
 }
 
 async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
+    // Reserved before the first frame is read: the frame is memory too.
+    let mut memory = match state
+        .memory
+        .reserve(slot.key(), state.config.limits.session_bytes())
+    {
+        Ok(memory) => memory,
+        Err(no_room) => return refuse_no_room(&state, socket, no_room).await,
+    };
     let Some(Ok(Message::Text(first))) = socket.recv().await else {
         return;
     };
@@ -171,9 +196,9 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     let limits = state.config.limits.clone();
     let ttl = Duration::from_secs(ttl_secs);
     let (rows, cols) = dims(size);
-    let Some(screen_budget) = state.screens.reserve(rows.get(), cols.get()) else {
-        return refuse(socket, FULL).await;
-    };
+    if let Err(no_room) = memory.grow_to(rows.get(), cols.get()) {
+        return refuse_no_room(&state, socket, no_room).await;
+    }
     let (to_host, mut from_guests) = mpsc::channel(TO_HOST_QUEUE);
     let (audit_tx, mut audit_rx) = mpsc::channel(AUDIT_QUEUE);
     let mut session = Session::new(
@@ -185,7 +210,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
         TokenHash::of(&guest_token),
         to_host,
     );
-    session.screen_budget = screen_budget;
+    session.memory = memory;
     session.review_token = review_token.as_deref().map(TokenHash::of);
     session.audit = Audit::new(session_id.clone(), audit_tx);
     session.recorded = recorded;

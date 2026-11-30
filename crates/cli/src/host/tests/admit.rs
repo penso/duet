@@ -24,7 +24,7 @@ async fn an_offer_for_one_guest_reaches_the_relay() -> anyhow::Result<()> {
         let open = from_host(&mut socket).await?;
         let opened = RelayMessage::Opened {
             session_id: "s".into(),
-            join_path: "/j/s/t".into(),
+            join_path: "/j/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             review_path: None,
             host_path: None,
             recorded: false,

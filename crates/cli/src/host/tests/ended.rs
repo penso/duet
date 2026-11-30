@@ -93,6 +93,39 @@ async fn the_host_ends_a_share_at_its_ttl() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Time the machine sleeps counts against the TTL: a share whose machine
+/// slept past its end is over within a moment of waking, not after the
+/// awake time it had left (`crate::clock`).
+#[tokio::test]
+async fn a_share_gains_no_time_while_the_machine_sleeps() -> anyhow::Result<()> {
+    let Waiting {
+        relay,
+        run,
+        mut notes,
+        question,
+        inbox,
+        ..
+    } = waiting().await?;
+    tokio::time::pause();
+    // Ten minutes into the hour, the lid closes for an hour.
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    assert!(!run.is_finished(), "ended before its TTL");
+    crate::clock::tests::suspend(Duration::from_secs(60 * 60));
+    tokio::time::advance(2 * crate::clock::RECHECK).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .context("the share kept the time it had left before the sleep")???;
+    let mut told = Vec::new();
+    while let Ok(note) = notes.try_recv() {
+        told.push(note.text);
+    }
+    assert!(told.iter().any(|text| text == EXPIRED), "{told:?}");
+    withdrawn(question, &inbox).await?;
+    drop(relay);
+    Ok(())
+}
+
 /// Ending the share (`share_stop`, `r end share`) withdraws the question
 /// too.
 #[tokio::test]
@@ -109,5 +142,57 @@ async fn ending_a_share_withdraws_its_questions() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), run).await???;
     withdrawn(question, &inbox).await?;
     drop(relay);
+    Ok(())
+}
+
+/// A guest prompt waiting in Sheprd's own dialog when the share ends:
+/// Sheprd cannot be told to withdraw it, so duet stops waiting at once,
+/// answers the guest no, tells the person to deny it in Sheprd, and a yes
+/// there later is not reported as delivered.
+#[tokio::test]
+async fn a_prompt_in_sheprds_dialog_is_given_up_when_the_share_ends() -> anyhow::Result<()> {
+    let (chat, commands) = crate::sheprd::fake_chat_after(None, Duration::from_millis(1_500))?;
+    let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();
+    let (events, mut reported) = mpsc::channel(4);
+    let link = watch::Sender::new(false);
+    let route = Route {
+        sink: Sink::Sheprd(chat),
+        events,
+        supervisor: Supervisor::new(vec![surface]),
+        kicked: Kicked::default(),
+        ledger: Ledger::new(Cap::default()),
+        ended: Ended::of(&link),
+    };
+    let running = tokio::spawn(route.run(
+        1,
+        Decision::AskSupervisor,
+        Some(alex()),
+        prompt("deploy to production"),
+    ));
+    // Sheprd has it, and asks the person.
+    tokio::task::spawn_blocking(move || commands.recv_timeout(Duration::from_secs(5)))
+        .await?
+        .context("never sent to Sheprd")?;
+    // The share ends, as `Link::run` ends it.
+    let _ = link.send(true);
+    tokio::time::timeout(Duration::from_millis(500), running)
+        .await
+        .context("still waiting on Sheprd after the share ended")??;
+    let Some(Event::Done { outcome, .. }) = reported.recv().await else {
+        bail!("no outcome");
+    };
+    assert_eq!(outcome, Outcome::Denied);
+    let mut told = Vec::new();
+    while let Ok(note) = notes.try_recv() {
+        told.push(note.text);
+    }
+    assert!(
+        told.iter()
+            .any(|text| text.contains("still waits in Sheprd: deny it there")),
+        "{told:?}"
+    );
+    // The person allows it in Sheprd after all: duet reports nothing more.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(reported.try_recv().is_err(), "a late yes was reported");
     Ok(())
 }

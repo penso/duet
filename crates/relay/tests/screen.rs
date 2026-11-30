@@ -1,5 +1,7 @@
-//! What the relay holds of a host's screen: within one budget for every
-//! session, and never past output that breaks its terminal emulator.
+//! What the relay holds of a host's session: its screen, its handoff and
+//! the rest of its state within one memory budget for every session, of
+//! which one address holds at most a share, and never past output that
+//! breaks its terminal emulator.
 
 use std::time::Duration;
 
@@ -21,6 +23,20 @@ struct Relay {
     metrics: String,
 }
 
+/// The header the tests' relays take a client's address from, so one
+/// test can open sessions from several addresses.
+const CLIENT_IP: &str = "x-forwarded-for";
+
+/// One address may hold at most this fraction of the budget.
+const PER_ADDRESS_SHARE: usize = 16;
+
+const MIB: usize = 1 << 20;
+
+/// Bytes a screen of `cols` x `rows` reserves: two grids of vt100 cells.
+fn screen_bytes(cols: usize, rows: usize) -> usize {
+    2 * cols * rows * size_of::<vt100::Cell>()
+}
+
 async fn start(limits: Limits) -> Result<Relay, Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let metrics = TcpListener::bind("127.0.0.1:0").await?;
@@ -30,6 +46,7 @@ async fn start(limits: Limits) -> Result<Relay, Error> {
     };
     let config = Config {
         limits,
+        client_ip_header: Some(CLIENT_IP.into()),
         ..Config::default()
     };
     tokio::spawn(duet_relay::serve_with_metrics(
@@ -43,7 +60,22 @@ async fn start(limits: Limits) -> Result<Relay, Error> {
 /// Open a session of `cols` x `rows`: the host socket, and the relay's
 /// first answer.
 async fn open(addr: &str, cols: u16, rows: u16) -> Result<(Host, RelayMessage), Error> {
-    let (mut host, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/host")).await?;
+    open_from(addr, "192.0.2.1", cols, rows).await
+}
+
+/// [`open`], from the client address `from`.
+async fn open_from(
+    addr: &str,
+    from: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<(Host, RelayMessage), Error> {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
+    let mut request = format!("ws://{addr}/host").into_client_request()?;
+    request
+        .headers_mut()
+        .insert(CLIENT_IP, HeaderValue::from_str(from)?);
+    let (mut host, _) = tokio_tungstenite::connect_async(request).await?;
     let open = HostMessage::Open {
         mode: Mode::ReadOnly,
         ttl_secs: 60,
@@ -115,11 +147,20 @@ async fn output_that_breaks_the_emulator_ends_the_session_and_frees_it() -> Resu
 }
 
 #[tokio::test]
-async fn sessions_screens_share_one_memory_budget() -> Result<(), Error> {
-    // About 4.9 MiB per session at the largest screen (400x200).
+async fn sessions_share_one_memory_budget() -> Result<(), Error> {
+    let limits = Limits::default();
+    let (base, largest, small) = (
+        limits.session_bytes(),
+        screen_bytes(400, 200),
+        screen_bytes(80, 24),
+    );
+    // One address's share fits a session at the largest screen and a
+    // small one, not two at the largest.
+    let share = (2 * base + largest + small).div_ceil(MIB);
+    assert!(share * MIB < 2 * (base + largest), "{share} MiB");
     let relay = start(Limits {
-        max_screen_mib: 6,
-        ..Limits::default()
+        max_session_mib: share * PER_ADDRESS_SHARE,
+        ..limits
     })
     .await?;
     let (mut first, opened) = open(&relay.addr, u16::MAX, u16::MAX).await?;
@@ -158,4 +199,61 @@ async fn sessions_screens_share_one_memory_budget() -> Result<(), Error> {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Err("the first session's memory was never given back".into())
+}
+
+/// Every session reserves what its state may hold, not only its screen:
+/// small screens alone no longer let the relay's sessions outgrow its
+/// memory.
+#[tokio::test]
+async fn small_screens_still_reserve_their_sessions_state() -> Result<(), Error> {
+    let limits = Limits::default();
+    let each = limits.session_bytes() + screen_bytes(80, 24);
+    let mib = (each * PER_ADDRESS_SHARE).div_ceil(MIB);
+    let fits = mib * MIB / each;
+    let relay = start(Limits {
+        max_session_mib: mib,
+        ..limits
+    })
+    .await?;
+    let mut hosts = Vec::new();
+    for n in 0..=fits {
+        let from = format!("198.51.100.{n}");
+        let (host, answer) = open_from(&relay.addr, &from, 80, 24).await?;
+        hosts.push(host);
+        if n < fits {
+            assert!(
+                matches!(answer, RelayMessage::Opened { .. }),
+                "{n}: {answer:?}"
+            );
+            continue;
+        }
+        let RelayMessage::Error { message } = answer else {
+            return Err(format!("session {n} of {fits} fit: {answer:?}").into());
+        };
+        assert!(message.contains("relay is full"), "{message}");
+    }
+    Ok(())
+}
+
+/// One address holds at most a share of the budget: a few addresses
+/// opening the largest screens leave room for every other host.
+#[tokio::test]
+async fn one_address_holds_at_most_its_share() -> Result<(), Error> {
+    let limits = Limits::default();
+    let share = (limits.session_bytes() + screen_bytes(400, 200)).div_ceil(MIB);
+    let relay = start(Limits {
+        max_session_mib: share * PER_ADDRESS_SHARE,
+        ..limits
+    })
+    .await?;
+    let (_first, opened) = open_from(&relay.addr, "203.0.113.1", 400, 200).await?;
+    assert!(matches!(opened, RelayMessage::Opened { .. }), "{opened:?}");
+    let (_second, answer) = open_from(&relay.addr, "203.0.113.1", 400, 200).await?;
+    let RelayMessage::Error { message } = answer else {
+        return Err(format!("one address took two shares: {answer:?}").into());
+    };
+    assert!(message.contains("for your address"), "{message}");
+    let (_other, opened) = open_from(&relay.addr, "203.0.113.2", 400, 200).await?;
+    assert!(matches!(opened, RelayMessage::Opened { .. }), "{opened:?}");
+    Ok(())
 }

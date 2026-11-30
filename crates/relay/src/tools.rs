@@ -28,7 +28,7 @@ use crate::{
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Longest prompt or note a guest may send, in characters.
-const MAX_TEXT: usize = 4_000;
+pub(crate) const MAX_TEXT: usize = 4_000;
 const MAX_KEYS: usize = 32;
 
 #[derive(Deserialize)]

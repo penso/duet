@@ -45,9 +45,10 @@ fn guest_block(share: &Active) -> String {
     match &share.guest_block_file {
         Some(file) => format!(
             "\nThe guests' paste block, with their join link, is in {}: tell the user to open \
-             that file themselves and send it to guests. Never read it, print it, or pass it \
-             on: reviewers read this conversation, and the guest link would let them join as \
-             guests.\n",
+             that file themselves, outside this shared terminal (in an editor or another \
+             window), and send it to guests. Never read it, print it, or pass it on: reviewers \
+             read this conversation and the shared screen, and the guest link would let them \
+             join as guests.\n",
             file.path().display()
         ),
         None => invite::banner(

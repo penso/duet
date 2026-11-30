@@ -41,9 +41,12 @@
 //! - `ask` answers `Unavailable` when nobody is there or no answer came in
 //!   time (keep it under the relay's two-minute wait), `Deny` for a no.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use duet_protocol::{Input, Mode, injection, visibility::Reach};
@@ -325,6 +328,24 @@ async fn first_answer(
     }
 }
 
+/// Up to how much sooner than [`crate::elicit::ANSWER_TIMEOUT`] a question
+/// on the bar or the approve pane is withdrawn.
+const QUEUE_JITTER: Duration = Duration::from_secs(10);
+
+/// How long a question on the bar or the approve pane waits: the answer
+/// timeout less a random part of [`QUEUE_JITTER`]. Those surfaces queue
+/// questions and a key answers the first, so a question timing out hands
+/// the key to the next one; a fixed timeout would tell a guest who queued
+/// a second question behind a first the very moment it comes first. With
+/// no randomness the whole timeout is used.
+fn queued_timeout() -> Duration {
+    let mut random = [0_u8; 4];
+    let fraction = getrandom::fill(&mut random).map_or(0.0, |()| {
+        f64::from(u32::from_le_bytes(random)) / f64::from(u32::MAX)
+    });
+    crate::elicit::ANSWER_TIMEOUT.saturating_sub(QUEUE_JITTER.mul_f64(fraction))
+}
+
 /// A surface reached over channels: the `duet share` overlay, or the
 /// `duet approve` pane's socket. It shows and asks while `live` is set.
 pub(crate) struct ChannelSurface {
@@ -388,7 +409,7 @@ impl Surface for ChannelSurface {
             // Bounded like every other surface's, under the relay's two
             // minutes: an old question is withdrawn rather than left
             // first in line for a key meant for a newer one.
-            match tokio::time::timeout(crate::elicit::ANSWER_TIMEOUT, answer).await {
+            match tokio::time::timeout(queued_timeout(), answer).await {
                 Ok(Ok(answer)) => answer,
                 _ => Answer::Unavailable,
             }
@@ -551,9 +572,54 @@ pub(crate) mod tests {
             .recv()
             .await
             .ok_or_else(|| anyhow::anyhow!("not asked"))?;
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(300), answer).await;
+        let answer = tokio::time::timeout(Duration::from_secs(300), answer).await;
         assert_eq!(answer.ok(), Some(Answer::Unavailable), "still waiting");
         assert!(waiting.reply.is_closed(), "the question was not withdrawn");
+        Ok(())
+    }
+
+    /// Questions queued on the bar or the approve pane are withdrawn at
+    /// moments a guest cannot tell in advance (within 100 to 110 s), so
+    /// the one that comes first next does so when the guest cannot know.
+    #[tokio::test(start_paused = true)]
+    async fn queued_questions_are_withdrawn_at_unpredictable_times() -> anyhow::Result<()> {
+        let (questions, mut asked) = mpsc::channel(16);
+        let (notes, _shown) = mpsc::channel(16);
+        let surface = ChannelSurface::new(questions, notes, Arc::new(AtomicBool::new(true)));
+        let question = Asked {
+            who: bob(),
+            request: Request::Mode(Mode::Ask),
+        };
+        let start = tokio::time::Instant::now();
+        let waits: Vec<_> = (0..8)
+            .map(|_| {
+                let answer = surface.ask(&question);
+                tokio::spawn(async move {
+                    let answer = answer.await;
+                    (answer, start.elapsed())
+                })
+            })
+            .collect();
+        let mut held = Vec::new();
+        while let Ok(question) = asked.try_recv() {
+            held.push(question);
+        }
+        assert_eq!(held.len(), 8);
+        let mut times = Vec::new();
+        for wait in waits {
+            let (answer, after) = wait.await?;
+            assert_eq!(answer, Answer::Unavailable);
+            assert!(
+                (Duration::from_secs(100)..=crate::elicit::ANSWER_TIMEOUT).contains(&after),
+                "{after:?}"
+            );
+            times.push(after);
+        }
+        times.dedup();
+        assert!(
+            times.len() > 1,
+            "every question timed out at once: {times:?}"
+        );
         Ok(())
     }
 

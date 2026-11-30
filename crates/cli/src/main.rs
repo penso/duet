@@ -4,6 +4,7 @@ mod audit;
 mod catalog;
 mod channel;
 mod client_source;
+mod clock;
 mod code;
 mod config;
 mod conn;
@@ -343,7 +344,10 @@ async fn main() -> anyhow::Result<()> {
             relay,
             dry_run,
         } => install::run(&harnesses, relay.as_deref(), dry_run),
-        Command::Doctor { relay } => doctor::run(&config::relay(relay)?).await,
+        Command::Doctor { relay } => {
+            let (relay, default) = config::relay_choice(relay)?;
+            doctor::run(&relay, default && host::starts_on_demand(&relay)).await
+        },
         Command::Approve { socket } => approve::client(&socket).await,
         Command::Handoff(HandoffCommand::Apply { file, branch }) => {
             handoff::apply::run(&file, branch).await

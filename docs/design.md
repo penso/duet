@@ -31,20 +31,27 @@ Both public and self-hosted, like tmate. A host picks its relay with
 and otherwise uses one on this machine, started on demand. That default
 relay must be the user's own, since any local process could listen on
 127.0.0.1:7878 first: the host keeps an owner key in
-`~/.local/state/duet/owner/relay.key` (`$XDG_STATE_HOME` honoured; 0600,
-in a 0700 directory of its own, both checked to be the user's, written
-whole then linked in place), starts the relay with `--owner-key-file`, and sends a fresh
-nonce with its `/host` upgrade (`x-duet-host-nonce`). The relay answers
-with an HMAC-SHA256 of it under the key (`x-duet-relay-proof`,
-`duet_relay::owner`), and the host sends nothing, `Open` included, to a
-relay whose proof is missing or wrong. A relay an older duet started there
-has no key, so it is refused until stopped. A relay the person named
-(flag, `DUET_RELAY`, config), loopback included, is taken as chosen and
-proves nothing; one duet starts there gets the key anyway, so the default
-can use it later. The host also binds the relay's `Opened` to its own
-`Open`: a host page or reviewer link it did not ask for fails the share,
-link paths must have an honest relay's shape (`/j/<id>/<token>`,
-`/h/<id>/<token>`), and the relay's error text is escaped. `duet relay` runs
+`~/.local/state/duet/owner/relay.key` (an absolute `$XDG_STATE_HOME`
+honoured, else an absolute `$HOME`; 0600, one link, in a 0700 directory of
+its own, both opened without following links and checked through the open
+handle to be the user's, written whole then linked in place), starts the
+relay with `--owner-key-file`, and sends a fresh nonce with its `/host`
+upgrade (`x-duet-host-nonce`). The relay answers with an HMAC-SHA256 under
+the key of a context string, the address it listens on, and the nonce
+(`x-duet-relay-proof`, `duet_relay::owner`); the host checks it against
+the address its connection reached and sends nothing, `Open` included, to
+a relay whose proof is missing or wrong. Binding the address means a
+process on 7878 cannot pass the nonce on to a relay of the user's on
+another port and return its answer. A relay an older duet started there
+answers with a proof of the nonce alone, or none, so it is refused until
+stopped. A relay the person named (flag, `DUET_RELAY`, config), loopback
+included, is taken as chosen and proves nothing; one duet starts there gets
+the key only when it is the default address, so the default can use it
+later. `duet doctor` runs the same check on the default relay. The host
+also binds the relay's `Opened` to its own `Open`: a host page or reviewer
+link it did not ask for fails the share, link paths must have an honest
+relay's shape (`/j/<id>/<token>`, `/h/<id>/<token>`, lowercase hex of
+16–32 and 32–64 characters), and the relay's error text is escaped. `duet relay` runs
 your own; [deploy.md](deploy.md) covers running one in public (TLS proxy,
 `--public-url`, Docker, fly.io, systemd).
 
@@ -55,9 +62,12 @@ protects itself with limits, all flags with defaults:
 sessions per address and opens per minute, guest requests per address per
 minute (checked before the link, so refusals reveal nothing), guests per
 session (`--max-guests`, the cap of the guest list below), request size, host output bandwidth (excess is read
-later, not dropped), an idle timeout, and the memory every session's screen
-may hold together (`--max-screen-mib`; the relay keeps no scrollback, and
-host output that breaks the emulator ends that session). Refusals are `429` with
+later, not dropped), an idle timeout, and the memory every session may hold
+together (`--max-session-mib`): each reserves the most its state can hold
+(the frame being read, queues, conversation, room, host page) when its host
+connects, its screen when it opens, and its handoff offer while kept, and
+one address holds at most a sixteenth of it (the relay keeps no scrollback,
+and host output that breaks the emulator ends that session). Refusals are `429` with
 `Retry-After`. `/healthz` is public; Prometheus `/metrics` is served on a
 separate, private address and never names a session.
 
@@ -135,11 +145,24 @@ locks), plus each guest request as `<guest> request <id>: <what>`
   this machine's clock (the TTL from before the relay was asked, capped
   at 24 hours as relays cap it) and ends there, mid-send included, even
   against a relay that keeps the socket open; it tells the person "the
-  share expired". However a share ends (expiry, `share_stop`, `r end
+  share expired". That clock (`crate::clock`) counts the time the machine
+  sleeps, which `Instant` and tokio's timers do not (`CLOCK_UPTIME_RAW` on
+  macOS, `CLOCK_MONOTONIC` on Linux): it adds what a clock that keeps
+  counting (`CLOCK_MONOTONIC` on macOS, `CLOCK_BOOTTIME` on Linux) ran
+  ahead of `Instant` since the process started. A wait on it looks again
+  every second, so a share whose end passed while the lid was closed ends
+  within a second of waking instead of keeping the awake time it had
+  left. The share's bypass and guests' own time-boxed modes are kept on
+  the same clock. However a share ends (expiry, `share_stop`, `r end
   share`, the relay closing), the tasks it spawned hear it (`Ended`): a
   guest request, mode request, code read, or forward still waiting on the
   person is withdrawn from every surface, and a yes given after the end
-  delivers nothing. Closing the socket then takes 5 s at most.
+  delivers nothing. The one exception is a guest prompt already in a
+  Sheprd chat's own dialog: Sheprd delivers it itself on a yes, and its
+  protocol has no withdraw, so duet stops waiting, answers the guest no,
+  takes it off the guest's count, and tells the person to deny it in
+  Sheprd (see the kick below for what Sheprd would need). Closing the
+  socket then takes 5 s at most.
 - **Host page** (see [Web pages](#web-pages)): what it decides is
   recorded as the page's, since whoever holds the host link, or the relay
   serving it, decided: "the host page answered yes|no to: <the question>"
@@ -258,7 +281,11 @@ Hosts: `duet share -- <cmd>` wraps any CLI agent. Sharing a session that is
      harness (with none found, `duet mcp` or its parent) is that pane's
      foreground job: for tmux, on the pane's `#{pane_tty}` with its process
      group the terminal's foreground one (`ps -o tty=,pgid=,tpgid=`); for
-     Herdr, in the group `herdr pane process-info` reports. Otherwise
+     Herdr, in the group `herdr pane process-info` reports. A harness
+     its own wrapper (a chat adapter, a sandbox) started in a process
+     group of its own counts when that wrapper is the foreground job,
+     unless the wrapper (the harness's parent, by its own name) is a
+     shell: a shell in the foreground shows its prompt. Otherwise
      (an editor, background job, or service started from the pane's
      shell) the next source is used, and the share names the pane it
      reads (`tmux pane %3, running claude`) so the person can check it.
@@ -275,17 +302,22 @@ Hosts: `duet share -- <cmd>` wraps any CLI agent. Sharing a session that is
        never guessed from the directory, so with neither the inbox is used.
      - Codex: the `<CODEX_HOME or ~/.codex>/sessions/YYYY/MM/DD/
        rollout-*.jsonl` the Codex process holds open (`/proc/<pid>/fd` on
-       Linux, `lsof` elsewhere); several open, the one whose `session_meta`
-       names this directory. When the open files cannot be listed or hold
-       none, the one rollout of this directory (day directories of the last
-       year) written in the last 10 minutes. Several candidates are never
-       guessed between: the share uses the inbox.
+       Linux, `lsof` elsewhere, given 3 s and run off the async threads);
+       several open, the one whose `session_meta` names this directory.
+       When the open files hold none, or cannot be listed (a listing that
+       fails or times out is not read as "holds none"), no rollout is
+       guessed, since the newest of the directory may be another
+       session's: the share uses the inbox, as with several candidates.
      - opencode 2: its local service (`<XDG_STATE_HOME or ~/.local/state>/
        opencode/service.json` gives the URL and password; HTTP basic auth as
        `opencode`, loopback only), the one running root session of this
-       directory, else (none running) its only root session; with several,
-       none is guessed (the service does not say which session called) and
-       the share uses the inbox. Polled through
+       directory (the caller is mid-turn, so a session not running is
+       never taken, even the only one there); with none or several, or
+       with the running list out of reach, none is guessed (the service
+       does not say which session called) and the share uses the inbox.
+       One case still passes: the caller listed under another directory
+       string while exactly one other session of this directory runs.
+       Polled through
        `/api/session/<id>/message`. opencode 2 starts MCP servers from that
        service (`opencode serve --service`), whose environment is wherever
        the service started, so its `TMUX_PANE` or Herdr pane is never
@@ -396,11 +428,15 @@ through.
 
 Requests queue; the guest's MCP call blocks until answered or two minutes
 pass. Ctrl-] m (or `m` in the approve pane) cycles the share's mode;
-bypass lasts ten minutes, then the previous mode returns. That holds
+bypass lasts ten minutes, sleep included, then the previous mode
+returns. That holds
 however bypass is chosen (the key, the share tool, or as the share's
 starting mode, which returns to read-only): the host keeps the bypass's
 end, the mode it returns to, and an id, so a timer from an earlier
-bypass never acts on a later one, and any other mode ends it. No single
+bypass never acts on a later one, and any other mode ends it. A bypass
+that runs out takes no guest's own mode back: what the person gave a
+guest, before or during the bypass, lasts as long as it was given for
+(see Modes per guest). No single
 answer key grants bypass. A yes to a guest's `request_mode` gives that
 mode to that guest alone (bypass for ten minutes), not to every guest.
 
@@ -490,9 +526,18 @@ that question is always its last line: it is printed again under every
 note, later question, or withdrawal printed after it, later questions show
 only as a count until they come first (keys then wait 0.6 s again), and
 each answer names its question. A pane a few rows high never answers a
-question scrolled off it. The bar and the pane, like every other surface,
+question scrolled off it: a question is one line, and when the pane is
+too narrow for that line to fit its rows whole (the longest flagged prompt
+needs about 60 columns in tmux's 8-row pane), wrapping would push its
+sender and warning off the top, so no key answers it and the pane says to
+make it larger; resizing prints it again, and keys wait 0.6 s again. A
+pane whose size cannot be read (output not a terminal) answers nothing.
+The bar and the pane, like every other surface,
 withdraw a question nobody answered within 110 s, and any question still
-open when the share ends.
+open when the share ends. As they queue questions and a key answers the
+first, theirs time out at a random moment between 100 and 110 s: a guest
+who queued a second question behind a first cannot tell when the first
+goes and the second comes first.
 
 The elicitation surface sends `elicitation/create` with the whole question
 ("guest Bob (codex, g2) via duet asks: <prompt>", escaped like the approval
@@ -675,11 +720,23 @@ the HTML (the label, the agent instructions) is escaped.
   reviewer link, `duet mcp` treats the guests' paste block the same way
   (`invite::OwnerFile`): the `share` reply, `share` again, and
   `share_status` name the file, since reviewers read the agent's
-  conversation and the guest link would let them join as guests. The
-  link (`Link::on_event`) also replaces the share's join link, and its
-  token alone, with `[guest link withheld]` in every conversation it
-  sends, records, or keeps for a handoff. A screen share is not covered:
-  a link the pane shows, wrapped or not, reaches reviewers.
+  conversation and the guest link would let them join as guests; the
+  reply says to open the file outside the shared terminal, and the
+  server instructions and `/duet` say to give the user the paste blocks
+  verbatim except one the reply keeps in a file. The link
+  (`Link::on_event`, `host/withhold.rs`) also withholds the token
+  wherever it still shows, in what it sends, records, or keeps for a
+  handoff: every run of 8 or more of its characters in a row, counting
+  only letters and digits (so line breaks, indentation, and punctuation
+  between them do not hide it), whole or cut short. In the conversation
+  each run, with the link around it, becomes `[guest link withheld]`; on
+  the screen each of its characters becomes `*` (one for one, so the
+  layout stays), and escape sequences are skipped, not matched or
+  changed, while a title or hyperlink target is matched like text. The
+  screen comes in chunks: a run is masked from the chunk where it
+  reaches 8 characters, the earlier part of that chunk included, so at
+  most 7 characters of a run begun at the end of an earlier chunk show
+  (28 of the token's 128 bits).
 
 The host page is a surface (`crates/cli/src/page.rs`): the host sends it
 `PageAsk { id, who, text }` (the whole request, escaped like the approval
@@ -917,9 +974,13 @@ Each MCP connection is a guest with its own identity:
   and `share_rules` (see [Guest rights](#guest-rights)). Kicking kills that guest's token at the relay without ending
   the share; the host also refuses the guest's requests still waiting for
   approval, mode requests included (a yes becomes a no). A prompt already
-  waiting in Sheprd cannot be withdrawn: Sheprd's guest connection may send
-  only guest prompts, and its contract has no withdraw, so the person can
-  still allow it there. duet checks for a kick before sending. A kicked guest can join again as a new guest through the link
+  waiting in Sheprd cannot be withdrawn, after a kick or at the end of the
+  share: Sheprd's guest connection may send only guest prompts, and its
+  contract (revision 6) has no withdraw, so the person can still allow it
+  there. Closing would need Sheprd to take a withdraw on the guest
+  connection for that connection's own waiting prompts (by command id,
+  answered like a deny), or to deny them when it closes; duet would send
+  it on a kick and at the end of a share. duet checks for a kick before sending. A kicked guest can join again as a new guest through the link
   until the share is locked, so kick then lock to keep someone out.
 
 ## Handoff
@@ -1220,6 +1281,15 @@ and say "not allowed".
   returns to, not with bypass, so a mode set then cannot outlast the
   bypass unasked; choosing bypass again is asked too, since it starts
   its ten minutes again.
+- The bypass running out is not a choice of mode: it returns to the mode
+  before it and takes no guest's own mode back ("bypass ended: guests are
+  now in mode ..."). So a guest's own mode given during a share bypass is
+  judged twice, against what the guest has now and against what it keeps
+  once the bypass ends (`Rights::lasting_mode_of`): more than either is
+  asked, so nothing given unasked during the bypass outlasts it, and a
+  time box that ends inside the bypass counts the bypass it ends on. The
+  reply names where the guest goes back ("the share's mode, bypass until
+  its bypass ends, then read-only").
 
 The host checks a guest's lease time on every request, so a lease past its
 time is over even before its timer fires; the timer then tells the relay
@@ -1539,7 +1609,11 @@ through duet, always with the person's approval
   exactly one of `command` (a program and arguments) or `link` (a join
   link to a long-lived shared session of a specialist agent). A link is a
   credential: kept in a `SecretString`, never printed, shown only as its
-  host.
+  host. A file that does not parse is reported by line and column only
+  (as `config.toml` is, which may hold a relay's credentials); a name that
+  is not valid is refused without being quoted, and a `command` whose
+  program is a link (`://`) is refused, so a link under the wrong key is
+  never shown either.
 - **Tools** in `duet mcp`: `specialists` lists them; `ask_specialist {
   name, question, include_code? }` asks one.
 
@@ -1820,7 +1894,13 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   `stop`. Only the client sends `session/prompt`, but a client may relay
   a guest's prompt there too (Sheprd marks it with a `<sheprd guest="...">`
   note the guest cannot forge or remove): a prompt with a block naming a
-  guest is never a `/duet` command and goes to the agent as text. `/duet room` shows the room's latest 20 messages the way notes
+  guest is never a `/duet` command and goes to the agent as text. A block
+  names a guest when it opens with a tag that has an attribute named
+  `guest`, or one whose value is `guest` (`author="guest"`); the tag's
+  attributes are parsed, so quotes of either kind, line breaks and spaces
+  round `=` do not hide it. `/duet mode <mode>` answers once the link has
+  set it, with what it did: the share's mode, how long a bypass lasts and
+  what follows it, and how many guests keep a mode of their own. `/duet room` shows the room's latest 20 messages the way notes
   are shown (escaped, flagged, one line each in a fence), since the last 8
   notes may not hold them all; the other `room` forms call the same code
   as the `share_room_*` tools (`room::tool`), so mutes and closes wait for
@@ -2046,8 +2126,12 @@ sequenceDiagram
   `conn::Conn` feeds it what it would send the `/host` WebSocket, so the
   host's mode check and approvals are unchanged. Each tunnel carries
   newline-delimited JSON-RPC (1 MiB per message, 8 requests in flight,
-  600 requests a minute as a relay allows an address, 8 guests per
-  relay), and ends when the share expires or stops. Each
+  8 guests per relay), and ends when the share expires or stops. All
+  tunnels of a share together make at most 600 requests a minute, as a
+  relay allows an address: a tunnel has no address, and nothing tells one
+  link holder's tunnels from another's, so dialling again gives no fresh
+  allowance (one guest calling too fast slows the share's other guests,
+  as guests behind one address do on a relay). Each
   tunnel is one guest, as one `Mcp-Session-Id` is on the relay: it joins
   on `initialize` (refused once the share is locked), every call checks
   it was not kicked, and closing the tunnel leaves.

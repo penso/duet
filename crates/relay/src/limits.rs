@@ -34,10 +34,22 @@ pub struct Limits {
     pub host_bytes_per_sec: u64,
     /// A session with no host message and no guest call for this long ends.
     pub idle_timeout: Duration,
-    /// Memory every session's screen may hold together, in MiB: about
-    /// 5 MiB a session at the largest screen (400x200), 0.3 MiB at 120x40.
-    /// A share that does not fit is refused as a full relay is.
-    pub max_screen_mib: usize,
+    /// Memory every session's state may hold together, in MiB: what any
+    /// session may hold besides its screen ([`Limits::session_bytes`],
+    /// about 2.2 MiB), its screen (about 5 MiB at the largest, 400x200;
+    /// 0.3 MiB at 120x40), and its handoff offer (up to 1 MiB). A share
+    /// that does not fit is refused as a full relay is, and one address
+    /// may hold at most a sixteenth of it.
+    pub max_session_mib: usize,
+}
+
+impl Limits {
+    /// What each session reserves of [`Limits::max_session_mib`] when its
+    /// host connects, before its screen and any handoff offer, in bytes.
+    #[must_use]
+    pub fn session_bytes(&self) -> usize {
+        crate::budget::session_bytes(self.max_guests.saturating_add(crate::guest::MAX_REVIEWERS))
+    }
 }
 
 impl Default for Limits {
@@ -51,7 +63,7 @@ impl Default for Limits {
             max_body_bytes: 64 * 1024,
             host_bytes_per_sec: 256 * 1024,
             idle_timeout: Duration::from_secs(30 * 60),
-            max_screen_mib: 256,
+            max_session_mib: 256,
         }
     }
 }
@@ -220,6 +232,13 @@ impl PerIp {
             key,
             counts: Arc::clone(&self.counts),
         })
+    }
+}
+
+impl Slot {
+    /// The address the session is counted against.
+    pub(crate) fn key(&self) -> IpKey {
+        self.key
     }
 }
 

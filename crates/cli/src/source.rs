@@ -203,7 +203,8 @@ impl Source {
         };
         match found.harness {
             Harness::ClaudeCode => {
-                let following = transcript::follow(Claude::new(found.pid, cwd)?, name, meter)?;
+                let following =
+                    transcript::follow(Claude::new(found.pid, cwd)?, name, meter).await?;
                 if channel::enabled(&found.args, context.client_version.as_deref()) {
                     let sink = Sink::Channel(Channel::new(context.notifications.clone()));
                     Some((transcript(following, sink), Measures::TOKENS))
@@ -213,8 +214,8 @@ impl Source {
                 }
             },
             Harness::Codex => {
-                let codex = Codex::new(Some(found.pid), cwd)?;
-                let following = transcript::follow(codex, name, Meter::none())?;
+                let codex = Codex::new(found.pid, cwd)?;
+                let following = transcript::follow(codex, name, Meter::none()).await?;
                 let sink = Sink::Inbox(Inbox::default());
                 Some((transcript(following, sink), Measures::NOTHING))
             },
@@ -297,7 +298,7 @@ fn meter_pane_harness(found: Option<&harness::Found>, meter: Meter) -> Measures 
             Some(format) => transcript::meter(format, meter, measures),
             None => return Measures::NOTHING,
         },
-        Harness::Codex => match Codex::new(Some(found.pid), cwd) {
+        Harness::Codex => match Codex::new(found.pid, cwd) {
             Some(format) => transcript::meter(format, meter, measures),
             None => return Measures::NOTHING,
         },

@@ -1,15 +1,16 @@
 //! Codex's transcript: `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl`.
 //!
 //! Codex does not say which rollout a process writes. The session is the
-//! rollout the Codex process that started `duet mcp` holds open; when its
-//! open files cannot be listed or hold none, the one rollout of this
-//! working directory written in the last minutes. Several candidates are
-//! never guessed between: the share falls back to the inbox.
+//! rollout the Codex process that started `duet mcp` holds open. When its
+//! open files cannot be listed, or hold none, nothing is guessed (the
+//! newest rollout of the directory may be another session's): the share
+//! falls back to the inbox, as it does with several candidates.
 
 use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -21,13 +22,9 @@ use crate::{
 };
 use duet_protocol::usage::Tokens;
 
-/// Day directories searched, newest first: a resumed session goes on
-/// writing to the rollout of the day it started.
-const DAYS_SEARCHED: usize = 366;
-
-/// How recently a rollout must have been written to be taken without the
-/// process's open files: the `share` call itself was just recorded.
-const RECENT: Duration = Duration::from_secs(10 * 60);
+/// How long listing a process's open files may take before it is taken
+/// as not listable.
+const LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Bytes of a rollout's first line read to learn its directory.
 const MAX_META_BYTES: u64 = 1 << 20;
@@ -36,7 +33,7 @@ pub(crate) struct Codex {
     sessions: PathBuf,
     /// The Codex process that started `duet mcp`, whose open rollout is its
     /// session.
-    pid: Option<u32>,
+    pid: u32,
     cwd: PathBuf,
     /// The last message pushed, so one reported twice shows once.
     last: Option<Item>,
@@ -51,7 +48,7 @@ pub(crate) struct Codex {
 }
 
 impl Codex {
-    pub(crate) fn new(pid: Option<u32>, cwd: PathBuf) -> Option<Self> {
+    pub(crate) fn new(pid: u32, cwd: PathBuf) -> Option<Self> {
         let home = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")))?;
@@ -73,19 +70,6 @@ impl Codex {
         self.last = Some(item.clone());
         conversation.push(item);
     }
-}
-
-/// Subdirectories of `dir`, newest name first (names are zero-padded).
-fn children_desc(dir: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    dirs.sort_by(|a, b| b.cmp(a));
-    dirs
 }
 
 /// The working directory a rollout's first record names.
@@ -113,7 +97,9 @@ fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
 }
 
 /// The files process `pid` holds open, or `None` when they cannot be
-/// listed: `/proc` on Linux, `lsof` elsewhere.
+/// listed: `/proc` on Linux, `lsof` elsewhere. A listing that fails or
+/// takes too long is `None`, never an empty list: "holds none" and "could
+/// not tell" are not the same answer.
 fn open_files(pid: u32) -> Option<Vec<PathBuf>> {
     if cfg!(target_os = "linux") {
         let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
@@ -123,15 +109,13 @@ fn open_files(pid: u32) -> Option<Vec<PathBuf>> {
                 .collect(),
         );
     }
-    let output = std::process::Command::new("lsof")
+    let mut command = Command::new("lsof");
+    command
         .args(["-w", "-n", "-P", "-a", "-d", "0-65535", "-F", "n", "-p"])
-        .arg(pid.to_string())
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+        .arg(pid.to_string());
+    let stdout = output_within(command, LIST_TIMEOUT)?;
     Some(
-        String::from_utf8_lossy(&output.stdout)
+        String::from_utf8_lossy(&stdout)
             .lines()
             .filter_map(|line| line.strip_prefix('n'))
             .map(PathBuf::from)
@@ -139,46 +123,52 @@ fn open_files(pid: u32) -> Option<Vec<PathBuf>> {
     )
 }
 
+/// What `command` writes, if it succeeds within `limit`; killed after.
+fn output_within(mut command: Command, limit: Duration) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read meanwhile, so a full pipe never stalls the child.
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            },
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            },
+        }
+    };
+    let bytes = reader.join().ok()?.ok()?;
+    status.filter(std::process::ExitStatus::success)?;
+    Some(bytes)
+}
+
 impl Codex {
     /// Rollouts of this machine's sessions directory the Codex process
-    /// holds open; `None` when its open files cannot be listed.
+    /// holds open, each once; `None` when its open files cannot be listed.
     fn held(&self) -> Option<Vec<PathBuf>> {
         let sessions = self.sessions.canonicalize().ok()?;
-        let open = open_files(self.pid?)?;
-        Some(
-            open.into_iter()
-                .filter(|path| is_rollout(path) && path.starts_with(&sessions))
-                .collect(),
-        )
-    }
-
-    /// The one rollout naming this directory written in the last
-    /// [`RECENT`], if exactly one is.
-    fn only_recent(&self) -> Option<PathBuf> {
-        let now = SystemTime::now();
-        let days = children_desc(&self.sessions)
-            .iter()
-            .flat_map(|year| children_desc(year))
-            .flat_map(|month| children_desc(&month))
-            .take(DAYS_SEARCHED)
-            .collect::<Vec<_>>();
-        only(
-            days.iter()
-                .flat_map(|day| std::fs::read_dir(day).into_iter().flatten())
-                .filter_map(Result::ok)
-                .filter(|entry| is_rollout(&entry.path()))
-                .filter(|entry| {
-                    entry
-                        .metadata()
-                        .and_then(|meta| meta.modified())
-                        .is_ok_and(|modified| {
-                            now.duration_since(modified)
-                                .map_or(true, |age| age <= RECENT)
-                        })
-                })
-                .map(|entry| entry.path())
-                .filter(|path| rollout_cwd(path).is_some_and(|cwd| cwd == self.cwd)),
-        )
+        let mut held: Vec<PathBuf> = open_files(self.pid)?
+            .into_iter()
+            .filter(|path| is_rollout(path) && path.starts_with(&sessions))
+            .collect();
+        // One file open on two descriptors is still one rollout.
+        held.sort();
+        held.dedup();
+        Some(held)
     }
 }
 
@@ -197,7 +187,9 @@ impl Format for Codex {
                     .filter(|path| rollout_cwd(path).is_some_and(|cwd| cwd == self.cwd)),
             )
             .cloned(),
-            Some([]) | None => self.only_recent(),
+            // Holds none, or cannot be listed: never the directory's
+            // newest rollout, which may be another session's.
+            Some([]) | None => None,
         };
         self.located = found.is_some();
         found
@@ -321,6 +313,8 @@ fn command(argv: &Value, failed: bool) -> Item {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
     use crate::transcript::replay;
 
@@ -330,7 +324,7 @@ mod tests {
     fn renders_a_codex_session() {
         let mut codex = Codex {
             sessions: PathBuf::from("/nonexistent"),
-            pid: None,
+            pid: 0,
             cwd: PathBuf::from("/repo"),
             last: None,
             located: false,
@@ -372,7 +366,7 @@ mod tests {
         );
         let mut codex = Codex {
             sessions: PathBuf::from("/nonexistent"),
-            pid: None,
+            pid: 0,
             cwd: PathBuf::from("/repo"),
             last: None,
             located: false,
@@ -398,7 +392,7 @@ mod tests {
 
     /// A sessions directory of its own, and a reader of `/repo` sessions
     /// in it for Codex process `pid`.
-    fn sessions(name: &str, pid: Option<u32>) -> std::io::Result<(PathBuf, Codex)> {
+    fn sessions(name: &str, pid: u32) -> std::io::Result<(PathBuf, Codex)> {
         let root = std::env::temp_dir().join(format!("duet-codex-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root)?;
@@ -428,45 +422,58 @@ mod tests {
         Ok(path)
     }
 
+    /// A Codex process holding no rollout open (a session not started
+    /// yet, a daemon serving others) gets none, even when its directory
+    /// has exactly one rollout written just now: that one may be another
+    /// session's.
     #[test]
-    fn finds_the_one_recent_rollout_of_this_directory() -> std::io::Result<()> {
-        let (root, mut codex) = sessions("recent", None)?;
+    fn a_process_holding_no_rollout_gets_none() -> std::io::Result<()> {
+        let (root, mut codex) = sessions("none-held", std::process::id())?;
         let day = root.join("2026/11/27");
-        // A resumed session writes to the day it started, months ago.
-        let now = Duration::ZERO;
-        let caller = rollout(&root.join("2026/02/01"), "rollout-a.jsonl", "/repo", now)?;
-        rollout(&day, "rollout-b.jsonl", "/other", now)?;
-        let hour = Duration::from_secs(3_600);
-        rollout(&day, "rollout-old.jsonl", "/repo", hour)?;
-        rollout(&day, "notes.txt", "/repo", now)?;
-        assert_eq!(codex.locate(), Some(caller));
-        rollout(&day, "rollout-c.jsonl", "/repo", now)?;
-        assert_eq!(codex.locate(), None, "a found rollout is kept");
+        rollout(&day, "rollout-other.jsonl", "/repo", Duration::ZERO)?;
+        assert_eq!(codex.locate(), None);
+        // Asked again later (the usage meter does), still none.
+        assert_eq!(codex.locate(), None);
         std::fs::remove_dir_all(root)
     }
 
-    /// Two sessions of one directory written lately: neither is guessed,
-    /// so another session is never shared in place of the caller's.
+    /// A process whose open files cannot be listed (gone, or not ours) is
+    /// not taken to hold none: no rollout is guessed for it either.
     #[test]
-    fn two_recent_sessions_of_a_directory_are_not_guessed_between() -> std::io::Result<()> {
-        let (root, mut codex) = sessions("two", None)?;
+    fn an_unlistable_process_gets_none() -> std::io::Result<()> {
+        let (root, mut codex) = sessions("unlistable", 2_147_483_000)?;
         let day = root.join("2026/11/27");
-        rollout(
-            &day,
-            "rollout-caller.jsonl",
-            "/repo",
-            Duration::from_secs(60),
-        )?;
         rollout(&day, "rollout-other.jsonl", "/repo", Duration::ZERO)?;
+        assert_eq!(codex.held(), None);
         assert_eq!(codex.locate(), None);
         std::fs::remove_dir_all(root)
+    }
+
+    /// A listing that fails or outlasts its limit is no listing.
+    #[test]
+    fn a_failed_or_slow_listing_is_none() {
+        let start = Instant::now();
+        let mut slow = Command::new("sleep");
+        slow.arg("10");
+        assert_eq!(output_within(slow, Duration::from_millis(200)), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            output_within(Command::new("false"), Duration::from_secs(5)),
+            None
+        );
+        let mut echo = Command::new("echo");
+        echo.arg("n/x");
+        assert_eq!(
+            output_within(echo, Duration::from_secs(5)),
+            Some(b"n/x\n".to_vec())
+        );
     }
 
     /// The rollout the Codex process holds open is its session, whatever
     /// other session of the directory was written since.
     #[test]
     fn the_rollout_the_process_holds_open_is_its_session() -> std::io::Result<()> {
-        let (root, mut codex) = sessions("held", Some(std::process::id()))?;
+        let (root, mut codex) = sessions("held", std::process::id())?;
         let day = root.join("2026/11/27");
         let caller = rollout(
             &day,
@@ -475,7 +482,8 @@ mod tests {
             Duration::from_secs(60),
         )?;
         rollout(&day, "rollout-other.jsonl", "/repo", Duration::ZERO)?;
-        let held = std::fs::File::open(&caller)?;
+        // Open twice, as on two descriptors: still one rollout.
+        let held = (std::fs::File::open(&caller)?, std::fs::File::open(&caller)?);
         let found = codex.locate();
         drop(held);
         assert_eq!(found, Some(caller));
@@ -488,14 +496,19 @@ mod live {
     use super::*;
     use crate::transcript::replay;
 
-    /// Renders the one Codex rollout of `DUET_CODEX_DIR` on this machine
-    /// written in the last minutes.
-    #[test]
-    #[ignore = "needs Codex sessions on this machine"]
-    fn renders_a_live_rollout() -> anyhow::Result<()> {
+    /// A running Codex process `DUET_CODEX_PID`, working in
+    /// `DUET_CODEX_DIR`.
+    fn live_codex() -> anyhow::Result<Codex> {
+        let pid = std::env::var("DUET_CODEX_PID")?.parse()?;
         let dir = std::env::var("DUET_CODEX_DIR")?;
-        let mut codex =
-            Codex::new(None, PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
+        Codex::new(pid, PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))
+    }
+
+    /// Renders the rollout a running Codex process holds open.
+    #[test]
+    #[ignore = "needs a running Codex on this machine"]
+    fn renders_a_live_rollout() -> anyhow::Result<()> {
+        let mut codex = live_codex()?;
         let path = codex
             .locate()
             .ok_or_else(|| anyhow::anyhow!("no rollout"))?;
@@ -505,18 +518,16 @@ mod live {
         Ok(())
     }
 
-    /// Charges the newest rollout of `DUET_CODEX_DIR`, its first prompt
+    /// Charges the rollout a running Codex process holds open, its first prompt
     /// taken as a guest's typed into the pane.
     #[test]
-    #[ignore = "needs Codex sessions on this machine"]
+    #[ignore = "needs a running Codex on this machine"]
     fn meters_a_live_rollout() -> anyhow::Result<()> {
         use duet_protocol::{guest::Guest, usage::Cap};
 
         use crate::usage::{Ledger, Measures, Meter};
 
-        let dir = std::env::var("DUET_CODEX_DIR")?;
-        let mut codex =
-            Codex::new(None, PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
+        let mut codex = live_codex()?;
         let path = codex
             .locate()
             .ok_or_else(|| anyhow::anyhow!("no rollout"))?;

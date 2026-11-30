@@ -45,6 +45,11 @@ const AUDIT_PLACES: usize = 32;
 #[derive(Clone)]
 pub struct LocalSession {
     session: SharedSession,
+    /// Its guests' requests, limited together as a relay limits one
+    /// address's: a tunnel has no address, and nothing tells one link
+    /// holder's tunnels from another's, so a guest that dials again gets
+    /// no fresh allowance.
+    calls: Arc<Mutex<Bucket>>,
 }
 
 /// A newly opened session, and the guest requests its host must answer.
@@ -76,6 +81,7 @@ pub fn open(mode: Mode, ttl: Duration, size: TermSize, label: &str, view: View) 
     Opened {
         session: LocalSession {
             session: Arc::new(Mutex::new(session)),
+            calls: Arc::new(Mutex::new(Bucket::full(CALLS_BURST, StdInstant::now()))),
         },
         from_guests,
     }
@@ -145,7 +151,7 @@ impl LocalSession {
             inner: Arc::new(Connection {
                 session: Arc::clone(&self.session),
                 joined: Mutex::new(None),
-                calls: Mutex::new(Bucket::full(CALLS_BURST, StdInstant::now())),
+                calls: Arc::clone(&self.calls),
             }),
         }
     }
@@ -161,8 +167,8 @@ struct Connection {
     session: SharedSession,
     /// The guest and its token once it initialized.
     joined: Mutex<Option<(Guest, String)>>,
-    /// Its requests, limited as a relay limits an address's.
-    calls: Mutex<Bucket>,
+    /// The session's allowance for its guests' requests.
+    calls: Arc<Mutex<Bucket>>,
 }
 
 /// A minute's worth of requests in a burst, then refilled evenly.
@@ -585,5 +591,38 @@ mod tests {
             .mcp(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
             .await;
         assert_eq!(none, None);
+    }
+
+    /// The allowance is the share's, not the tunnel's: a guest refused
+    /// for calling too fast that dials again, or opens more tunnels, is
+    /// still refused.
+    #[tokio::test]
+    async fn a_new_tunnel_gets_no_fresh_allowance() {
+        let Opened {
+            session,
+            from_guests: _from_guests,
+        } = opened(Mode::ReadOnly, Duration::from_secs(60));
+        let ping = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let mut answered = 0;
+        // Each tunnel spends some, then dials again.
+        let refused = 'dials: loop {
+            let guest = session.guest();
+            for n in 0..100 {
+                let reply = call(&guest, if n == 0 { INIT } else { ping }).await;
+                if reply.get("error").is_some() || answered > 2 * GUEST_CALLS_PER_MINUTE {
+                    break 'dials reply;
+                }
+                answered += 1;
+            }
+        };
+        assert!(answered < 2 * GUEST_CALLS_PER_MINUTE, "{answered} answered");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.starts_with("Too many requests"), "{refused}");
+        let fresh = call(&session.guest(), INIT).await;
+        let message = fresh["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.starts_with("Too many requests"),
+            "a new tunnel too: {fresh}"
+        );
     }
 }

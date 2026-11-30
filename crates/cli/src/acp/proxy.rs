@@ -468,16 +468,66 @@ fn duet_command(params: &Value) -> Option<(String, String)> {
 }
 
 /// Whether `block` is a client's context block whose opening tag names a
-/// guest as the author of the words beside it.
+/// guest as the author of the words beside it: an attribute named `guest`
+/// (Sheprd's `guest="NAME"`), or one whose value is `guest`
+/// (`author="guest"`), however the tag is spaced, broken over lines or
+/// quoted. When unsure, it is a guest's: the person can type the command
+/// again on its own.
 fn names_a_guest(block: &ContentBlock) -> bool {
     let ContentBlock::Text(text) = block else {
         return false;
     };
-    let text = text.text.trim_start();
-    text.starts_with('<')
-        && text
-            .split_once('>')
-            .is_some_and(|(tag, _)| tag.contains(" guest=\""))
+    let Some(tag) = text.text.trim_start().strip_prefix('<') else {
+        return false;
+    };
+    tag_attributes(tag).iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("guest") || value.trim().eq_ignore_ascii_case("guest")
+    })
+}
+
+/// The attributes of the opening tag `tag` starts (after its `<`), up to
+/// its `>` or the end of the text: names, and values with their quotes,
+/// single or double, taken off; a `>` inside quotes does not end it.
+fn tag_attributes(tag: &str) -> Vec<(&str, &str)> {
+    let ends_name = |c: char| c.is_whitespace() || matches!(c, '=' | '>' | '/');
+    // The element's own name.
+    let mut rest = tag.trim_start_matches(|c: char| !ends_name(c));
+    let mut attributes = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        if rest.is_empty() || rest.starts_with('>') {
+            return attributes;
+        }
+        let end = rest.find(ends_name).unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        rest = after.trim_start();
+        let Some(after) = rest.strip_prefix('=') else {
+            if name.is_empty() {
+                // A stray `=`-less mark: skip a character, never loop.
+                rest = rest.get(1..).unwrap_or_default();
+            }
+            attributes.push((name, ""));
+            continue;
+        };
+        rest = after.trim_start();
+        let value = match rest.chars().next() {
+            Some(quote @ ('"' | '\'')) => {
+                let inner = &rest[1..];
+                let end = inner.find(quote).unwrap_or(inner.len());
+                rest = inner.get(end + 1..).unwrap_or_default();
+                &inner[..end]
+            },
+            _ => {
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '>')
+                    .unwrap_or(rest.len());
+                let (value, after) = rest.split_at(end);
+                rest = after;
+                value
+            },
+        };
+        attributes.push((name, value));
+    }
 }
 
 /// The agent's command list with `/duet` added, so the client offers it.

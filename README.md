@@ -55,8 +55,9 @@ popular harness already speaks.
   or let an agent already running in tmux or Herdr share itself through
   `duet mcp`.
 - **Temporary by default.** Links expire (30 minutes unless you say
-  otherwise) and die with the session. Your machine keeps its own clock:
-  at the end the share stops sending, whatever the relay does.
+  otherwise) and die with the session. Your machine keeps its own clock,
+  time asleep included: at the end the share stops sending, whatever the
+  relay does, and a laptop that slept past it ends the share on waking.
 
 ## Quick start
 
@@ -315,10 +316,12 @@ shares have none yet.
 Reviewers read your agent's conversation, so on a share with a reviewer
 link the guests' link must stay out of it, or a reviewer could join as a
 guest. When your agent shares itself (`duet mcp`), its reply names an
-owner-only file holding the guests' block instead of printing it, and the
-conversation guests and reviewers read shows `[guest link withheld]` where
-the agent repeats the link. A link the agent's terminal screen shows (a
-pane share) is not withheld: give guests their block yourself.
+owner-only file holding the guests' block instead of printing it: open it
+outside the shared terminal and send it to guests yourself. Should the
+link still show in the share, it is withheld there: the conversation reads
+`[guest link withheld]`, and the shared screen shows `*` in place of the
+token, even cut short, broken over lines, or written a few characters at a
+time (at most its first 7 characters can show, too few to guess the rest).
 
 ### Let an agent share its own session
 

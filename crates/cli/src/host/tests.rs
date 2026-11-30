@@ -617,8 +617,8 @@ pub(super) async fn fake_relay_recording(
         socket.next().await.context("no Open")??;
         let opened = RelayMessage::Opened {
             session_id: "s".into(),
-            join_path: "/j/s/t".into(),
-            review_path: Some("/j/s/r".into()),
+            join_path: "/j/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            review_path: Some("/j/0123456789abcdef/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
             host_path: None,
             recorded: true,
         };

@@ -75,11 +75,7 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
     };
     let reply = match (verb, rest.as_slice()) {
         ("mode", [mode]) => match mode.parse::<Mode>() {
-            Ok(mode) => events
-                .send(Event::SetMode(mode))
-                .await
-                .map(|()| format!("Guests are now in mode {mode}."))
-                .map_err(|_| "The share has ended.".to_owned()),
+            Ok(mode) => set_mode(&events, &rights, mode).await,
             Err(_) => Err("Modes: read-only, ask, auto, bypass.".into()),
         },
         ("guests", []) => guests::list(&events)
@@ -104,6 +100,54 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
     };
     let text = reply.unwrap_or_else(|error| error);
     format!("**duet** {text}")
+}
+
+/// `/duet mode <mode>`: set the share's mode, and say what it did once the
+/// link has: a bypass ends by itself, and a higher mode leaves guests'
+/// own modes alone, so "guests are now in mode X" is not always true.
+async fn set_mode(
+    events: &mpsc::Sender<Event>,
+    rights: &Rights,
+    mode: Mode,
+) -> Result<String, String> {
+    events
+        .send(Event::SetMode(mode))
+        .await
+        .map_err(|_| "The share has ended.".to_owned())?;
+    // The link handles events in order: once it answers a list, the mode
+    // is set, and `rights` (the link's own) shows what it did.
+    let guests = guests::list(events).await;
+    let mut said = format!("The share is now in mode {}", rights.share_mode());
+    if let Some((_, until)) = rights.share_lease() {
+        let minutes = until
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs()
+            .div_ceil(60);
+        said.push_str(&format!(
+            " for {minutes} min, then {}",
+            rights.lasting_share_mode()
+        ));
+    }
+    let now = std::time::Instant::now();
+    match guests {
+        Ok(guests) => {
+            let keep = guests
+                .iter()
+                .filter(|status| status.guest.role == duet_protocol::guest::Role::Guest)
+                .filter(|status| rights.mode_of(Some(&status.guest), now) != mode)
+                .count();
+            match keep {
+                0 => said.push_str(", and so is every guest."),
+                1 => said
+                    .push_str(", but 1 guest keeps a mode of its own (`/duet guests` shows it)."),
+                n => said.push_str(&format!(
+                    ", but {n} guests keep a mode of their own (`/duet guests` shows them)."
+                )),
+            }
+        },
+        Err(_) => said.push_str("; guests with a mode of their own keep it."),
+    }
+    Ok(said)
 }
 
 /// `text` in a `~~~text` fence. Every line of it is escaped already

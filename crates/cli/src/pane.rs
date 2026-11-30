@@ -66,17 +66,35 @@ impl Pane {
     /// a pane's shell (an editor, a background job, a service) keeps it
     /// while the pane shows something else. Any failure is a no.
     pub(crate) async fn shows(&self, pid: u32) -> bool {
-        let Ok(ps) = run("ps", &["-o", "tty=,pgid=,tpgid=", "-p", &pid.to_string()]).await else {
+        self.shows_with(pid, &System).await
+    }
+
+    /// Whether the pane shows the agent `pid`, itself or through the
+    /// wrapper that started it in a process group of its own (a chat
+    /// adapter, a sandbox): then the wrapper is the pane's foreground job.
+    /// Never through a shell: a shell in the foreground shows its prompt,
+    /// with the agent at most a background job of it.
+    pub(crate) async fn shows_agent(&self, pid: u32) -> bool {
+        self.shows_agent_with(pid, &System).await
+    }
+
+    async fn shows_with(&self, pid: u32, ask: &impl Ask) -> bool {
+        let Ok(ps) = ask
+            .run("ps", &["-o", "tty=,pgid=,tpgid=", "-p", &pid.to_string()])
+            .await
+        else {
             return false;
         };
         let Some(job) = Job::parse(&ps) else {
             return false;
         };
         match self {
-            Self::Tmux { id } => run("tmux", &["display", "-p", "-t", id, "#{pane_tty}"])
+            Self::Tmux { id } => ask
+                .run("tmux", &["display", "-p", "-t", id, "#{pane_tty}"])
                 .await
                 .is_ok_and(|tty| job.in_foreground_of(tty.trim())),
-            Self::Herdr { id } => run("herdr", &["pane", "process-info", "--pane", id])
+            Self::Herdr { id } => ask
+                .run("herdr", &["pane", "process-info", "--pane", id])
                 .await
                 .ok()
                 .and_then(|out| serde_json::from_str::<Value>(&out).ok())
@@ -87,25 +105,23 @@ impl Pane {
         }
     }
 
-    /// Whether the pane shows the agent `pid`, itself or through the
-    /// wrapper that started it in a process group of its own (a chat
-    /// adapter, a sandbox): then the wrapper is the pane's foreground job.
-    /// Never through a shell: a shell in the foreground shows its prompt,
-    /// with the agent at most a background job of it.
-    pub(crate) async fn shows_agent(&self, pid: u32) -> bool {
-        if self.shows(pid).await {
+    async fn shows_agent_with(&self, pid: u32, ask: &impl Ask) -> bool {
+        if self.shows_with(pid, ask).await {
             return true;
         }
-        let Ok(ps) = run("ps", &["-o", "ppid=,comm=", "-p", &pid.to_string()]).await else {
+        let Some(parent) = ps_field(ask, "ppid=", pid)
+            .await
+            .and_then(|parent| parent.parse::<u32>().ok())
+            .filter(|parent| *parent > 1)
+        else {
             return false;
         };
-        let Some((parent, comm)) = ps.trim().split_once(char::is_whitespace) else {
+        // The wrapper's own name: the agent's says nothing about whether
+        // what started it is a shell at its prompt.
+        let Some(name) = ps_field(ask, "comm=", parent).await else {
             return false;
         };
-        match parent.parse::<u32>() {
-            Ok(parent) if parent > 1 && !is_shell(comm.trim()) => self.shows(parent).await,
-            _ => false,
-        }
+        !is_shell(&name) && self.shows_with(parent, ask).await
     }
 
     pub(crate) async fn size(&self) -> anyhow::Result<TermSize> {
@@ -240,6 +256,31 @@ fn tmux_text(id: &str, text: &str) -> Vec<Vec<String>> {
     }
     commands.extend((body.len()..text.len()).map(|_| args(&["-H", "3b"])));
     commands
+}
+
+/// How the pane checks ask the system: programs run, their output read.
+trait Ask {
+    async fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<String>;
+}
+
+/// The real system.
+struct System;
+
+impl Ask for System {
+    async fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<String> {
+        run(program, args).await
+    }
+}
+
+/// One `ps -o <field> -p <pid>` value, trimmed; `None` when `ps` fails or
+/// says nothing.
+async fn ps_field(ask: &impl Ask, field: &str, pid: u32) -> Option<String> {
+    let out = ask
+        .run("ps", &["-o", field, "-p", &pid.to_string()])
+        .await
+        .ok()?;
+    let value = out.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// Whether `comm` (`-zsh`, `/bin/bash`) names a shell.
@@ -433,6 +474,76 @@ mod tests {
         }
         for wrapper in ["sheprd-acp", "/usr/local/bin/node", "bwrap"] {
             assert!(!is_shell(wrapper), "{wrapper}");
+        }
+    }
+
+    /// Answers from a table of `program args…` lines; anything else fails,
+    /// as a missing program would.
+    struct Table(Vec<(String, String)>);
+
+    impl Ask for Table {
+        async fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<String> {
+            let line = std::iter::once(program)
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.0
+                .iter()
+                .find(|(asked, _)| *asked == line)
+                .map(|(_, out)| out.clone())
+                .with_context(|| format!("no answer for `{line}`"))
+        }
+    }
+
+    /// Process 400 (the agent, named `agent`) on `ttys042`, in its own
+    /// group, started by process 300 named `parent`, which is the
+    /// foreground job of that terminal. The tmux pane `%1` is on
+    /// `ttys042`; Herdr's pane `p1` has 300 in the foreground.
+    fn tree(agent: &str, parent: &str) -> Table {
+        let line = |asked: &str, out: &str| (asked.to_owned(), out.to_owned());
+        Table(vec![
+            line("ps -o tty=,pgid=,tpgid= -p 400", "ttys042 400 300"),
+            line("ps -o ppid= -p 400", "  300"),
+            line("ps -o comm= -p 400", agent),
+            line("ps -o tty=,pgid=,tpgid= -p 300", "ttys042 300 300"),
+            line("ps -o comm= -p 300", parent),
+            line("tmux display -p -t %1 #{pane_tty}", "/dev/ttys042"),
+            line(
+                "herdr pane process-info --pane p1",
+                r#"{"result":{"process_info":{"foreground_process_group_id":300}}}"#,
+            ),
+        ])
+    }
+
+    /// A harness run as a background job of the pane's shell, with the
+    /// shell at its prompt, is not what the pane shows, whatever the
+    /// harness itself is called; a wrapper in the foreground that started
+    /// it is.
+    #[tokio::test]
+    async fn a_background_job_of_the_panes_shell_is_not_shown() {
+        let panes = [
+            Pane::Tmux { id: "%1".into() },
+            Pane::Herdr { id: "p1".into() },
+        ];
+        for pane in &panes {
+            for shell in ["-zsh", "/bin/bash", "fish"] {
+                for agent in ["codex", "node", "zsh"] {
+                    assert!(
+                        !pane.shows_agent_with(400, &tree(agent, shell)).await,
+                        "{pane:?}: {agent} under {shell}"
+                    );
+                }
+            }
+            for wrapper in ["sheprd-acp", "/usr/bin/bwrap"] {
+                assert!(
+                    pane.shows_agent_with(400, &tree("claude", wrapper)).await,
+                    "{pane:?}: claude under {wrapper}"
+                );
+            }
+            // A parent `ps` cannot name is no wrapper.
+            let mut unnamed = tree("claude", "sheprd-acp");
+            unnamed.0.retain(|(asked, _)| asked != "ps -o comm= -p 300");
+            assert!(!pane.shows_agent_with(400, &unnamed).await, "{pane:?}");
         }
     }
 

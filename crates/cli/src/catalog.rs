@@ -62,7 +62,8 @@ pub(crate) fn instructions(command: DuetCommand) -> String {
         "duet shares this live session with other people or other agents. Whenever the user \
          asks to share this session, show it to someone, pair, invite someone in, let someone \
          watch or help, or get a link to this session, call the `share` tool and give the user \
-         the paste block it returns, word for word. Default to read-only unless they ask for \
+         the paste blocks it returns, word for word, except one it says is in a file: never read \
+         or print that file. Default to read-only unless they ask for \
          more. When the user pastes someone else's duet invite or link (duet+sheprd://… or a \
          duet relay's …/j/… link), or asks to join, watch, or help a shared session, call \
          `join` with it: that session's guest tools then appear here; `leave` leaves it. When \
@@ -116,7 +117,8 @@ fn share_tools() -> Value {
                 use it whenever the user says share this, show this to <name>, pair with <name>, \
                 let <name> watch or help, invite <name>, or asks for a link to this session. \
                 Returns a link and a block to paste in Slack or into another agent; give it to the \
-                user verbatim. Guests are supervised and the link expires.",
+                user verbatim, unless the reply says it is in a file: never read that file. \
+                Guests are supervised and the link expires.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -476,7 +478,8 @@ pub(crate) fn command_body(command: DuetCommand, args: &str) -> String {
         "`{}`, with the duet MCP tools: `share [read-only|ask|auto|bypass] [minutes] \
          [code:off|code:ask] [reviewer] [--record]` calls `share` (default read-only, 30, code \
          ask: `code:` sets its `code` argument; `reviewer`: with reviewer true; `--record` sets \
-         `record` true), then give the user its paste blocks verbatim and follow what it says; \
+         `record` true), then give the user its paste blocks verbatim (never one it says is in a \
+         file: leave that file unread) and follow what it says; \
          `join <link or invite>` calls `join` (then tell the user what the session is and what \
          they may do there); `leave` calls `leave`; \
          `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
