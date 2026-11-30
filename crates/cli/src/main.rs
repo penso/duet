@@ -94,9 +94,13 @@ pub(crate) struct Route {
 impl Route {
     pub(crate) fn via(&self, transport: Transport) -> anyhow::Result<host::Via> {
         Ok(match transport {
-            Transport::Relay => host::Via::Relay {
-                url: config::relay(self.relay.clone())?,
-                host_page: !self.no_host_page && config::host_page()?,
+            Transport::Relay => {
+                let (url, default) = config::relay_choice(self.relay.clone())?;
+                host::Via::Relay {
+                    owned: default && host::starts_on_demand(&url),
+                    url,
+                    host_page: !self.no_host_page && config::host_page()?,
+                }
             },
             Transport::Sheprd => host::Via::Sheprd(self.sheprd_relays.clone()),
         })

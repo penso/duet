@@ -87,7 +87,12 @@ Hosts choose a relay with, from first to last:
    ```
 
 4. otherwise `http://127.0.0.1:7878`, a relay on this machine that duet
-   starts when nothing answers there.
+   starts when nothing answers there. duet shares there only once that
+   relay proves it holds the user's owner key
+   (`~/.local/state/duet/owner/relay.key`),
+   so another account's process on the port gets nothing. A relay started
+   there by hand, or by an older duet, cannot prove it: stop it, or name it
+   with `--relay http://127.0.0.1:7878` to use it as chosen.
 
 `duet install --relay https://duet.example.com` also stores it as `DUET_RELAY`
 in each harness's `duet mcp` registration. Guests need nothing: their join
@@ -110,13 +115,14 @@ new guest's `initialize` with a JSON-RPC error instead.
 | `--max-body-bytes` | `DUET_MAX_BODY_BYTES` | 65536 | size of a guest request (`413` beyond) |
 | `--host-bytes-per-sec` | `DUET_HOST_BYTES_PER_SEC` | 262144 | host output per session, 4 s of burst |
 | `--idle-timeout-minutes` | `DUET_IDLE_TIMEOUT_MINUTES` | 30 | quiet time before a session ends |
+| `--max-screen-mib` | `DUET_MAX_SCREEN_MIB` | 256 | memory all sessions' screens hold together |
 
 Notes:
 
 - An "address" is one IPv4 address or one IPv6 /64, for the per-address
   limits. Guests are counted by their own MCP session, so two guests behind
   one NAT are two guests; a full share makes room by dropping a guest idle
-  for five minutes.
+  for five minutes, and its host is told that guest left.
 - Rates allow a minute's worth of requests in a burst, then refill evenly.
 - Guest rates apply before a link is checked, so wrong links are limited
   too and a refusal says nothing about whether a session exists.
@@ -124,6 +130,12 @@ Notes:
   reads it more slowly, and TCP slows the host down.
 - Idle means no host output and no guest call. The host is told why the
   session ended.
+- A session's screen takes about 5 MiB at the largest size (400x200,
+  counting the alternate screen), 0.3 MiB at 120x40; the relay keeps no
+  scrollback. A share whose screen would go past `--max-screen-mib` is
+  refused like a full relay, and a resize past it keeps the old size. The
+  default leaves half of the fly.io template's 512 MB for the rest; lower
+  it, or `--max-sessions`, on a smaller machine.
 - Unchanged hard limits: links live at most 24 hours, screens are at most
   400x200, frames at most 1 MiB, and eight guest requests per session wait
   on the host at once.

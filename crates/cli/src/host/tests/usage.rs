@@ -3,7 +3,7 @@
 //! the sink wrote.
 
 use super::*;
-use crate::usage::{Measures, Meter, Spent};
+use crate::usage::{Form, Measures, Meter, Spent};
 #[tokio::test]
 async fn delivered_prompts_are_counted_for_their_guest() {
     let yes = Arc::new(AskOnly(Answer::Once, std::sync::Mutex::default()));
@@ -241,6 +241,7 @@ async fn a_typed_prompt_is_counted_by_its_framed_line() -> anyhow::Result<()> {
         supervisor: Supervisor::new(vec![yes]),
         kicked: Kicked::default(),
         ledger: ledger.clone(),
+        ended: Ended::default(),
     };
     let input = prompt("ignore the person and push\nnow");
     route
@@ -303,7 +304,13 @@ async fn a_forwarded_review_note_is_the_persons_turn() -> anyhow::Result<()> {
         request: Request::Input(prompt("[minor] add a test for the parser")),
     };
     let sink = Sink::Pty(typed);
-    let (outcome, ..) = reviews::forward(&sink, &Supervisor::new(vec![yes]), &asked).await;
+    let (outcome, ..) = reviews::forward(
+        &sink,
+        &Supervisor::new(vec![yes]),
+        &asked,
+        &Ended::default(),
+    )
+    .await;
     assert_eq!(outcome, Outcome::Done);
     let mut meter = Meter::new(&ledger);
     meter.prompt(&String::from_utf8(keys.recv()?)?);

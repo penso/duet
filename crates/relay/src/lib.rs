@@ -6,6 +6,7 @@
 //! guest's own token (`Mcp-Session-Id`).
 
 mod audit;
+mod budget;
 mod changes;
 mod client;
 mod code;
@@ -18,6 +19,7 @@ mod limits;
 pub mod local;
 mod mcp;
 mod metrics;
+pub mod owner;
 mod room;
 mod session;
 mod token;
@@ -35,6 +37,7 @@ use axum::{
 use duet_protocol::wire::HOST_PATH;
 use tokio::net::TcpListener;
 
+use budget::ScreenBudget;
 pub use limits::Limits;
 pub use mcp::PROTOCOL_VERSION;
 use session::Sessions;
@@ -52,11 +55,16 @@ pub struct Config {
     /// comes through that proxy: otherwise clients can forge it.
     pub client_ip_header: Option<String>,
     pub limits: Limits,
+    /// Set on a relay a host started on demand: it proves to its user's
+    /// hosts that it is theirs (see [`owner`]).
+    pub owner_key: Option<owner::OwnerKey>,
 }
 
 #[derive(Clone)]
 struct AppState {
     sessions: Arc<Sessions>,
+    /// What every session's screen may hold together.
+    screens: Arc<ScreenBudget>,
     config: Arc<Config>,
     guards: Arc<guard::Guards>,
     metrics: Arc<metrics::Metrics>,
@@ -66,6 +74,7 @@ impl AppState {
     fn new(config: Config) -> Self {
         Self {
             sessions: Arc::default(),
+            screens: ScreenBudget::new(config.limits.max_screen_mib.saturating_mul(1 << 20)),
             guards: Arc::new(guard::Guards::new(&config.limits)),
             config: Arc::new(config),
             metrics: Arc::default(),

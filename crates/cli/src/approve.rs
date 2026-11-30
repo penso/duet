@@ -22,9 +22,13 @@ use tokio::{
 };
 
 use crate::{
-    host::{Answer, Event, Note, Question, escaped, printable},
+    host::{Answer, Event, Note, Question, printable},
     overlay::PREFIX,
 };
+
+mod pane;
+
+use pane::Pane;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -259,42 +263,25 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
         &mut out,
         "duet approvals. m cycle guest mode · q quit (guests then cannot type)",
     )?;
-    let mut open: Vec<u64> = Vec::new();
-    // When the oldest open question was shown; see `ARM_AFTER`.
-    let mut shown_at = Instant::now();
+    let mut pane = Pane::new(ARM_AFTER, Instant::now());
     loop {
-        tokio::select! {
+        let printed = tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else {
                     say(&mut out, "the share ended")?;
                     break;
                 };
                 match serde_json::from_str::<ToApprover>(&line) {
-                    Ok(ToApprover::Hello { link }) => say(&mut out, &format!("sharing: {}", printable(&link, 300)))?,
-                    Ok(ToApprover::Question { id, text }) => {
-                        if open.is_empty() {
-                            shown_at = Instant::now();
-                        }
-                        open.push(id);
-                        say(&mut out, &format!(
-                            "\x1b[7m> {}\x1b[0m  y once | n deny | r end share",
-                            // Whole: the host already refused anything too
-                            // long to review, and this is printable ASCII.
-                            escaped(&text)
-                        ))?;
+                    Ok(ToApprover::Hello { link }) => {
+                        pane.note(format!("sharing: {}", printable(&link, 300)))
                     },
-                    Ok(ToApprover::Withdrawn { id }) => {
-                        if let Some(index) = open.iter().position(|open| *open == id) {
-                            open.remove(index);
-                            if index == 0 {
-                                shown_at = Instant::now();
-                            }
-                            say(&mut out, "  → answered elsewhere")?;
-                        }
-                    },
+                    Ok(ToApprover::Question { id, text }) => pane.question(id, text, Instant::now()),
+                    Ok(ToApprover::Withdrawn { id }) => pane.withdrawn(id, Instant::now()),
                     // Notes about delivered input are as long as a question.
-                    Ok(ToApprover::Note { text }) => say(&mut out, &format!("· {}", printable(&text, note_limit())))?,
-                    Err(_) => {},
+                    Ok(ToApprover::Note { text }) => {
+                        pane.note(format!("· {}", printable(&text, note_limit())))
+                    },
+                    Err(_) => Vec::new(),
                 }
             },
             Some(key) = keys.recv() => {
@@ -309,14 +296,17 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
                     b'q' | b'Q' | 0x03 | PREFIX => break,
                     _ => continue,
                 };
-                if open.is_empty() || shown_at.elapsed() < ARM_AFTER {
+                // The question a key answers is always the pane's last
+                // line (`Pane`).
+                let Some((id, printed)) = pane.answer(answer, Instant::now()) else {
                     continue;
-                }
-                let id = open.remove(0);
-                shown_at = Instant::now();
+                };
                 reply(&mut write, &FromApprover::Answer { id, answer }).await?;
-                say(&mut out, &format!("  → {answer:?}"))?;
+                printed
             },
+        };
+        for line in printed {
+            say(&mut out, &line)?;
         }
     }
     Ok(())

@@ -151,11 +151,15 @@ fn lasting(mode: Option<Mode>, minutes: Option<u64>) -> Result<Option<Duration>,
 }
 
 async fn share_mode(share: &Share<'_>, mode: Mode) -> Result<String, String> {
-    let current = share.rights.share_mode();
-    if mode > current {
+    // During a bypass, the share keeps the mode before it: a change made
+    // then is compared with that, or it would outlast the bypass unasked.
+    // Bypass itself is always asked, choosing it again included, since it
+    // starts its time again.
+    let lasting = share.rights.lasting_share_mode();
+    if mode > lasting {
         confirm(
             share,
-            format!("raise the share's mode, for new guests and guests without their own, from {current} to {mode}"),
+            format!("raise the share's mode, for new guests and guests without their own, from {lasting} to {mode}"),
             mode == Mode::Bypass,
         )
         .await?;
@@ -392,6 +396,37 @@ mod tests {
         }
     }
 
+    /// During a bypass that goes back to read-only, the share keeps
+    /// read-only: raising it to auto then is asked, as it would be outside
+    /// the bypass, or auto would outlast it. Lowering it is not asked.
+    #[tokio::test]
+    async fn a_mode_set_during_bypass_is_asked_against_the_lasting_one() {
+        let supervisor = Supervisor::default();
+        let rights = Rights::new(Mode::ReadOnly);
+        rights.set_share_mode(Mode::Bypass, Instant::now());
+        assert_eq!(rights.lasting_share_mode(), Mode::ReadOnly);
+        let (events, mut seen) = fake_share(vec![]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        for raise in ["auto", "bypass"] {
+            let refused = guest_mode(&share, args(None, raise, None)).await;
+            assert!(
+                refused.is_err_and(|e| e.contains("needs the user's yes")),
+                "{raise} during a bypass was not asked"
+            );
+        }
+        assert!(seen.try_recv().is_err(), "nothing changed");
+        let lowered = guest_mode(&share, args(None, "read-only", None)).await;
+        assert!(lowered.is_ok());
+        assert!(matches!(
+            seen.recv().await,
+            Some(Event::SetMode(Mode::ReadOnly))
+        ));
+    }
+
     #[tokio::test]
     async fn more_rights_need_the_persons_yes() -> anyhow::Result<()> {
         let (surface, mut asked, _notes, _live) = live_channel();
@@ -585,13 +620,13 @@ mod tests {
         assert!(seen.try_recv().is_err(), "and nothing changed");
         // On a bypass share, a short lower lease ends on bypass: never
         // from the page either.
-        rights.set_share_mode(Mode::Bypass);
+        rights.set_share_mode(Mode::Bypass, Instant::now());
         rights.grant("g1", Mode::ReadOnly, None, Instant::now());
         let ends_on_bypass = guest_mode(&share, args(Some("g1"), "ask", Some(1))).await;
         assert!(ends_on_bypass.is_err());
         assert!(out.try_recv().is_err(), "the page was asked for bypass");
         // Anything else is asked on the page.
-        rights.set_share_mode(Mode::ReadOnly);
+        rights.set_share_mode(Mode::ReadOnly, Instant::now());
         let asking = tokio::spawn({
             let supervisor = supervisor.clone();
             async move {

@@ -9,10 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use duet_protocol::{
-    guest::Guest,
-    wire::{GuestChange, RelayMessage},
-};
+use duet_protocol::guest::Guest;
 
 use super::{
     html, snapshot,
@@ -22,7 +19,7 @@ use crate::{
     AppState,
     client::Client,
     guest::{JoinError, Summary, authenticate},
-    mcp::leave_guest,
+    mcp::{admit, leave_guest},
     session::{SharedSession, lock},
 };
 
@@ -85,22 +82,11 @@ pub(crate) async fn events(
     };
     let (feed, joined) = {
         let mut guard = lock(&session);
-        let joined = guard.guests.join(CLIENT, role);
-        match &joined {
-            Ok((guest, _)) => {
-                guard.audit.joined(guest, client);
-                let _ = guard.notify(RelayMessage::GuestChanged {
-                    guest: guest.clone(),
-                    change: GuestChange::Joined,
-                });
-            },
-            Err(JoinError::Locked | JoinError::Full) => guard.audit.turned_away(client),
-            Err(JoinError::Token) => {},
-        }
+        let joined = admit(&mut guard, CLIENT, role, client);
         (guard.changes.feed(), joined)
     };
     let (guest, guest_token) = match joined {
-        Ok(joined) => joined,
+        Ok((guest, token, _)) => (guest, token),
         Err(JoinError::Locked) => return StatusCode::FORBIDDEN.into_response(),
         Err(JoinError::Full) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
         Err(JoinError::Token) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),

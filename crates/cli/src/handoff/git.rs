@@ -12,8 +12,9 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use duet_protocol::handoff::{
-    Base, Commit, GitState, MAX_COMMITS, MAX_PATCH_BYTES, MAX_WITHHELD, header_path,
+use duet_protocol::{
+    handoff::{Base, Commit, GitState, MAX_COMMITS, MAX_PATCH_BYTES, MAX_WITHHELD, header_path},
+    injection::untrusted_block,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -54,6 +55,18 @@ pub(crate) struct Ran {
 impl Ran {
     pub(crate) fn ok(&self) -> bool {
         self.code == Some(0)
+    }
+
+    /// Why `git <args>` failed. Git's message names the paths it worked
+    /// on, which in a handoff are the host's text, so it comes framed as
+    /// untrusted data: whoever reads it, the guest agent included, sees
+    /// where duet's words end.
+    pub(crate) fn failed(&self, args: &[&str]) -> anyhow::Error {
+        anyhow::anyhow!(
+            "`git {}` failed, saying:\n{}",
+            args.join(" "),
+            untrusted_block("handoff git error", &self.stderr)
+        )
     }
 
     /// Its output as one trimmed line, if it succeeded.
@@ -154,11 +167,12 @@ impl Git {
             .ok())
     }
 
-    /// Run a command that must succeed, saying what git said if not.
+    /// Run a command that must succeed, saying what git said, framed, if
+    /// not.
     pub(crate) async fn must(&self, args: &[&str], input: Option<&[u8]>) -> anyhow::Result<()> {
         let ran = self.run(args, input, MAX_LISTING).await?;
         if !ran.ok() {
-            bail!("`git {}` failed: {}", args.join(" "), ran.stderr);
+            return Err(ran.failed(args));
         }
         Ok(())
     }

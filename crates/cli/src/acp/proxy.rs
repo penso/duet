@@ -450,14 +450,34 @@ impl Target {
 }
 
 /// `/duet ...` typed in the client: the session and what follows `/duet`.
+/// Never from a prompt the client marks as another author's: Sheprd sends
+/// a guest's allowed prompt with its `<sheprd guest="..." ...>` note, then
+/// the guest's words, and those are not the person's command. The guest
+/// cannot remove or forge the note: the client writes it.
 fn duet_command(params: &Value) -> Option<(String, String)> {
     let prompt = serde_json::from_value::<PromptRequest>(params.clone()).ok()?;
+    if prompt.prompt.iter().any(names_a_guest) {
+        return None;
+    }
     let text = prompt_text(&prompt.prompt);
     let rest = text.trim().strip_prefix('/')?.strip_prefix(COMMAND)?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
     Some((prompt.session_id.0.to_string(), rest.trim().to_owned()))
+}
+
+/// Whether `block` is a client's context block whose opening tag names a
+/// guest as the author of the words beside it.
+fn names_a_guest(block: &ContentBlock) -> bool {
+    let ContentBlock::Text(text) = block else {
+        return false;
+    };
+    let text = text.text.trim_start();
+    text.starts_with('<')
+        && text
+            .split_once('>')
+            .is_some_and(|(tag, _)| tag.contains(" guest=\""))
 }
 
 /// The agent's command list with `/duet` added, so the client offers it.

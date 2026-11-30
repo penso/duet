@@ -358,7 +358,7 @@ mod tests {
         let guest = session
             .guests
             .join("codex", duet_protocol::guest::Role::Guest)
-            .map(|(guest, _)| guest);
+            .map(|(guest, ..)| guest);
         let guest = guest.unwrap_or_else(|_| unreachable!("a new session takes a guest"));
         (
             std::sync::Arc::new(std::sync::Mutex::new(session)),
@@ -423,7 +423,7 @@ mod tests {
             let other = guard
                 .guests
                 .join("claude", duet_protocol::guest::Role::Guest)
-                .map(|(other, _)| other);
+                .map(|(other, ..)| other);
             let other = other.unwrap_or_else(|_| unreachable!("room for a second guest"));
             drop(guard);
             assert!(!is_error(&post(&session, &other, "hey")));

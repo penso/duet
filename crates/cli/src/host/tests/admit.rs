@@ -24,7 +24,7 @@ async fn an_offer_for_one_guest_reaches_the_relay() -> anyhow::Result<()> {
         let open = from_host(&mut socket).await?;
         let opened = RelayMessage::Opened {
             session_id: "s".into(),
-            join_path: "/join/s/t".into(),
+            join_path: "/j/s/t".into(),
             review_path: None,
             host_path: None,
             recorded: false,
@@ -37,6 +37,7 @@ async fn an_offer_for_one_guest_reaches_the_relay() -> anyhow::Result<()> {
     let via = Via::Relay {
         url: relay,
         host_page: false,
+        owned: false,
     };
     let size = TermSize { cols: 40, rows: 5 };
     let _link = open(

@@ -135,8 +135,13 @@ fn inbox_status(in_tmux: bool, in_herdr: bool) -> String {
     let base = "an inbox: guests see what the agent posts, and their messages wait in \
                 share_inbox (no tmux, Herdr, or Sheprd chat found)";
     let hint = match (in_herdr, in_tmux) {
-        (true, _) => "; Herdr's pane variables are set, but `herdr pane current` failed",
-        (false, true) => "; TMUX_PANE is set, but tmux did not answer",
+        (true, _) => {
+            "; Herdr's pane variables are set, but `herdr pane current` failed or that pane \
+             does not show the agent"
+        },
+        (false, true) => {
+            "; TMUX_PANE is set, but tmux did not answer or that pane does not show the agent"
+        },
         (false, false) => "",
     };
     format!("{base}{hint}")

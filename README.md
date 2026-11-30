@@ -53,7 +53,8 @@ popular harness already speaks.
   or let an agent already running in tmux or Herdr share itself through
   `duet mcp`.
 - **Temporary by default.** Links expire (30 minutes unless you say
-  otherwise) and die with the session.
+  otherwise) and die with the session. Your machine keeps its own clock:
+  at the end the share stops sending, whatever the relay does.
 
 ## Quick start
 
@@ -146,8 +147,10 @@ share, and the page can revoke it.
 The page is served by the relay, so a relay you do not trust could answer
 there in your place. To keep every approval on your machine, turn it off
 with `--no-host-page` (for `duet share` and `duet mcp`), `DUET_NO_HOST_PAGE=1`,
-or `host_page = false` in `~/.config/duet/config.toml`. `--via sheprd`
-shares never have one.
+or `host_page = false` in `~/.config/duet/config.toml`. Your machine holds
+the relay to that: a relay that offers a host page (or a reviewer link)
+nobody asked for is refused, and nothing is shared through it. `--via
+sheprd` shares never have one.
 
 ### End-to-end encrypted, through Sheprd's relays
 
@@ -291,6 +294,14 @@ there; a browser opened on the reviewer link watches as a reviewer.
 Reviewer links need a duet relay; `--via sheprd`
 shares have none yet.
 
+Reviewers read your agent's conversation, so on a share with a reviewer
+link the guests' link must stay out of it, or a reviewer could join as a
+guest. When your agent shares itself (`duet mcp`), its reply names an
+owner-only file holding the guests' block instead of printing it, and the
+conversation guests and reviewers read shows `[guest link withheld]` where
+the agent repeats the link. A link the agent's terminal screen shows (a
+pane share) is not withheld: give guests their block yourself.
+
 ### Let an agent share its own session
 
 Register `duet mcp` in every harness installed (Claude Code, Codex, Gemini
@@ -412,7 +423,9 @@ duet handoff apply handoff.txt   # in a clean clone: makes branch handoff/<branc
 
 It checks each patch's checksum, refuses a dirty tree, starts from your
 commit (or your base, with your commits applied as one), and applies your
-uncommitted changes. Once taken, guests drop to read-only so you can
+uncommitted changes, unstaged, naming each file. It refuses uncommitted
+changes that touch files the clone does not track or land where it ignores
+files, since `git status` would not show them. Once taken, guests drop to read-only so you can
 follow along (`then: stop` ends the share instead).
 
 Every guest has a name (its MCP client's, or one it sets), shown on each
@@ -530,8 +543,8 @@ Each guest can have rights of its own, and you can bound what guests send:
 
 - `/duet guest-mode Alex auto 10` gives one guest a mode for ten minutes,
   then it goes back to the share's mode (`default` puts it back now; with
-  no guest, it sets the share's mode, which new guests get; lowering it
-  lowers every guest above it too). Granting a
+  no guest, it sets the share's mode, which new guests get; setting it to
+  the same or a lower mode lowers every guest above it too). Granting a
   guest's `request_mode` gives the mode to that guest only.
 - `/duet limits prompts 20 chars 4000 per-minute 6` sets the budgets every
   guest gets, each counted apart: prompts, prompt characters in all, and
@@ -703,7 +716,22 @@ duet exposes a live terminal, so it is built to fail closed:
 
 - **Your machine decides.** Every guest request is checked against your
   own mode on your machine. The relay's check only refuses early; a
-  malicious relay still cannot type into your session.
+  malicious relay can relay guest input, or make up its own, but nothing
+  reaches your session that your mode does not let through and you did not
+  see first. The one exception is the host page: the relay serves it, so a
+  relay you do not trust could answer there in your place (never for
+  bypass or a handoff). `--no-host-page` turns it off, and the host then
+  refuses a relay that offers one anyway.
+- **The default relay is your own.** With no relay chosen, duet uses one on
+  127.0.0.1:7878 that it starts itself, and shares only once that relay
+  proves it holds your owner key
+  (`~/.local/state/duet/owner/relay.key`, readable only by you). Another
+  account's process listening there first gets nothing, and the share
+  fails naming `--relay`. A relay you choose (`--relay`,
+  `DUET_RELAY`, config) is taken as chosen.
+- **Your machine keeps the time.** A share ends at its TTL by your
+  machine's clock, whatever the relay does, and a request still waiting
+  for your answer is withdrawn then.
 - **You see exactly what you approve.** Questions are shown whole, never
   shortened, with anything but printable ASCII escaped, and input too long
   to review is refused. Keys pressed in the first 0.6 s after a question

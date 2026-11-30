@@ -26,7 +26,7 @@ use duet_protocol::{
 
 use crate::{
     guests::who,
-    host::{Answer, printable},
+    host::{Answer, Ended, printable},
     sink::Sink,
     surface::{Asked, Request, Supervisor},
 };
@@ -193,6 +193,7 @@ pub(crate) async fn forward(
     sink: &Sink,
     supervisor: &Supervisor,
     asked: &Asked,
+    ended: &Ended,
 ) -> (Outcome, Delivery, Answer) {
     let refused = |outcome| (outcome, Delivery::Session, Answer::Deny);
     let Request::Input(input) = &asked.request else {
@@ -211,10 +212,12 @@ pub(crate) async fn forward(
             return refused(Outcome::NoSupervisor);
         },
     }
-    match supervisor.ask(asked).await {
-        Answer::Once => {},
-        Answer::Unavailable => return refused(Outcome::NoSupervisor),
-        answer => return (Outcome::Denied, Delivery::Session, answer),
+    // Withdrawn when the share ends, and never delivered after.
+    match ended.answer(supervisor.ask(asked)).await {
+        Some(Answer::Once) if !ended.is_over() => {},
+        None | Some(Answer::Once) => return refused(Outcome::Denied),
+        Some(Answer::Unavailable) => return refused(Outcome::NoSupervisor),
+        Some(answer) => return (Outcome::Denied, Delivery::Session, answer),
     }
     if sink.deliver(input, &asked.who).await.is_err() {
         return refused(Outcome::Failed);
@@ -334,14 +337,14 @@ mod tests {
         let sink = Sink::Inbox(inbox.clone());
 
         let nobody = Supervisor::default();
-        let (outcome, _, _) = forward(&sink, &nobody, &asked).await;
+        let (outcome, _, _) = forward(&sink, &nobody, &asked, &Ended::default()).await;
         assert_eq!(outcome, Outcome::NoSupervisor);
 
         let (surface, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
         let supervisor = Supervisor::new(vec![surface]);
         let task = tokio::spawn({
             let (sink, asked) = (sink.clone(), asked.clone());
-            async move { forward(&sink, &supervisor, &asked).await }
+            async move { forward(&sink, &supervisor, &asked, &Ended::default()).await }
         });
         let question = questions
             .recv()
@@ -395,7 +398,7 @@ mod tests {
         let supervisor = Supervisor::new(vec![surface]);
         let task = tokio::spawn({
             let asked = asked.clone();
-            async move { forward(&sink, &supervisor, &asked).await }
+            async move { forward(&sink, &supervisor, &asked, &Ended::default()).await }
         });
         let question = questions
             .recv()
@@ -551,7 +554,7 @@ mod tests {
         let sink = Sink::Inbox(inbox.clone());
         let task = tokio::spawn({
             let asked = asked.clone();
-            async move { forward(&sink, &supervisor, &asked).await }
+            async move { forward(&sink, &supervisor, &asked, &Ended::default()).await }
         });
         let Some(HostMessage::PageAsk { id, who, text }) = out.recv().await else {
             anyhow::bail!("not asked on the page");

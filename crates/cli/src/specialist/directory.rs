@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
@@ -271,7 +271,7 @@ impl Directory {
     }
 
     fn parse(text: &str) -> anyhow::Result<Self> {
-        let file: File = toml::from_str(text)?;
+        let file: File = toml::from_str(text).map_err(|error| parse_error(text, &error))?;
         let mut directory = Self::default();
         for entry in file.specialists {
             directory.add(entry.check()?)?;
@@ -288,6 +288,24 @@ impl Directory {
             toml::to_string(&file)?
         ))
     }
+}
+
+/// Where the file stops parsing, and nothing of its text: the parser shows
+/// the line it stopped on, which may hold a link, and its message can
+/// quote a value of the wrong type.
+fn parse_error(text: &str, error: &toml::de::Error) -> anyhow::Error {
+    let Some(before) = error.span().and_then(|span| text.get(..span.start)) else {
+        return anyhow!("not valid TOML (details withheld: the file holds links)");
+    };
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |last| last.chars().count())
+        + 1;
+    anyhow!(
+        "not valid TOML at line {line}, column {column} (details withheld: the file holds links)"
+    )
 }
 
 /// `$XDG_CONFIG_HOME/duet/specialists.toml`, else
@@ -419,6 +437,47 @@ mod tests {
         assert!(!loaded.remove("rust"));
         save_to(&path, &loaded)?;
         assert_eq!(load_from(&path)?.specialists.len(), 1);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_never_shows_its_links() -> anyhow::Result<()> {
+        let link = "https://duet.example/j/session/sekrit-token";
+        let head = "[[specialist]]\nname = \"remote\"\ndescription = \"Their reviewer\"\n";
+        let cases = [
+            // The parser stops on the line that holds the link.
+            (format!("{head}link = {link}\n"), 4),
+            (format!("{head}link = [\"{link}\"]\n"), 4),
+            (
+                format!("{head}link = \"https://duet.example/j/s/other\"\nlink = \"{link}\"\n"),
+                5,
+            ),
+            (
+                format!(
+                    "specialist = [{{ name = \"r\", description = \"d\", link = \"{link}\", \
+                     comand = [\"x\"] }}]\n"
+                ),
+                1,
+            ),
+            // The link under a key of another type: the parser's message
+            // quotes the string.
+            (format!("{head}timeout_secs = \"\"\"\n{link}\"\"\"\n"), 4),
+            (format!("{head}command = \"{link}\"\n"), 4),
+        ];
+        let dir = std::env::temp_dir().join(format!("duet-specialists-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("specialists.toml");
+        for (text, line) in cases {
+            std::fs::write(&path, &text)?;
+            let Err(error) = load_from(&path) else {
+                bail!("parsed: {text}");
+            };
+            for shown in [format!("{error:#}"), format!("{error:?}")] {
+                assert!(!shown.contains("sekrit"), "{shown}");
+                assert!(shown.contains(&format!("at line {line}, ")), "{shown}");
+            }
+        }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

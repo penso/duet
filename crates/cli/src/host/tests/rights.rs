@@ -5,6 +5,10 @@ use std::time::Instant;
 
 use super::*;
 
+mod lease;
+mod listed;
+mod withheld;
+
 /// A link whose relay is this test: every message the link sends it
 /// arrives on the receiver.
 async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<HostMessage>)> {
@@ -46,6 +50,8 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         recording: None,
         made_room: Vec::new(),
         close_by: None,
+        expires_at: tokio::time::Instant::now() + Duration::from_secs(24 * 60 * 60),
+        ended: watch::Sender::new(false),
         handoff: handoff::State::default(),
     };
     Ok((link, sent))
@@ -403,7 +409,7 @@ async fn a_recorded_share_records_refusals_by_rule() -> anyhow::Result<()> {
         serde_json::from_value(serde_json::json!({ "deny": ["git push"] }))?;
     link.rights
         .set_rules(crate::rights::Rules::compile(&spec).map_err(anyhow::Error::msg)?);
-    link.rights.set_share_mode(Mode::Auto);
+    link.rights.set_share_mode(Mode::Auto, Instant::now());
     let (surface, _asked, _notes, _live) = crate::surface::tests::live_channel();
     let (events_tx, events) = mpsc::channel(8);
     let run = tokio::spawn(link.run(

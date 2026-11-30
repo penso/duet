@@ -63,6 +63,8 @@ pub(crate) struct Overlay {
     /// Guests' notes skipped because too many waited, not yet told.
     skipped: usize,
     prefix: bool,
+    /// What stdin's reads left behind, to tell keys from terminal replies.
+    input: input::Input,
     /// The agent's screen as the host terminal shows it, to repaint the
     /// rows under the bar when it shrinks or goes away.
     screen: vt100::Parser,
@@ -81,6 +83,7 @@ impl Overlay {
             guests: VecDeque::new(),
             skipped: 0,
             prefix: false,
+            input: input::Input::default(),
             screen: parser(rows, cols),
             drawn: 0,
         }
@@ -303,10 +306,13 @@ impl Overlay {
     }
 
     pub(crate) fn key(&mut self, out: &mut impl Write, bytes: &[u8]) -> std::io::Result<KeyAction> {
+        // Only a read of its own, not the tail of a terminal reply, is a key.
+        let key = self.input.read(bytes, Instant::now());
         if !self.questions.is_empty() {
-            let armed = self
-                .shown_at
-                .is_some_and(|shown| shown.elapsed() >= ARM_AFTER);
+            let armed = key
+                && self
+                    .shown_at
+                    .is_some_and(|shown| shown.elapsed() >= ARM_AFTER);
             let answer = match bytes.first() {
                 Some(b'y' | b'Y') => Some(Answer::Once),
                 Some(b'n' | b'N') => Some(Answer::Deny),
@@ -415,8 +421,11 @@ impl Overlay {
         let (rows, cols) = self.size();
         let lines = self.lines(rows, cols);
         let height = u16::try_from(lines.len()).unwrap_or(rows);
-        // No autowrap while drawing, so a line can never spill onto the next.
-        out.write_all(b"\x1b7\x1b[?7l")?;
+        // No autowrap while drawing, so a line can never spill onto the next,
+        // and no origin mode, so the rows below are the screen's own whatever
+        // scroll region the agent set. `ESC 8` gives the agent its origin
+        // mode back with its cursor.
+        out.write_all(b"\x1b7\x1b[?6l\x1b[?7l")?;
         let screen_rows: Vec<String> = self.screen.screen().rows_formatted(0, cols).collect();
         for row in rows.saturating_sub(self.drawn)..rows.saturating_sub(height) {
             let original = screen_rows.get(usize::from(row)).map_or("", String::as_str);
@@ -486,6 +495,10 @@ fn parser(rows: u16, cols: u16) -> vt100::Parser {
     let nonzero = |n| std::num::NonZeroU16::new(n).unwrap_or(std::num::NonZeroU16::MIN);
     vt100::Parser::new(nonzero(rows), nonzero(cols), 0)
 }
+
+mod input;
+#[cfg(test)]
+mod terminal;
 
 #[cfg(test)]
 mod tests {

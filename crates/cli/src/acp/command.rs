@@ -1,7 +1,9 @@
 //! `/duet`, typed in the ACP client: the person's own controls for the
 //! share, answered by the proxy itself and never sent to the agent. Only
-//! the client sends `session/prompt`, so only the person can use it;
-//! guests' prompts reach the agent, never this.
+//! the client sends `session/prompt`, but a client may relay a guest's
+//! prompt there too (Sheprd, marking it with a note naming the guest): a
+//! prompt so marked is never a command (`proxy::duet_command`). Guests'
+//! prompts reach the agent, never this.
 
 use duet_protocol::Mode;
 use serde_json::json;

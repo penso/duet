@@ -27,6 +27,9 @@ pub(crate) struct Audit {
     /// Entries for the host, dropped when it falls behind: the sequence
     /// numbers show the gap.
     to_host: Option<mpsc::Sender<RelayMessage>>,
+    /// Places on `to_host` entries leave free, when they share it with
+    /// guests' requests.
+    keep_free: usize,
 }
 
 impl Audit {
@@ -36,6 +39,15 @@ impl Audit {
             started: Some(Instant::now()),
             to_host: Some(to_host),
             ..Self::default()
+        }
+    }
+
+    /// Leave the last `places` of the host's queue to the messages that
+    /// share it, so entries never crowd them out.
+    pub(crate) fn keeping_free(self, places: usize) -> Self {
+        Self {
+            keep_free: places,
+            ..self
         }
     }
 
@@ -99,7 +111,9 @@ impl Audit {
             from = %entry.from,
             event = ?entry.event,
         );
-        if let Some(to_host) = &self.to_host {
+        if let Some(to_host) = &self.to_host
+            && to_host.capacity() > self.keep_free
+        {
             let _ = to_host.try_send(RelayMessage::Audit { entry });
         }
     }

@@ -9,16 +9,15 @@
 use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 
 use duet_protocol::{
-    Action, Decision, Input, Mode,
+    Action, Decision, Mode,
     code::CodeResult,
     guest::{Guest, GuestStatus, Role},
     usage::GuestUsage,
-    visibility::{self, Gate},
     wire::{Delivery, GuestChange, HostMessage, Outcome, PageCommand, RelayMessage, TermSize},
 };
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -35,17 +34,25 @@ use crate::{
     room::Room,
     sink::Sink,
     surface::{Asked, Request, Supervisor, Surface},
-    usage::{self, Form, Ledger},
+    usage::Ledger,
 };
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) mod handoff;
 mod opening;
+mod owner;
 mod record;
+mod route;
+mod text;
 
 pub(crate) use opening::{Offer, open, probe, starts_on_demand};
 pub(crate) use record::Closer;
+pub(crate) use route::Ended;
+#[cfg(test)]
+pub(crate) use route::take_input;
+use route::{Route, finish, unless_kicked};
+pub(crate) use text::{REVIEW_LIMIT, describe, escaped, printable, what};
 
 /// How long guests stay in bypass mode once the supervisor picks it.
 pub(crate) const BYPASS_LEASE: Duration = Duration::from_secs(10 * 60);
@@ -111,9 +118,10 @@ pub(crate) enum Event {
     Resize(TermSize),
     CycleMode,
     SetMode(Mode),
-    /// A bypass lease ran out; go back to `restore` if still in bypass.
+    /// The share's bypass `lease` ran out: back to the mode before it,
+    /// unless that bypass already ended or was chosen again since.
     LeaseEnd {
-        restore: Mode,
+        lease: u64,
     },
     /// Give one guest, by id, a mode of its own for `lasting` (or until
     /// changed), or put it back on the share's with `None`. `who` names
@@ -184,8 +192,14 @@ pub(crate) enum Event {
 pub(crate) enum Via {
     /// A duet relay, which sees the session in plain text. With
     /// `host_page`, it also serves the person's private host page, and so
-    /// can answer guest requests in their place.
-    Relay { url: String, host_page: bool },
+    /// can answer guest requests in their place. With `owned`, it is the
+    /// default relay on this machine, started on demand: it must prove it
+    /// is this user's own before it is sent anything (`owner`).
+    Relay {
+        url: String,
+        host_page: bool,
+        owned: bool,
+    },
     /// Sheprd's relays, end to end encrypted: these endpoints, or Sheprd's
     /// own list when there are none.
     Sheprd(Vec<String>),
@@ -210,8 +224,9 @@ pub(crate) struct Link {
     pub(crate) room: Room,
     /// The share's mode and each guest's own rights, budgets, and rules.
     pub(crate) rights: Rights,
-    /// Guest list requests, answered by the relay in order.
-    lists: VecDeque<oneshot::Sender<Vec<GuestStatus>>>,
+    /// Guest list requests, answered by the relay in order, each with the
+    /// ids counted when it was asked.
+    lists: VecDeque<(oneshot::Sender<Vec<GuestStatus>>, Vec<String>)>,
     kicked: Kicked,
     handoff: handoff::State,
     /// Whether and what guests may read of the repository.
@@ -224,6 +239,11 @@ pub(crate) struct Link {
     /// When the link must stop sending and finish, once its share ends:
     /// see [`Link::closer`].
     close_by: Option<oneshot::Receiver<Instant>>,
+    /// When the share's TTL runs out by this machine's clock: the link
+    /// ends then, whatever the relay does.
+    expires_at: Instant,
+    /// Set once the share is over, for the tasks it spawned ([`Ended`]).
+    ended: watch::Sender<bool>,
     /// Whether the agent was done with its turn, as its source last said.
     idle: Option<bool>,
     /// Who also hears about guests joining and their notes, whole: a
@@ -239,52 +259,6 @@ pub(crate) enum Watched {
     /// A guest's `send_message` (the guest's id, when the relay names it),
     /// whole and not yet made safe to print.
     Note(Option<String>, String),
-}
-
-/// What a guest request handled in its own task needs from the link.
-#[derive(Clone)]
-struct Route {
-    sink: Sink,
-    events: mpsc::Sender<Event>,
-    supervisor: Supervisor,
-    kicked: Kicked,
-    ledger: Ledger,
-}
-
-impl Route {
-    /// Handle a guest's input in its own task. The sink is bound to where
-    /// the input can go as it arrives (`Sink::for_request`), and the task
-    /// runs inside that binding's scope (`Sink::scoped`), so a surface
-    /// asked about it knows it too (`duet acp`'s client dialog).
-    fn spawn(self, request_id: u64, decision: Decision, guest: Option<Guest>, input: Input) {
-        let sink = self.sink.for_request();
-        let route = Self {
-            sink: sink.clone(),
-            ..self
-        };
-        tokio::spawn(sink.scoped(route.run(request_id, decision, guest, input)));
-    }
-}
-
-/// A guest's input taken as the host takes it from the relay, through
-/// [`Route::spawn`]: what it reports comes on `events`.
-#[cfg(test)]
-pub(crate) fn take_input(
-    sink: Sink,
-    supervisor: Supervisor,
-    events: mpsc::Sender<Event>,
-    decision: Decision,
-    guest: Option<Guest>,
-    input: Input,
-) {
-    let route = Route {
-        sink,
-        events,
-        supervisor,
-        kicked: Kicked::default(),
-        ledger: Ledger::new(duet_protocol::usage::Cap::default()),
-    };
-    route.spawn(1, decision, guest, input);
 }
 
 impl Link {
@@ -319,16 +293,31 @@ impl Link {
     ) -> anyhow::Result<()> {
         self.tell_made_room(&supervisor);
         let close_by = self.close_by.take();
+        let expires_at = self.expires_at;
         // Past the deadline, stop at once, mid-send included: an agent's
-        // last burst can keep a throttled relay busy far longer.
+        // last burst can keep a throttled relay busy far longer. Past the
+        // share's TTL too, by this machine's clock: a relay that keeps the
+        // socket open gets nothing more.
+        let mut expired = false;
         let served = tokio::select! {
             biased;
             () = record::deadline(close_by) => None,
+            () = tokio::time::sleep_until(expires_at) => {
+                expired = true;
+                Some(Ok(()))
+            },
             served = self.serve(&mut events, &events_tx, &sink, &supervisor, &ledger) => Some(served),
         };
+        // Requests still waiting on the person are withdrawn, and a yes
+        // given since delivers nothing.
+        let _ = self.ended.send(true);
+        if expired {
+            self.note(EXPIRED, &supervisor).await;
+        }
         // However the share ended, the recording keeps its tail.
         self.finish_recording(served.as_ref(), &supervisor).await;
-        self.conn.close().await;
+        // A relay that stopped reading cannot hold the link open.
+        let _ = tokio::time::timeout(CLOSE_WITHIN, self.conn.close()).await;
         served.unwrap_or(Ok(()))
     }
 
@@ -340,6 +329,11 @@ impl Link {
         supervisor: &Supervisor,
         ledger: &Ledger,
     ) -> anyhow::Result<()> {
+        // A share that starts in bypass ends it like any other.
+        if let Some((lease, until)) = self.rights.share_lease() {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            arm_lease(lease, left, events_tx);
+        }
         let mut usage = ledger.subscribe();
         // What changed before this link subscribed is told now, not at the
         // next change.
@@ -373,20 +367,33 @@ impl Link {
         Ok(())
     }
 
-    async fn set_mode(&mut self, mode: Mode, supervisor: &Supervisor) -> anyhow::Result<()> {
-        let lowered = mode < self.rights.share_mode();
-        self.rights.set_share_mode(mode);
+    /// Change the share's mode: every change, from any surface, the
+    /// host's agent, or a handoff, goes through here, so bypass is always
+    /// time-boxed and the same or a lower mode always takes back guests'
+    /// own higher modes (`Rights::set_share_mode`).
+    async fn set_mode(
+        &mut self,
+        mode: Mode,
+        events_tx: &mpsc::Sender<Event>,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        let change = self.rights.set_share_mode(mode, std::time::Instant::now());
         self.conn.send(&HostMessage::SetMode { mode }).await?;
-        self.note(format!("guests are now in mode {mode}"), supervisor)
-            .await;
-        // Lowering the share's mode lowers every guest above it too.
-        if lowered {
-            for guest in self.rights.cap(mode) {
-                self.conn
-                    .send(&HostMessage::GuestMode { guest, mode: None })
-                    .await?;
-            }
+        for guest in change.taken_back {
+            self.conn
+                .send(&HostMessage::GuestMode { guest, mode: None })
+                .await?;
         }
+        let mut note = format!("guests are now in mode {mode}");
+        if let Some((lease, restore)) = change.lease {
+            let minutes = BYPASS_LEASE.as_secs().div_ceil(60);
+            note.push_str(&format!(" for {minutes} min, then {restore}"));
+            arm_lease(lease, BYPASS_LEASE, events_tx);
+        }
+        if change.others_keep_theirs {
+            note.push_str(", but for guests with a mode of their own");
+        }
+        self.note(note, supervisor).await;
         Ok(())
     }
 
@@ -404,6 +411,12 @@ impl Link {
                 self.conn.output(bytes).await?;
             },
             Event::Conversation { text, idle } => {
+                // Reviewers read the conversation too: the guests' link
+                // there would let them join as guests.
+                let text = match self.review_link {
+                    Some(_) => withhold_link(text, &self.join_link),
+                    None => text,
+                };
                 self.handoff.conversation.clone_from(&text);
                 self.record(Entry::Conversation(&text), supervisor).await;
                 self.conn.send(&HostMessage::Conversation { text }).await?;
@@ -419,9 +432,10 @@ impl Link {
                 self.record(Entry::Event(&forwarding), supervisor).await;
                 let (sink, supervisor) = (sink.clone(), supervisor.clone());
                 let events_tx = events_tx.clone();
+                let ended = Ended::of(&self.ended);
                 tokio::spawn(async move {
                     let (outcome, delivery, answer) =
-                        reviews::forward(&sink, &supervisor, &asked).await;
+                        reviews::forward(&sink, &supervisor, &asked, &ended).await;
                     let _ = reply.send((outcome, delivery));
                     let forwarded = events::forwarded(outcome);
                     let _ = events_tx.send(Event::Recorded(forwarded)).await;
@@ -437,23 +451,12 @@ impl Link {
             },
             Event::CycleMode => {
                 let next = self.rights.share_mode().next();
-                self.set_mode(next, supervisor).await?;
+                self.set_mode(next, events_tx, supervisor).await?;
             },
-            Event::SetMode(mode) => {
-                let current = self.rights.share_mode();
-                if mode == Mode::Bypass && current != Mode::Bypass {
-                    let restore = current;
-                    let events_tx = events_tx.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(BYPASS_LEASE).await;
-                        let _ = events_tx.send(Event::LeaseEnd { restore }).await;
-                    });
-                }
-                self.set_mode(mode, supervisor).await?;
-            },
-            Event::LeaseEnd { restore } => {
-                if self.rights.share_mode() == Mode::Bypass {
-                    self.set_mode(restore, supervisor).await?;
+            Event::SetMode(mode) => self.set_mode(mode, events_tx, supervisor).await?,
+            Event::LeaseEnd { lease } => {
+                if let Some(restore) = self.rights.lease_end(lease) {
+                    self.set_mode(restore, events_tx, supervisor).await?;
                 }
             },
             Event::GuestMode {
@@ -489,7 +492,7 @@ impl Link {
                     .await?;
             },
             Event::ListGuests(reply) => {
-                self.lists.push_back(reply);
+                self.lists.push_back((reply, self.rights.counted()));
                 self.conn.send(&HostMessage::ListGuests).await?;
             },
             Event::Kick(guest) => {
@@ -595,6 +598,7 @@ impl Link {
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
                     ledger: ledger.clone(),
+                    ended: Ended::of(&self.ended),
                 };
                 route.spawn(request_id, decision, guest, input);
             },
@@ -628,8 +632,13 @@ impl Link {
                 });
                 let events_tx = events_tx.clone();
                 let kicked = self.kicked.clone();
+                let ended = Ended::of(&self.ended);
                 tokio::spawn(async move {
-                    match unless_kicked(answer.await, &kicked, guest.as_ref()) {
+                    // Withdrawn when the share ends: it grants nothing then.
+                    let Some(answer) = ended.answer(answer).await else {
+                        return;
+                    };
+                    match unless_kicked(answer, &kicked, guest.as_ref()) {
                         Answer::Once => {
                             // A yes gives the mode to the guest who asked,
                             // not to every guest; bypass is time-boxed.
@@ -704,7 +713,17 @@ impl Link {
                     .await;
             },
             RelayMessage::Guests { guests } => {
-                if let Some(reply) = self.lists.pop_front() {
+                if let Some((reply, counted)) = self.lists.pop_front() {
+                    // A guest counted when the list was asked and missing
+                    // from it left, though its leave was never heard (a
+                    // full queue): its count goes, as on a leave.
+                    let listed: std::collections::HashSet<&str> = guests
+                        .iter()
+                        .map(|status| status.guest.id.as_str())
+                        .collect();
+                    for id in counted.iter().filter(|id| !listed.contains(id.as_str())) {
+                        self.rights.forget(id);
+                    }
                     let _ = reply.send(guests);
                 }
             },
@@ -744,10 +763,17 @@ impl Link {
                 };
                 let (code, kicked) = (self.code.clone(), self.kicked.clone());
                 let (supervisor, events_tx) = (supervisor.clone(), events_tx.clone());
+                let ended = Ended::of(&self.ended);
                 tokio::spawn(async move {
                     let _admitted = admitted;
                     let summary = call.clone();
-                    let served = code.serve(&guest, call, &supervisor, &kicked).await;
+                    // A read still waiting on the person when the share
+                    // ends is withdrawn: nobody is left to answer.
+                    let served = tokio::select! {
+                        biased;
+                        () = ended.over() => return,
+                        served = code.serve(&guest, call, &supervisor, &kicked) => served,
+                    };
                     let result = served.result;
                     // Recorded like the audit log: the path, never the code.
                     let who = guests::who(Some(&guest));
@@ -839,6 +865,44 @@ fn turn_ended(before: Option<bool>, now: Option<bool>) -> bool {
     before == Some(false) && now == Some(true)
 }
 
+/// What the person is told when the share's TTL runs out.
+pub(crate) const EXPIRED: &str = "the share expired; guests can no longer join";
+
+/// How long closing the connection may take once the share ended.
+const CLOSE_WITHIN: Duration = Duration::from_secs(5);
+
+/// End the share's bypass `lease` after `left`.
+fn arm_lease(lease: u64, left: Duration, events_tx: &mpsc::Sender<Event>) {
+    let events_tx = events_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(left).await;
+        let _ = events_tx.send(Event::LeaseEnd { lease }).await;
+    });
+}
+
+/// What stands in for the guests' join link in a conversation reviewers
+/// read.
+const WITHHELD: &str = "[guest link withheld]";
+
+/// `text` without `join_link`, or its token wherever it shows alone
+/// (wrapped, or quoted apart from the rest of the link).
+fn withhold_link(text: String, join_link: &str) -> String {
+    let mut text = text;
+    if !join_link.is_empty() && text.contains(join_link) {
+        text = text.replace(join_link, WITHHELD);
+    }
+    let token = join_link
+        .rsplit('/')
+        .next()
+        .filter(|token| token.len() >= 16);
+    if let Some(token) = token
+        && text.contains(token)
+    {
+        text = text.replace(token, WITHHELD);
+    }
+    text
+}
+
 /// What a guest joined as; a relay that predates roles has only guests.
 fn role_of(guest: Option<&Guest>) -> Role {
     guest.map_or(Role::Guest, |guest| guest.role)
@@ -854,203 +918,6 @@ async fn page_out(page: &mut Option<(Page, mpsc::Receiver<HostMessage>)>) -> Opt
         Some((_, out)) => out.recv().await,
         None => std::future::pending().await,
     }
-}
-
-/// A yes to a guest kicked while the question waited becomes a no: the
-/// mode applies to every guest, so a kicked guest's request must not
-/// raise it.
-fn unless_kicked(answer: Answer, kicked: &Kicked, guest: Option<&Guest>) -> Answer {
-    if answer == Answer::Once && kicked.contains(guest) {
-        Answer::Deny
-    } else {
-        answer
-    }
-}
-
-async fn finish(request_id: u64, answer: Answer, events_tx: &mpsc::Sender<Event>) {
-    let outcome = match answer {
-        Answer::Unavailable => Outcome::NoSupervisor,
-        _ => Outcome::Denied,
-    };
-    let _ = events_tx
-        .send(Event::Done {
-            request_id,
-            outcome,
-            delivery: Delivery::Session,
-        })
-        .await;
-    if answer == Answer::Revoke {
-        let _ = events_tx.send(Event::Stop).await;
-    }
-}
-
-impl Route {
-    /// Decide where a guest's input goes, show it or wait for whoever
-    /// approves it, and deliver it. `decision` is the host's, already not
-    /// `Deny`.
-    async fn run(self, request_id: u64, decision: Decision, guest: Option<Guest>, input: Input) {
-        // Past its cap, nobody is asked: the guest is refused.
-        if let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger) {
-            return self.refuse_for_cap(request_id, guest, usage, note).await;
-        }
-        // A Sheprd chat asks the person itself, on desktop and phone, for
-        // every guest prompt: its approval stands in for duet's supervisor.
-        // An older chat answers `unsupported`, and duet's own approval runs.
-        let asked = Asked {
-            who: guests::who(guest.as_ref()),
-            request: Request::Input(input.clone()),
-        };
-        if let (Sink::Sheprd(chat), Input::Prompt { text }) = (&self.sink, &input)
-            && chat.takes_guests()
-        {
-            // Sheprd's dialog is its own, so a flagged prompt is marked in
-            // a note beside it.
-            if let Some(warning) = asked.warning() {
-                let who = &asked.who;
-                self.supervisor.note(format!(
-                    "WARNING {warning}: {who} sent Sheprd a prompt to approve"
-                ));
-            }
-            // Checked and recorded at once, as below; the chat names the
-            // guest on the turn, which counts it as seen.
-            if let Err((usage, note)) = self.ledger.admit(guest.as_ref(), &input, Form::Named, text)
-            {
-                return self.refuse_for_cap(request_id, guest, usage, note).await;
-            }
-            let outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await;
-            if outcome != Some(Outcome::Done) {
-                self.ledger.withdraw(guest.as_ref(), &input, text);
-            }
-            if let Some(outcome) = outcome {
-                return self.done(request_id, outcome).await;
-            }
-        }
-        // The person must see exactly what reaches the agent: never a
-        // shortened version, so input too long to show whole is refused.
-        let Some(delivering) = asked.delivering() else {
-            return self.done(request_id, Outcome::TooLong).await;
-        };
-        // Bound to where it can still go (an ACP session the person has
-        // since left cannot take it): never asked or shown about at all.
-        if !self.sink.current() {
-            return self.done(request_id, Outcome::Failed).await;
-        }
-        let mut ask = match visibility::gate(decision, self.supervisor.reach()) {
-            Gate::NotAllowed => return self.done(request_id, Outcome::NotAllowed).await,
-            Gate::NoSurface => return self.done(request_id, Outcome::NoSupervisor).await,
-            Gate::Ask => true,
-            Gate::Show => false,
-        };
-        if !ask {
-            if self.kicked.contains(guest.as_ref()) {
-                return self.done(request_id, Outcome::Denied).await;
-            }
-            // Shown right before delivery, and only a surface's own word
-            // that it showed it whole counts. Otherwise ask; with nothing
-            // to ask either, nobody saw it, so it is refused.
-            if !self.supervisor.show(&delivering).await {
-                if !self.supervisor.reach().asks {
-                    return self.done(request_id, Outcome::NoSupervisor).await;
-                }
-                ask = true;
-            }
-        }
-        if ask {
-            let answer = self.supervisor.ask(&asked).await;
-            if answer != Answer::Once {
-                return finish(request_id, answer, &self.events).await;
-            }
-        }
-        if self.kicked.contains(guest.as_ref()) {
-            return self.done(request_id, Outcome::Denied).await;
-        }
-        // Checked again now, the approval may have taken a while, and
-        // recorded in the same step, as the words the agent will read, so
-        // prompts sent at once cannot all pass the cap before one is
-        // counted.
-        let written = self.sink.written(&input, &asked.who);
-        if let Err((usage, note)) =
-            self.ledger
-                .admit(guest.as_ref(), &input, self.sink.form(), &written)
-        {
-            return self.refuse_for_cap(request_id, guest, usage, note).await;
-        }
-        if let Err(error) = self.sink.deliver(&input, &asked.who).await {
-            self.ledger.withdraw(guest.as_ref(), &input, &written);
-            // Every surface's record says so, not just the guest's answer.
-            let why = printable(&format!("{error:#}"), 200);
-            self.supervisor
-                .note(format!("not delivered for {}: {why}", asked.who));
-            return self.done(request_id, Outcome::Failed).await;
-        }
-        self.answer(request_id, Outcome::Done, self.sink.delivery())
-            .await;
-    }
-
-    async fn done(&self, request_id: u64, outcome: Outcome) {
-        self.answer(request_id, outcome, Delivery::Session).await;
-    }
-
-    async fn answer(&self, request_id: u64, outcome: Outcome, delivery: Delivery) {
-        let _ = self
-            .events
-            .send(Event::Done {
-                request_id,
-                outcome,
-                delivery,
-            })
-            .await;
-    }
-}
-
-/// Longest description the supervisor is asked to review, in characters.
-/// It wraps over a few rows of the approval bar.
-pub(crate) const REVIEW_LIMIT: usize = 300;
-
-/// A terminal-safe description of guest input, complete or not at all:
-/// input too long to show in full is never described in part.
-pub(crate) fn describe(who: &str, input: &Input) -> Option<String> {
-    let question = format!("{who} wants to {}", what(input));
-    (question.len() <= REVIEW_LIMIT).then_some(question)
-}
-
-/// What guest input does, safe to print and whole: `send prompt "hi"`.
-pub(crate) fn what(input: &Input) -> String {
-    match input {
-        Input::Prompt { text } => format!("send prompt \"{}\"", escaped(text)),
-        Input::Interrupt => "interrupt the agent (Escape)".into(),
-        Input::Keys { keys } => {
-            let keys: Vec<String> = keys.iter().map(ToString::to_string).collect();
-            format!("press keys {}", escaped(&keys.join(" ")))
-        },
-    }
-}
-
-/// Guest-controlled text made safe to print in the host's terminal, cut
-/// to `max_chars` with a mark. For notes only: questions use [`escaped`]
-/// whole, after [`describe`] checked their length.
-pub(crate) fn printable(text: &str, max_chars: usize) -> String {
-    let mut out: String = escaped(text).chars().take(max_chars).collect();
-    if out.len() < escaped(text).len() {
-        out.push('…');
-    }
-    out
-}
-
-/// Only printable ASCII is shown as is; every other character is escaped
-/// (`\n`, `\u{202e}`). So what the supervisor reads is exactly what the
-/// guest sent, one column per character: no invisible, combining, wide,
-/// or text-direction character can hide or reorder anything.
-pub(crate) fn escaped(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        match c {
-            ' '..='~' => out.push(c),
-            '\n' | '\r' | '\t' => out.extend(c.escape_default()),
-            _ => out.extend(c.escape_unicode()),
-        }
-    }
-    out
 }
 
 mod costs;

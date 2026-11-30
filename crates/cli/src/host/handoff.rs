@@ -88,16 +88,10 @@ impl Link {
         self.note(took, supervisor).await;
         match self.handoff.after.take() {
             Some(Then::ReadOnly) => {
-                if self.rights.share_mode() != Mode::ReadOnly {
-                    self.set_mode(Mode::ReadOnly, supervisor).await?;
-                }
                 // Every guest, those with a mode of their own too (#23),
-                // even when the share's was read-only already.
-                for guest in self.rights.cap(Mode::ReadOnly) {
-                    self.conn
-                        .send(&HostMessage::GuestMode { guest, mode: None })
-                        .await?;
-                }
+                // even when the share's was read-only already: the same
+                // mode takes guests' own modes back too.
+                self.set_mode(Mode::ReadOnly, events_tx, supervisor).await?;
             },
             Some(Then::Stop) => {
                 let _ = events_tx.try_send(Event::Stop);

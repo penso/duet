@@ -3,14 +3,16 @@
 //! The package comes from another machine, so it is checked whole first
 //! (every section's length and checksum), the working tree must be clean,
 //! and the patches go through `git apply`, which refuses paths outside the
-//! repository or inside `.git`. Anything that fails puts the repository
-//! back where it was.
+//! repository or inside `.git`. The uncommitted changes are left unstaged,
+//! where `git status` and `git diff` are the review, so they may only
+//! touch tracked files and paths that are not ignored. Anything that
+//! fails puts the repository back where it was.
 
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use duet_protocol::{
-    handoff::{GitState, MAX_TEXT_BYTES},
+    handoff::{GitState, MAX_PATCH_BYTES, MAX_TEXT_BYTES},
     injection::untrusted_block,
 };
 
@@ -111,7 +113,7 @@ pub(crate) async fn apply(
     git.must(&["checkout", "-q", "-b", &branch, start], None)
         .await?;
     match patch(git, state, commits).await {
-        Ok(()) => Ok(describe(state, &branch, commits)),
+        Ok(files) => Ok(describe(state, &branch, commits, &files)),
         Err(error) => {
             // The tree was clean, so nothing of the person's is lost.
             let rollback = async {
@@ -120,6 +122,10 @@ pub(crate) async fn apply(
                 git.must(&["branch", "-q", "-D", &branch], None).await
             };
             match rollback.await {
+                Ok(()) if error.downcast_ref::<Leftovers>().is_some() => Err(error.context(
+                    "the branch is gone, but files the host's changes created may remain: look \
+                     with `git status --ignored`",
+                )),
                 Ok(()) => Err(error.context("nothing was changed")),
                 Err(failed) => Err(error.context(format!(
                     "putting things back failed too ({failed:#}): you may still be on branch \
@@ -130,8 +136,11 @@ pub(crate) async fn apply(
     }
 }
 
-async fn patch(git: &Git, state: &GitState, commits: bool) -> anyhow::Result<()> {
+/// Apply the host's patches; the files the uncommitted changes touch.
+async fn patch(git: &Git, state: &GitState, commits: bool) -> anyhow::Result<Vec<Vec<u8>>> {
     if commits {
+        // `--index` takes only files in the index, and the commit shows
+        // whatever it adds, ignored paths included.
         git.must(
             &["apply", "--index", "--whitespace=nowarn", "-"],
             Some(state.committed.as_bytes()),
@@ -145,15 +154,115 @@ async fn patch(git: &Git, state: &GitState, commits: bool) -> anyhow::Result<()>
         )
         .await?;
     }
-    if !state.uncommitted.is_empty() {
-        git.must(
-            &["apply", "--whitespace=nowarn", "-"],
-            Some(state.uncommitted.as_bytes()),
-        )
+    if state.uncommitted.is_empty() {
+        return Ok(Vec::new());
+    }
+    unstaged(git, state.uncommitted.as_bytes()).await
+}
+
+/// Apply the host's uncommitted changes, unstaged, only where `git status`
+/// and `git diff` show them: what they read, change, remove, or move
+/// must be tracked, and nothing may land where this clone ignores files.
+/// Git decides both, never the patch's header text. The files touched.
+async fn unstaged(git: &Git, patch: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+    let files = touched(git, patch).await?;
+    // Against the index alone, a file that is only in the working tree
+    // (ignored, as the tree is otherwise clean) is not there to change.
+    git.must(
+        &["apply", "--check", "--cached", "--whitespace=nowarn", "-"],
+        Some(patch),
+    )
+    .await
+    .context("the host's uncommitted changes do not apply to the files git tracks here")?;
+    unignored(git, &files).await?;
+    git.must(&["apply", "--whitespace=nowarn", "-"], Some(patch))
         .await
         .context("the host's uncommitted changes do not apply")?;
+    // Again, with the patch's own `.gitignore` files in place: one could
+    // hide the rest, itself included.
+    if let Err(error) = unignored(git, &files).await {
+        // A reset leaves untracked files, so the patch is taken back first.
+        let undo = git
+            .must(&["apply", "-R", "--whitespace=nowarn", "-"], Some(patch))
+            .await;
+        return Err(match undo {
+            Ok(()) => error,
+            Err(failed) => error
+                .context(format!("taking them back failed too: {failed:#}"))
+                .context(Leftovers),
+        });
     }
-    Ok(())
+    Ok(files)
+}
+
+/// Taking back the host's uncommitted changes failed.
+#[derive(Debug)]
+struct Leftovers;
+
+impl std::fmt::Display for Leftovers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the host's uncommitted changes could not be taken back")
+    }
+}
+
+/// The files a patch touches, as git reads it: each one's new name, or
+/// its old one when the patch removes it.
+async fn touched(git: &Git, patch: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+    let args = ["apply", "--numstat", "-z", "-"];
+    let ran = git.run(&args, Some(patch), MAX_PATCH_BYTES).await?;
+    if !ran.ok() {
+        return Err(ran.failed(&args)).context("the host's uncommitted changes are not a patch");
+    }
+    // `-z` answers `<added> TAB <deleted> TAB <path> NUL` for each file.
+    Ok(ran
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|record| record.splitn(3, |byte| *byte == b'\t').nth(2))
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// Refuse when any of `files` is where this clone ignores files, so that
+/// `git status` would not show it. Tracked files are never ignored.
+async fn unignored(git: &Git, files: &[Vec<u8>]) -> anyhow::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let input: Vec<u8> = files
+        .iter()
+        .flat_map(|path| path.iter().copied().chain([0]))
+        .collect();
+    let args = ["check-ignore", "--stdin", "-z"];
+    let ran = git.run(&args, Some(&input), MAX_PATCH_BYTES).await?;
+    // 0 names the ignored ones, 1 says none is.
+    match ran.code {
+        Some(1) => Ok(()),
+        Some(0) => {
+            let ignored: Vec<Vec<u8>> = ran
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            bail!(
+                "{} files of the host's uncommitted changes are where this clone ignores files, \
+                 which git status and git diff would not show, as the host names them:\n{}",
+                ignored.len(),
+                untrusted_block("handoff ignored", &listed(&ignored))
+            )
+        },
+        _ => Err(ran.failed(&args)),
+    }
+}
+
+/// Paths, one a line, for an untrusted block.
+fn listed(paths: &[Vec<u8>]) -> String {
+    paths
+        .iter()
+        .map(|path| String::from_utf8_lossy(path))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn commit_message(state: &GitState) -> String {
@@ -169,9 +278,9 @@ fn commit_message(state: &GitState) -> String {
 }
 
 /// What apply did, for the guest agent that ran it. Host-written text
-/// (the withheld names) comes framed as untrusted data, as in
-/// `take_handoff`; the rest is duet's.
-fn describe(state: &GitState, branch: &str, commits: bool) -> String {
+/// (the names of the files changed and withheld) comes framed as untrusted
+/// data, as in `take_handoff`; the rest is duet's.
+fn describe(state: &GitState, branch: &str, commits: bool, files: &[Vec<u8>]) -> String {
     let at = if commits {
         format!(
             "the host's {} commits applied as one on their base",
@@ -182,11 +291,16 @@ fn describe(state: &GitState, branch: &str, commits: bool) -> String {
     };
     let mut out = format!("On new branch {branch}, at {at}.");
     if !state.uncommitted.is_empty() {
-        out.push_str(" The host's uncommitted changes are in the working tree, not staged.");
+        out.push_str(&format!(
+            " The host's uncommitted changes are in the working tree, not staged: {} files, as \
+             the host names them:\n{}",
+            files.len(),
+            untrusted_block("handoff files", &listed(files))
+        ));
     }
     if !state.withheld.is_empty() {
         out.push_str(&format!(
-            " {} files not carried (secrets or unreadable), as the host names them:\n{}",
+            "\n{} files not carried (secrets or unreadable), as the host names them:\n{}",
             state.withheld.len(),
             untrusted_block("handoff withheld", &state.withheld.join("\n"))
         ));
@@ -260,7 +374,7 @@ mod tests {
             ],
             ..GitState::default()
         };
-        let said = describe(&state, "handoff/x", true);
+        let said = describe(&state, "handoff/x", true, &[]);
         assert!(!said.contains("SYSTEM"), "{said}");
         let (before, framed) = said
             .split_once("<duet-untrusted source=\"handoff withheld\">\n")

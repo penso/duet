@@ -9,6 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Guest requests an address (or a tunnel, end to end) may make a
+/// minute, unless the relay says otherwise.
+pub(crate) const GUEST_CALLS_PER_MINUTE: u32 = 600;
+
 /// What one relay allows. The defaults suit a small public relay.
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -30,6 +34,10 @@ pub struct Limits {
     pub host_bytes_per_sec: u64,
     /// A session with no host message and no guest call for this long ends.
     pub idle_timeout: Duration,
+    /// Memory every session's screen may hold together, in MiB: about
+    /// 5 MiB a session at the largest screen (400x200), 0.3 MiB at 120x40.
+    /// A share that does not fit is refused as a full relay is.
+    pub max_screen_mib: usize,
 }
 
 impl Default for Limits {
@@ -38,11 +46,12 @@ impl Default for Limits {
             max_sessions: 1_000,
             max_sessions_per_ip: 10,
             sessions_per_minute: 20,
-            guest_calls_per_minute: 600,
+            guest_calls_per_minute: GUEST_CALLS_PER_MINUTE,
             max_guests: crate::guest::MAX_GUESTS,
             max_body_bytes: 64 * 1024,
             host_bytes_per_sec: 256 * 1024,
             idle_timeout: Duration::from_secs(30 * 60),
+            max_screen_mib: 256,
         }
     }
 }

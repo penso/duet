@@ -1,12 +1,15 @@
 //! Codex's transcript: `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl`.
 //!
-//! Codex does not say which rollout a process writes, so the session is
-//! the newest rollout of the last few days whose `session_meta` names this
-//! working directory.
+//! Codex does not say which rollout a process writes. The session is the
+//! rollout the Codex process that started `duet mcp` holds open; when its
+//! open files cannot be listed or hold none, the one rollout of this
+//! working directory written in the last minutes. Several candidates are
+//! never guessed between: the share falls back to the inbox.
 
 use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use serde_json::Value;
@@ -18,14 +21,22 @@ use crate::{
 };
 use duet_protocol::usage::Tokens;
 
-/// Day directories searched, newest first.
-const DAYS_SEARCHED: usize = 3;
+/// Day directories searched, newest first: a resumed session goes on
+/// writing to the rollout of the day it started.
+const DAYS_SEARCHED: usize = 366;
+
+/// How recently a rollout must have been written to be taken without the
+/// process's open files: the `share` call itself was just recorded.
+const RECENT: Duration = Duration::from_secs(10 * 60);
 
 /// Bytes of a rollout's first line read to learn its directory.
 const MAX_META_BYTES: u64 = 1 << 20;
 
 pub(crate) struct Codex {
     sessions: PathBuf,
+    /// The Codex process that started `duet mcp`, whose open rollout is its
+    /// session.
+    pid: Option<u32>,
     cwd: PathBuf,
     /// The last message pushed, so one reported twice shows once.
     last: Option<Item>,
@@ -40,12 +51,13 @@ pub(crate) struct Codex {
 }
 
 impl Codex {
-    pub(crate) fn new(cwd: PathBuf) -> Option<Self> {
+    pub(crate) fn new(pid: Option<u32>, cwd: PathBuf) -> Option<Self> {
         let home = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")))?;
         Some(Self {
             sessions: home.join("sessions"),
+            pid,
             cwd,
             last: None,
             located: false,
@@ -88,30 +100,105 @@ fn rollout_cwd(path: &Path) -> Option<PathBuf> {
     meta["payload"]["cwd"].as_str().map(PathBuf::from)
 }
 
-impl Format for Codex {
-    fn locate(&mut self) -> Option<PathBuf> {
-        if self.located {
-            return None;
-        }
+fn is_rollout(path: &Path) -> bool {
+    path.file_name()
+        .map(|name| name.to_string_lossy())
+        .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+}
+
+/// The one item of `items`, if there is exactly one.
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+/// The files process `pid` holds open, or `None` when they cannot be
+/// listed: `/proc` on Linux, `lsof` elsewhere.
+fn open_files(pid: u32) -> Option<Vec<PathBuf>> {
+    if cfg!(target_os = "linux") {
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        return Some(
+            fds.filter_map(Result::ok)
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .collect(),
+        );
+    }
+    let output = std::process::Command::new("lsof")
+        .args(["-w", "-n", "-P", "-a", "-d", "0-65535", "-F", "n", "-p"])
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix('n'))
+            .map(PathBuf::from)
+            .collect(),
+    )
+}
+
+impl Codex {
+    /// Rollouts of this machine's sessions directory the Codex process
+    /// holds open; `None` when its open files cannot be listed.
+    fn held(&self) -> Option<Vec<PathBuf>> {
+        let sessions = self.sessions.canonicalize().ok()?;
+        let open = open_files(self.pid?)?;
+        Some(
+            open.into_iter()
+                .filter(|path| is_rollout(path) && path.starts_with(&sessions))
+                .collect(),
+        )
+    }
+
+    /// The one rollout naming this directory written in the last
+    /// [`RECENT`], if exactly one is.
+    fn only_recent(&self) -> Option<PathBuf> {
+        let now = SystemTime::now();
         let days = children_desc(&self.sessions)
             .iter()
             .flat_map(|year| children_desc(year))
             .flat_map(|month| children_desc(&month))
             .take(DAYS_SEARCHED)
             .collect::<Vec<_>>();
-        let found = days
-            .iter()
-            .flat_map(|day| std::fs::read_dir(day).into_iter().flatten())
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("rollout-") && name.ends_with(".jsonl")
-            })
-            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
-            .filter(|(_, path)| rollout_cwd(path).is_some_and(|cwd| cwd == self.cwd))
-            .max_by_key(|(modified, _)| *modified)
-            .map(|(_, path)| path);
+        only(
+            days.iter()
+                .flat_map(|day| std::fs::read_dir(day).into_iter().flatten())
+                .filter_map(Result::ok)
+                .filter(|entry| is_rollout(&entry.path()))
+                .filter(|entry| {
+                    entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|modified| {
+                            now.duration_since(modified)
+                                .map_or(true, |age| age <= RECENT)
+                        })
+                })
+                .map(|entry| entry.path())
+                .filter(|path| rollout_cwd(path).is_some_and(|cwd| cwd == self.cwd)),
+        )
+    }
+}
+
+impl Format for Codex {
+    fn locate(&mut self) -> Option<PathBuf> {
+        if self.located {
+            return None;
+        }
+        let found = match self.held().as_deref() {
+            Some([one]) => Some(one.clone()),
+            // Several threads of one process: only one may name this
+            // directory.
+            Some(several @ [_, _, ..]) => only(
+                several
+                    .iter()
+                    .filter(|path| rollout_cwd(path).is_some_and(|cwd| cwd == self.cwd)),
+            )
+            .cloned(),
+            Some([]) | None => self.only_recent(),
+        };
         self.located = found.is_some();
         found
     }
@@ -243,6 +330,7 @@ mod tests {
     fn renders_a_codex_session() {
         let mut codex = Codex {
             sessions: PathBuf::from("/nonexistent"),
+            pid: None,
             cwd: PathBuf::from("/repo"),
             last: None,
             located: false,
@@ -284,6 +372,7 @@ mod tests {
         );
         let mut codex = Codex {
             sessions: PathBuf::from("/nonexistent"),
+            pid: None,
             cwd: PathBuf::from("/repo"),
             last: None,
             located: false,
@@ -307,29 +396,89 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finds_the_newest_rollout_of_this_directory() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("duet-codex-{}", std::process::id()));
-        let day = root.join("2026/11/27");
-        std::fs::create_dir_all(&day)?;
-        std::fs::create_dir_all(root.join("2026/11/20"))?;
-        let meta = |cwd: &str| {
-            format!(r#"{{"type":"session_meta","payload":{{"id":"x","cwd":"{cwd}"}}}}"#) + "\n"
-        };
-        std::fs::write(day.join("rollout-a.jsonl"), meta("/repo"))?;
-        std::fs::write(day.join("rollout-b.jsonl"), meta("/other"))?;
-        std::fs::write(day.join("notes.txt"), meta("/repo"))?;
-        let mut codex = Codex {
+    /// A sessions directory of its own, and a reader of `/repo` sessions
+    /// in it for Codex process `pid`.
+    fn sessions(name: &str, pid: Option<u32>) -> std::io::Result<(PathBuf, Codex)> {
+        let root = std::env::temp_dir().join(format!("duet-codex-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+        let codex = Codex {
             sessions: root.clone(),
+            pid,
             cwd: PathBuf::from("/repo"),
             last: None,
             located: false,
             spent: None,
             prompted: None,
         };
-        assert_eq!(codex.locate(), Some(day.join("rollout-a.jsonl")));
-        std::fs::write(day.join("rollout-c.jsonl"), meta("/repo"))?;
+        Ok((root, codex))
+    }
+
+    /// A rollout of `cwd` in `day`, last written `age` ago.
+    fn rollout(day: &Path, name: &str, cwd: &str, age: Duration) -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(day)?;
+        let path = day.join(name);
+        let meta = format!(r#"{{"type":"session_meta","payload":{{"id":"x","cwd":"{cwd}"}}}}"#);
+        std::fs::write(&path, meta + "\n")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(SystemTime::now() - age)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn finds_the_one_recent_rollout_of_this_directory() -> std::io::Result<()> {
+        let (root, mut codex) = sessions("recent", None)?;
+        let day = root.join("2026/11/27");
+        // A resumed session writes to the day it started, months ago.
+        let now = Duration::ZERO;
+        let caller = rollout(&root.join("2026/02/01"), "rollout-a.jsonl", "/repo", now)?;
+        rollout(&day, "rollout-b.jsonl", "/other", now)?;
+        let hour = Duration::from_secs(3_600);
+        rollout(&day, "rollout-old.jsonl", "/repo", hour)?;
+        rollout(&day, "notes.txt", "/repo", now)?;
+        assert_eq!(codex.locate(), Some(caller));
+        rollout(&day, "rollout-c.jsonl", "/repo", now)?;
         assert_eq!(codex.locate(), None, "a found rollout is kept");
+        std::fs::remove_dir_all(root)
+    }
+
+    /// Two sessions of one directory written lately: neither is guessed,
+    /// so another session is never shared in place of the caller's.
+    #[test]
+    fn two_recent_sessions_of_a_directory_are_not_guessed_between() -> std::io::Result<()> {
+        let (root, mut codex) = sessions("two", None)?;
+        let day = root.join("2026/11/27");
+        rollout(
+            &day,
+            "rollout-caller.jsonl",
+            "/repo",
+            Duration::from_secs(60),
+        )?;
+        rollout(&day, "rollout-other.jsonl", "/repo", Duration::ZERO)?;
+        assert_eq!(codex.locate(), None);
+        std::fs::remove_dir_all(root)
+    }
+
+    /// The rollout the Codex process holds open is its session, whatever
+    /// other session of the directory was written since.
+    #[test]
+    fn the_rollout_the_process_holds_open_is_its_session() -> std::io::Result<()> {
+        let (root, mut codex) = sessions("held", Some(std::process::id()))?;
+        let day = root.join("2026/11/27");
+        let caller = rollout(
+            &day,
+            "rollout-caller.jsonl",
+            "/repo",
+            Duration::from_secs(60),
+        )?;
+        rollout(&day, "rollout-other.jsonl", "/repo", Duration::ZERO)?;
+        let held = std::fs::File::open(&caller)?;
+        let found = codex.locate();
+        drop(held);
+        assert_eq!(found, Some(caller));
         std::fs::remove_dir_all(root)
     }
 }
@@ -339,12 +488,14 @@ mod live {
     use super::*;
     use crate::transcript::replay;
 
-    /// Renders the newest Codex rollout of `DUET_CODEX_DIR` on this machine.
+    /// Renders the one Codex rollout of `DUET_CODEX_DIR` on this machine
+    /// written in the last minutes.
     #[test]
     #[ignore = "needs Codex sessions on this machine"]
     fn renders_a_live_rollout() -> anyhow::Result<()> {
         let dir = std::env::var("DUET_CODEX_DIR")?;
-        let mut codex = Codex::new(PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
+        let mut codex =
+            Codex::new(None, PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
         let path = codex
             .locate()
             .ok_or_else(|| anyhow::anyhow!("no rollout"))?;
@@ -364,7 +515,8 @@ mod live {
         use crate::usage::{Ledger, Measures, Meter};
 
         let dir = std::env::var("DUET_CODEX_DIR")?;
-        let mut codex = Codex::new(PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
+        let mut codex =
+            Codex::new(None, PathBuf::from(dir)).ok_or_else(|| anyhow::anyhow!("no home"))?;
         let path = codex
             .locate()
             .ok_or_else(|| anyhow::anyhow!("no rollout"))?;

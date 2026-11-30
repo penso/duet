@@ -385,7 +385,13 @@ impl Surface for ChannelSurface {
             if !sent {
                 return Answer::Unavailable;
             }
-            answer.await.unwrap_or(Answer::Unavailable)
+            // Bounded like every other surface's, under the relay's two
+            // minutes: an old question is withdrawn rather than left
+            // first in line for a key meant for a newer one.
+            match tokio::time::timeout(crate::elicit::ANSWER_TIMEOUT, answer).await {
+                Ok(Ok(answer)) => answer,
+                _ => Answer::Unavailable,
+            }
         })
     }
 }
@@ -529,6 +535,26 @@ pub(crate) mod tests {
         };
         assert_eq!(long.line(), None, "too long to review is never cut");
         assert_eq!(long.message(), None);
+    }
+
+    /// A question on the bar or the approve pane waits as long as any
+    /// other surface's, then is withdrawn: never left first in line.
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_question_is_withdrawn_in_time() -> anyhow::Result<()> {
+        let (surface, mut asked, _notes, _live) = live_channel();
+        let question = Asked {
+            who: bob(),
+            request: Request::Mode(Mode::Ask),
+        };
+        let answer = surface.ask(&question);
+        let waiting = asked
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("not asked"))?;
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(300), answer).await;
+        assert_eq!(answer.ok(), Some(Answer::Unavailable), "still waiting");
+        assert!(waiting.reply.is_closed(), "the question was not withdrawn");
+        Ok(())
     }
 
     #[tokio::test]

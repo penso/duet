@@ -77,27 +77,37 @@ pub(crate) fn host_page(link: &str) -> String {
     )
 }
 
-/// The host page's lines in a fresh owner-only file, for `duet mcp`: its
-/// replies reach the agent, whose conversation or screen guests may read,
-/// so they name the file, never the link. Removed, with its private
-/// directory, when dropped.
-pub(crate) struct HostPageFile(std::path::PathBuf);
+/// Lines only the user may see, in a fresh owner-only file, for `duet
+/// mcp`: its replies reach the agent, whose conversation or screen guests
+/// (and reviewers) may read, so they name the file, never what is in it.
+/// Removed, with its private directory, when dropped.
+pub(crate) struct OwnerFile(std::path::PathBuf);
 
-impl HostPageFile {
-    pub(crate) fn save(link: &str) -> anyhow::Result<Self> {
+impl OwnerFile {
+    /// The private host page's lines.
+    pub(crate) fn host_page(link: &str) -> anyhow::Result<Self> {
+        Self::save("host-page.txt", &host_page(link))
+    }
+
+    /// The guests' paste block, on a share with reviewers: the guest link
+    /// would let a reviewer join as a guest.
+    pub(crate) fn guest_block(block: &str) -> anyhow::Result<Self> {
+        Self::save("guest-link.txt", block)
+    }
+
+    fn save(name: &str, text: &str) -> anyhow::Result<Self> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let socket = crate::approve::private_socket_path()?;
         let dir = socket
             .parent()
             .ok_or_else(|| anyhow::anyhow!("no private directory"))?;
-        let path = dir.join("host-page.txt");
-        let file = Self(path);
+        let file = Self(dir.join(name));
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&file.0)?;
-        out.write_all(host_page(link).as_bytes())?;
+        out.write_all(text.as_bytes())?;
         Ok(file)
     }
 
@@ -106,7 +116,7 @@ impl HostPageFile {
     }
 }
 
-impl Drop for HostPageFile {
+impl Drop for OwnerFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
         if let Some(dir) = self.0.parent() {
@@ -187,7 +197,7 @@ mod tests {
     #[test]
     fn the_saved_host_page_is_private_and_removed() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let file = HostPageFile::save("https://r/h/a/secret")?;
+        let file = OwnerFile::host_page("https://r/h/a/secret")?;
         let path = file.path().to_path_buf();
         let mode = std::fs::metadata(&path)?.permissions().mode();
         assert_eq!(mode & 0o777, 0o600);

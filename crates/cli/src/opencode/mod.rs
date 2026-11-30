@@ -5,7 +5,8 @@
 //! (and the MCP servers it starts) talk to. The service writes its URL and
 //! password to `<state>/opencode/service.json`; clients authenticate with
 //! HTTP basic auth as user `opencode`. The session is the one running now
-//! in this working directory, else the one updated last there.
+//! in this working directory, else the only one there; with several, none
+//! is guessed.
 //!
 //! [`FormSurface`] asks the person in that session's own dialog.
 
@@ -179,7 +180,7 @@ impl Opencode {
             .await
             .unwrap_or_default();
         pick_session(&sessions["data"], &active["data"], cwd)
-            .context("opencode has no session in this directory")
+            .context("opencode has no one session in this directory to share")
     }
 
     /// The session's last messages, newest first.
@@ -247,7 +248,9 @@ fn is_loopback(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// The running root session in `cwd`, else the one updated last there.
+/// The one running root session in `cwd`; with none running, the only
+/// root session there. Several are never guessed between (the service
+/// does not say which one called): the share falls back to the inbox.
 fn pick_session(sessions: &Value, active: &Value, cwd: &str) -> Option<String> {
     let candidates: Vec<&Value> = sessions
         .as_array()?
@@ -255,19 +258,19 @@ fn pick_session(sessions: &Value, active: &Value, cwd: &str) -> Option<String> {
         .filter(|session| session["location"]["directory"] == cwd)
         .filter(|session| session["parentID"].is_null())
         .collect();
-    let running = candidates.iter().find(|session| {
-        session["id"]
-            .as_str()
-            .is_some_and(|id| active.get(id).is_some())
-    });
-    running
-        .or_else(|| {
-            candidates
-                .iter()
-                .max_by_key(|session| session["time"]["updated"].as_f64().unwrap_or(0.0) as u64)
+    let running: Vec<&Value> = candidates
+        .iter()
+        .copied()
+        .filter(|session| {
+            session["id"]
+                .as_str()
+                .is_some_and(|id| active.get(id).is_some())
         })
-        .and_then(|session| session["id"].as_str())
-        .map(str::to_owned)
+        .collect();
+    let (([one], _) | ([], [one])) = (running.as_slice(), candidates.as_slice()) else {
+        return None;
+    };
+    one["id"].as_str().map(str::to_owned)
 }
 
 /// opencode messages, newest first, as conversation text.
@@ -484,11 +487,32 @@ mod tests {
             pick_session(&sessions, &active, "/repo").as_deref(),
             Some("ses_run")
         );
+        // None running: the directory has several, so none is guessed.
+        assert_eq!(pick_session(&sessions, &json!({}), "/repo"), None);
         assert_eq!(
-            pick_session(&sessions, &json!({}), "/repo").as_deref(),
-            Some("ses_new")
+            pick_session(&sessions, &json!({}), "/elsewhere").as_deref(),
+            Some("ses_far")
         );
         assert_eq!(pick_session(&sessions, &json!({}), "/nowhere"), None);
+        Ok(())
+    }
+
+    /// Two sessions of one directory running at once: the service does not
+    /// say which one called, so neither is shared, in either order.
+    #[test]
+    fn two_running_sessions_of_a_directory_are_not_guessed_between() -> serde_json::Result<()> {
+        let active: Value = serde_json::from_str(
+            r#"{"ses_caller":{"type":"running"},"ses_other":{"type":"busy"}}"#,
+        )?;
+        for listed in [
+            r#"[{"id":"ses_other","location":{"directory":"/repo"},"time":{"updated":9}},
+                {"id":"ses_caller","location":{"directory":"/repo"},"time":{"updated":1}}]"#,
+            r#"[{"id":"ses_caller","location":{"directory":"/repo"},"time":{"updated":1}},
+                {"id":"ses_other","location":{"directory":"/repo"},"time":{"updated":9}}]"#,
+        ] {
+            let sessions: Value = serde_json::from_str(listed)?;
+            assert_eq!(pick_session(&sessions, &active, "/repo"), None, "{listed}");
+        }
         Ok(())
     }
 

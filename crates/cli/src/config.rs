@@ -46,14 +46,23 @@ fn load(path: &Path) -> anyhow::Result<Config> {
 /// The relay to use: `chosen` (`--relay` or `DUET_RELAY`), then the config
 /// file's, then [`DEFAULT_RELAY`].
 pub(crate) fn relay(chosen: Option<String>) -> anyhow::Result<String> {
+    Ok(relay_choice(chosen)?.0)
+}
+
+/// [`relay`], and whether it is [`DEFAULT_RELAY`] because nothing chose
+/// one: that relay must prove it is this user's own (`host::owner`).
+pub(crate) fn relay_choice(chosen: Option<String>) -> anyhow::Result<(String, bool)> {
     if let Some(relay) = chosen {
-        return Ok(relay);
+        return Ok((relay, false));
     }
     let from_file = match path() {
         Some(path) => load(&path)?.relay,
         None => None,
     };
-    Ok(from_file.unwrap_or_else(|| DEFAULT_RELAY.to_owned()))
+    Ok(match from_file {
+        Some(relay) => (relay, false),
+        None => (DEFAULT_RELAY.to_owned(), true),
+    })
 }
 
 /// Whether relay shares get a private host page: yes unless the config

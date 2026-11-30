@@ -39,6 +39,7 @@ async fn a_recorded_share_opens_only_where_guests_are_told() -> anyhow::Result<(
             &Via::Relay {
                 url,
                 host_page: false,
+                owned: false,
             },
             Mode::ReadOnly,
             Duration::from_secs(60),
@@ -92,6 +93,7 @@ async fn only_a_share_that_opens_removes_old_recordings() -> anyhow::Result<()> 
                 &Via::Relay {
                     url,
                     host_page: false,
+                    owned: false,
                 },
                 Mode::ReadOnly,
                 Duration::from_secs(60),
@@ -209,6 +211,8 @@ async fn recording_link(conn: Conn, name: &str) -> anyhow::Result<(Link, PathBuf
         recording: Some(path.clone()),
         made_room: Vec::new(),
         close_by: None,
+        expires_at: Instant::now() + Duration::from_secs(24 * 60 * 60),
+        ended: watch::Sender::new(false),
         handoff: handoff::State::default(),
     };
     Ok((link, path))
@@ -358,6 +362,7 @@ async fn room_posts_and_the_hosts_room_actions_are_recorded() -> anyhow::Result<
     let via = Via::Relay {
         url: format!("http://{addr}"),
         host_page: false,
+        owned: false,
     };
     let dir = std::env::temp_dir().join(format!("duet-host-room-rec-{}", std::process::id()));
     let size = TermSize { cols: 40, rows: 5 };

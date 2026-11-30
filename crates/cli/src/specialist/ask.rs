@@ -340,9 +340,10 @@ fn offer() -> host::Offer {
 /// by nobody, and a page could post mode changes, kicks, and locks.
 fn without_host_page(via: &host::Via) -> host::Via {
     match via {
-        host::Via::Relay { url, .. } => host::Via::Relay {
+        host::Via::Relay { url, owned, .. } => host::Via::Relay {
             url: url.clone(),
             host_page: false,
+            owned: *owned,
         },
         other => other.clone(),
     }
@@ -569,10 +570,11 @@ mod tests {
         let via = host::Via::Relay {
             url: "https://r".into(),
             host_page: true,
+            owned: false,
         };
         assert!(matches!(
             without_host_page(&via),
-            host::Via::Relay { url, host_page: false } if url == "https://r"
+            host::Via::Relay { url, host_page: false, .. } if url == "https://r"
         ));
     }
 

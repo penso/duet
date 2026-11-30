@@ -577,7 +577,16 @@ async fn a_reviewer_posts_notes_the_host_sees() -> Result {
         .ok_or_else(|| format!("no reviewer block in {text}"))?;
     assert!(reviewer_block.contains("You are a reviewer"), "{text}");
     let review_link = join_link(reviewer_block).ok_or("no reviewer link")?;
-    assert_ne!(Some(&review_link), join_link(&text).as_ref());
+    // Reviewers read the reply: the guests' link is only in the file it names.
+    let file = text
+        .split("join link, is in ")
+        .nth(1)
+        .and_then(|r| r.split(": tell").next());
+    let guest_block = std::fs::read_to_string(file.ok_or("no guest file")?)?;
+    let guest_link = join_link(&guest_block).ok_or("no guest link in the file")?;
+    assert!(!text.contains(&guest_link), "{text}");
+    let (status, _) = host.call("share_status", json!({})).await?;
+    assert!(!status.contains(&guest_link), "{status}");
     // On an inbox share, each post ends a turn for a reviewer waiting on one.
     let reviewer = Guest::join(&review_link).await?;
     let waiting = tokio::spawn({

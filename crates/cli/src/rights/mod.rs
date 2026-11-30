@@ -19,6 +19,8 @@ use std::{
 };
 
 use budget::Usage;
+
+use crate::host::BYPASS_LEASE;
 pub(crate) use budget::{Budget, Over};
 use duet_protocol::{
     Input, Mode,
@@ -34,7 +36,8 @@ const ANONYMOUS: &str = "";
 /// Guests whose use a share counts apart, at most. Ids come from the
 /// relay, which is untrusted: past this, unknown ids share the anonymous
 /// count, so a flood of ids cannot grow memory or get fresh budgets.
-/// Guests that leave or are kicked are forgotten, and a relay holds 16.
+/// Guests that leave or are kicked are forgotten, and so are guests a
+/// guest list leaves out (`Rights::counted`); a relay holds 16.
 const MAX_COUNTED: usize = 64;
 
 /// A mode a guest has of its own.
@@ -47,9 +50,32 @@ struct Lease {
     id: u64,
 }
 
+/// The share's bypass, which ends by itself: back to `restore` at
+/// `until`. Its id tells its timer whether it is still the one it ends.
+#[derive(Clone, Copy, Debug)]
+struct ShareLease {
+    restore: Mode,
+    until: Instant,
+    id: u64,
+}
+
+/// What a change of the share's mode did (see [`Rights::set_share_mode`]).
+#[derive(Debug, Default)]
+pub(crate) struct ShareChange {
+    /// A bypass started, or started again: its id, for [`Rights::lease_end`],
+    /// and the mode it goes back to.
+    pub(crate) lease: Option<(u64, Mode)>,
+    /// Guests whose own, higher mode was taken back.
+    pub(crate) taken_back: Vec<String>,
+    /// Whether guests kept a mode of their own other than the new one.
+    pub(crate) others_keep_theirs: bool,
+}
+
 #[derive(Default)]
 struct State {
     share_mode: Option<Mode>,
+    /// Set while the share is in bypass, and only then.
+    share_lease: Option<ShareLease>,
     own: HashMap<String, Lease>,
     budget: Budget,
     usage: HashMap<String, Usage>,
@@ -68,6 +94,29 @@ fn key(guest: Option<&Guest>) -> &str {
 }
 
 impl State {
+    /// The share's mode at `now`: a bypass past its end is over, even
+    /// before its timer fires.
+    fn share_mode_at(&self, now: Instant) -> Mode {
+        match self.share_lease {
+            Some(lease) if now >= lease.until => lease.restore,
+            _ => self.share_mode.unwrap_or(Mode::ReadOnly),
+        }
+    }
+
+    /// Guests whose own mode is above `mode` go back to the share's.
+    fn cap(&mut self, mode: Mode) -> Vec<String> {
+        let above: Vec<String> = self
+            .own
+            .iter()
+            .filter(|(_, lease)| lease.mode > mode)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &above {
+            self.own.remove(id);
+        }
+        above
+    }
+
     /// What is left of one guest's budget, in words; empty with no limits.
     fn remaining(&self, id: &str, now: Instant) -> String {
         self.usage.get(id).map_or_else(
@@ -91,9 +140,11 @@ impl State {
 }
 
 impl Rights {
+    /// A share starting in `share_mode`; one that starts in bypass ends
+    /// it like any other, back to read-only.
     pub(crate) fn new(share_mode: Mode) -> Self {
         let rights = Self::default();
-        rights.set_share_mode(share_mode);
+        rights.set_share_mode(share_mode, Instant::now());
         rights
     }
 
@@ -108,8 +159,71 @@ impl Rights {
         self.lock().share_mode.unwrap_or(Mode::ReadOnly)
     }
 
-    pub(crate) fn set_share_mode(&self, mode: Mode) {
-        self.lock().share_mode = Some(mode);
+    /// The share's mode once a running bypass ends: what the share keeps
+    /// for good. Giving guests more than this is asked, even during a
+    /// bypass, or a change made then would outlast it.
+    pub(crate) fn lasting_share_mode(&self) -> Mode {
+        let state = self.lock();
+        state
+            .share_lease
+            .map_or(state.share_mode.unwrap_or(Mode::ReadOnly), |lease| {
+                lease.restore
+            })
+    }
+
+    /// Set the share's mode. Bypass is time-boxed whichever way it is
+    /// chosen: it ends [`BYPASS_LEASE`] from `now`, back to the mode
+    /// before it (choosing it again starts the time again), and any other
+    /// mode ends a running bypass. The same or a lower mode takes back
+    /// guests' own modes above it, so it always takes rights back from
+    /// everyone; a higher one leaves guests' own modes alone.
+    pub(crate) fn set_share_mode(&self, mode: Mode, now: Instant) -> ShareChange {
+        let mut state = self.lock();
+        let previous = state.share_mode.unwrap_or(Mode::ReadOnly);
+        let lease = if mode == Mode::Bypass {
+            let restore = match (previous, state.share_lease) {
+                (Mode::Bypass, Some(lease)) => lease.restore,
+                (Mode::Bypass, None) => Mode::ReadOnly,
+                (previous, _) => previous,
+            };
+            state.next_lease += 1;
+            let id = state.next_lease;
+            state.share_lease = Some(ShareLease {
+                restore,
+                until: now + BYPASS_LEASE,
+                id,
+            });
+            Some((id, restore))
+        } else {
+            state.share_lease = None;
+            None
+        };
+        state.share_mode = Some(mode);
+        let taken_back = if mode <= previous {
+            state.cap(mode)
+        } else {
+            Vec::new()
+        };
+        let others_keep_theirs = state.own.values().any(|lease| lease.mode != mode);
+        ShareChange {
+            lease,
+            taken_back,
+            others_keep_theirs,
+        }
+    }
+
+    /// The running bypass's id and when it ends, if any.
+    pub(crate) fn share_lease(&self) -> Option<(u64, Instant)> {
+        self.lock().share_lease.map(|lease| (lease.id, lease.until))
+    }
+
+    /// Bypass `lease`'s time is up: the mode to go back to, unless that
+    /// bypass already ended or was chosen again since.
+    pub(crate) fn lease_end(&self, lease: u64) -> Option<Mode> {
+        self.lock()
+            .share_lease
+            .filter(|running| running.id == lease)
+            .map(|running| running.restore)
     }
 
     /// The mode a guest acts in now: its own while it lasts, else the
@@ -120,9 +234,7 @@ impl Rights {
             .own
             .get(key(guest))
             .filter(|lease| lease.until.is_none_or(|until| now < until))
-            .map_or(state.share_mode.unwrap_or(Mode::ReadOnly), |lease| {
-                lease.mode
-            })
+            .map_or(state.share_mode_at(now), |lease| lease.mode)
     }
 
     /// Give a guest a mode of its own, for `lasting` or until changed.
@@ -148,18 +260,9 @@ impl Rights {
     /// The share's mode was lowered to `mode`: guests whose own mode is
     /// above it go back to it too, so lowering the share's mode is a way
     /// to take rights back from everyone. Returns those guests' ids.
+    #[cfg(test)]
     pub(crate) fn cap(&self, mode: Mode) -> Vec<String> {
-        let mut state = self.lock();
-        let above: Vec<String> = state
-            .own
-            .iter()
-            .filter(|(_, lease)| lease.mode > mode)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &above {
-            state.own.remove(id);
-        }
-        above
+        self.lock().cap(mode)
     }
 
     /// A guest left or was kicked: its id never comes back, so its mode
@@ -168,6 +271,22 @@ impl Rights {
         let mut state = self.lock();
         state.own.remove(id);
         state.usage.remove(id);
+    }
+
+    /// The guests counted now, by id: those with a count or a mode of
+    /// their own.
+    pub(crate) fn counted(&self) -> Vec<String> {
+        let state = self.lock();
+        let mut ids: Vec<String> = state
+            .usage
+            .keys()
+            .chain(state.own.keys())
+            .filter(|id| id.as_str() != ANONYMOUS)
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     /// Put a guest back on the share's mode. Returns whether it had one.
@@ -340,7 +459,7 @@ mod tests {
             "a lease past its time is over even before its timer fires"
         );
         // The share's mode moves; a guest of its own stays.
-        rights.set_share_mode(Mode::Ask);
+        rights.set_share_mode(Mode::Ask, now);
         let newer = rights.grant("g1", Mode::Bypass, None, now);
         assert!(!rights.expire("g1", lease), "an old timer ends nothing");
         assert_eq!(rights.mode_of(Some(&alex), later), Mode::Bypass);

@@ -65,8 +65,9 @@ pub(crate) fn meter(mut format: impl Format, mut meter: Meter, measures: Measure
         let mut current: Option<(PathBuf, tail::Tail)> = None;
         let mut polls = 0_u32;
         while meter.alive() {
-            let locate = current.is_none() || polls.is_multiple_of(LOCATE_EVERY);
-            if locate
+            // Looked for every few polls, found or not: finding can mean
+            // listing another process's open files.
+            if polls.is_multiple_of(LOCATE_EVERY)
                 && let Some(now) = format.locate()
                 && current.as_ref().is_none_or(|(path, _)| *path != now)
             {

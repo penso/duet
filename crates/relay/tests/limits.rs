@@ -229,6 +229,29 @@ async fn sessions_are_limited_per_address() -> Result<(), Error> {
     Ok(())
 }
 
+/// A web page that can reach the relay gets no session, and takes none of
+/// its address's slots: hosts are programs, which send no `Origin`.
+#[tokio::test]
+async fn web_pages_cannot_open_sessions() -> Result<(), Error> {
+    let relay = start(Limits {
+        max_sessions_per_ip: 1,
+        ..Limits::default()
+    })
+    .await?;
+    for _ in 0..3 {
+        let mut request = host_request(&relay.addr)?;
+        request
+            .headers_mut()
+            .insert("origin", "https://page.example".parse()?);
+        match tokio_tungstenite::connect_async(request).await {
+            Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 403),
+            other => return Err(format!("a page opened a session: {other:?}").into()),
+        }
+    }
+    let _host = open(&relay.addr).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn opening_sessions_is_rate_limited() -> Result<(), Error> {
     let relay = start(Limits {

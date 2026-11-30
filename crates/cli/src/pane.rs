@@ -60,6 +60,54 @@ impl Pane {
         )
     }
 
+    /// Whether the pane shows process `pid`: it is in the pane's
+    /// foreground process group (on the pane's terminal, for tmux). An
+    /// inherited pane variable alone proves nothing: a harness started from
+    /// a pane's shell (an editor, a background job, a service) keeps it
+    /// while the pane shows something else. Any failure is a no.
+    pub(crate) async fn shows(&self, pid: u32) -> bool {
+        let Ok(ps) = run("ps", &["-o", "tty=,pgid=,tpgid=", "-p", &pid.to_string()]).await else {
+            return false;
+        };
+        let Some(job) = Job::parse(&ps) else {
+            return false;
+        };
+        match self {
+            Self::Tmux { id } => run("tmux", &["display", "-p", "-t", id, "#{pane_tty}"])
+                .await
+                .is_ok_and(|tty| job.in_foreground_of(tty.trim())),
+            Self::Herdr { id } => run("herdr", &["pane", "process-info", "--pane", id])
+                .await
+                .ok()
+                .and_then(|out| serde_json::from_str::<Value>(&out).ok())
+                .and_then(|json| {
+                    json["result"]["process_info"]["foreground_process_group_id"].as_i64()
+                })
+                .is_some_and(|group| job.pgid > 0 && job.pgid == group),
+        }
+    }
+
+    /// Whether the pane shows the agent `pid`, itself or through the
+    /// wrapper that started it in a process group of its own (a chat
+    /// adapter, a sandbox): then the wrapper is the pane's foreground job.
+    /// Never through a shell: a shell in the foreground shows its prompt,
+    /// with the agent at most a background job of it.
+    pub(crate) async fn shows_agent(&self, pid: u32) -> bool {
+        if self.shows(pid).await {
+            return true;
+        }
+        let Ok(ps) = run("ps", &["-o", "ppid=,comm=", "-p", &pid.to_string()]).await else {
+            return false;
+        };
+        let Some((parent, comm)) = ps.trim().split_once(char::is_whitespace) else {
+            return false;
+        };
+        match parent.parse::<u32>() {
+            Ok(parent) if parent > 1 && !is_shell(comm.trim()) => self.shows(parent).await,
+            _ => false,
+        }
+    }
+
     pub(crate) async fn size(&self) -> anyhow::Result<TermSize> {
         match self {
             Self::Tmux { id } => {
@@ -113,7 +161,13 @@ impl Pane {
 
     pub(crate) async fn send_text(&self, text: &str) -> anyhow::Result<()> {
         match self {
-            Self::Tmux { id } => run("tmux", &["send-keys", "-t", id, "-l", "--", text]).await,
+            Self::Tmux { id } => {
+                for args in tmux_text(id, text) {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run("tmux", &args).await?;
+                }
+                return Ok(());
+            },
             // `--` so a prompt starting with `-` is text, not an option.
             Self::Herdr { id } => run("herdr", &["pane", "send-text", id, "--", text]).await,
         }
@@ -164,6 +218,81 @@ impl Pane {
             },
         }
         Ok(())
+    }
+}
+
+/// The `tmux` commands that type `text` into pane `id` as it is. tmux takes
+/// a `;` that ends an argument for the end of its command, even with `-l`
+/// (`a;` would type `a`, `x\;` would type `x;`), so trailing semicolons go
+/// by their byte (`-H 3b`).
+fn tmux_text(id: &str, text: &str) -> Vec<Vec<String>> {
+    let body = text.trim_end_matches(';');
+    let args = |rest: &[&str]| {
+        ["send-keys", "-t", id]
+            .iter()
+            .chain(rest)
+            .map(|arg| (*arg).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut commands = Vec::new();
+    if !body.is_empty() {
+        commands.push(args(&["-l", "--", body]));
+    }
+    commands.extend((body.len()..text.len()).map(|_| args(&["-H", "3b"])));
+    commands
+}
+
+/// Whether `comm` (`-zsh`, `/bin/bash`) names a shell.
+fn is_shell(comm: &str) -> bool {
+    let name = comm
+        .rsplit('/')
+        .next()
+        .unwrap_or(comm)
+        .trim_start_matches('-');
+    matches!(
+        name,
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "mksh"
+            | "tcsh"
+            | "csh"
+            | "nu"
+            | "xonsh"
+            | "login"
+    )
+}
+
+/// A process's terminal and process groups, as `ps -o tty=,pgid=,tpgid=`
+/// prints them.
+#[derive(Debug, PartialEq, Eq)]
+struct Job {
+    /// `ttys003` or `pts/3`; `??` or `?` with no terminal.
+    tty: String,
+    pgid: i64,
+    /// The foreground process group of its terminal.
+    tpgid: i64,
+}
+
+impl Job {
+    fn parse(ps: &str) -> Option<Self> {
+        let mut fields = ps.split_whitespace();
+        let job = Self {
+            tty: fields.next()?.to_owned(),
+            pgid: fields.next()?.parse().ok()?,
+            tpgid: fields.next()?.parse().ok()?,
+        };
+        fields.next().is_none().then_some(job)
+    }
+
+    /// Whether `tty` (`/dev/ttys003`) is its controlling terminal and its
+    /// process group is that terminal's foreground one.
+    fn in_foreground_of(&self, tty: &str) -> bool {
+        tty.strip_prefix("/dev/") == Some(self.tty.as_str())
+            && self.pgid > 0
+            && self.pgid == self.tpgid
     }
 }
 
@@ -249,6 +378,62 @@ mod tests {
     #[test]
     fn redraw_clears_and_uses_crlf() {
         assert_eq!(redraw("a\nb\n\n"), b"\x1b[0m\x1b[H\x1b[2Ja\r\nb".to_vec());
+    }
+
+    /// Only the foreground job of the pane's own terminal is shown there.
+    #[test]
+    fn a_pane_shows_only_the_foreground_job_of_its_terminal() {
+        let job = |ps: &str| Job::parse(ps);
+        let shown = job(" ttys003  4242  4242\n");
+        assert!(shown.is_some_and(|job| job.in_foreground_of("/dev/ttys003")));
+        let linux = job("pts/3 4242 4242");
+        assert!(linux.is_some_and(|job| job.in_foreground_of("/dev/pts/3")));
+        // Another terminal: the harness runs in another pane or window.
+        let elsewhere = job("ttys007 4242 4242");
+        assert!(elsewhere.is_some_and(|job| !job.in_foreground_of("/dev/ttys003")));
+        // A background job of the pane's shell, or an editor started there.
+        let background = job("ttys003 4242 5000");
+        assert!(background.is_some_and(|job| !job.in_foreground_of("/dev/ttys003")));
+        // No terminal at all: a service, or a client started detached.
+        for detached in ["?? 4242 0", "? 4242 -1"] {
+            let detached = job(detached);
+            assert!(detached.is_some_and(|job| !job.in_foreground_of("/dev/ttys003")));
+        }
+        assert_eq!(job(""), None);
+        assert_eq!(job("ttys003 x 1"), None);
+    }
+
+    /// Checked against tmux 3.7c: `a;`, `;`, `b\;` and `end;;` arrive
+    /// whole this way, and lose a `;` or a `\` with `-l` alone.
+    #[test]
+    fn trailing_semicolons_reach_tmux_by_their_byte() {
+        let line = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            tmux_text("%1", "a; b"),
+            [line(&["send-keys", "-t", "%1", "-l", "--", "a; b"])]
+        );
+        assert_eq!(
+            tmux_text("%1", "b\\;;"),
+            [
+                line(&["send-keys", "-t", "%1", "-l", "--", "b\\"]),
+                line(&["send-keys", "-t", "%1", "-H", "3b"]),
+                line(&["send-keys", "-t", "%1", "-H", "3b"]),
+            ]
+        );
+        assert_eq!(
+            tmux_text("%1", ";"),
+            [line(&["send-keys", "-t", "%1", "-H", "3b"])]
+        );
+    }
+
+    #[test]
+    fn shells_are_never_taken_for_a_wrapper() {
+        for shell in ["-zsh", "/bin/bash", "fish", "login"] {
+            assert!(is_shell(shell), "{shell}");
+        }
+        for wrapper in ["sheprd-acp", "/usr/local/bin/node", "bwrap"] {
+            assert!(!is_shell(wrapper), "{wrapper}");
+        }
     }
 
     #[test]

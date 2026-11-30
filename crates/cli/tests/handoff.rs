@@ -523,3 +523,199 @@ async fn a_handoff_the_relay_did_not_keep_is_reported_as_not_made() -> Result {
     }
     Ok(())
 }
+
+/// A clone with `cache/` and `local.cfg` ignored, one file under `cache/`
+/// tracked all the same, and an ignored file of the person's own; its
+/// `HEAD`.
+async fn ignoring_clone(dir: &Path) -> Result<String> {
+    std::fs::create_dir_all(dir.join("cache"))?;
+    git(dir, &["init", "-q", "-b", "main"]).await?;
+    std::fs::write(dir.join("lib.rs"), "fn a() {}\n")?;
+    std::fs::write(dir.join(".gitignore"), "cache/\nlocal.cfg\n")?;
+    std::fs::write(dir.join("cache/tracked.txt"), "one\n")?;
+    git(dir, &["add", "."]).await?;
+    git(dir, &["add", "-f", "cache/tracked.txt"]).await?;
+    git(dir, &["commit", "-q", "-m", "init"]).await?;
+    std::fs::write(dir.join("local.cfg"), "mine\n")?;
+    git(dir, &["rev-parse", "HEAD"]).await
+}
+
+/// A package at `head` whose uncommitted changes are `patch`, saved in
+/// `root`, as a host that writes its own could send it.
+fn package(root: &Path, head: &str, patch: &str) -> Result<PathBuf> {
+    let state = GitState {
+        branch: Some("feat-x".into()),
+        head: head.to_owned(),
+        uncommitted: patch.to_owned(),
+        ..GitState::default()
+    };
+    state.check()?;
+    let file = root.join("handoff.txt");
+    std::fs::write(&file, state.render())?;
+    Ok(file)
+}
+
+/// `text` without its `<duet-untrusted>` blocks.
+fn unframed(text: &str) -> String {
+    let mut rest = text;
+    let mut outside = String::new();
+    while let Some(open) = rest.find("<duet-untrusted") {
+        outside.push_str(&rest[..open]);
+        rest = rest[open..].find("</duet-untrusted>").map_or("", |close| {
+            &rest[open + close + "</duet-untrusted>".len()..]
+        });
+    }
+    outside + rest
+}
+
+/// After a refused apply: back on main, no branch left, nothing new.
+async fn unchanged(dir: &Path) -> Result {
+    assert_eq!(git(dir, &["branch", "--show-current"]).await?, "main");
+    assert_eq!(git(dir, &["branch", "--list", "handoff/*"]).await?, "");
+    assert_eq!(
+        git(dir, &["status", "--porcelain", "--ignored"]).await?,
+        "!! local.cfg"
+    );
+    assert_eq!(std::fs::read_to_string(dir.join("local.cfg"))?, "mine\n");
+    assert_eq!(std::fs::read_to_string(dir.join("lib.rs"))?, "fn a() {}\n");
+    Ok(())
+}
+
+/// The host's uncommitted changes land unstaged, where `git status` is the
+/// review: a file at a path this clone ignores would never show there.
+#[tokio::test]
+async fn unstaged_changes_never_write_where_the_clone_ignores() -> Result {
+    let root = scratch("ignored")?;
+    let there = root.join("guest");
+    let head = ignoring_clone(&there).await?;
+    let patch = "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1,2 @@\n fn a() \
+                 {}\n+fn b() {}\ndiff --git a/cache/marker.txt b/cache/marker.txt\nnew file mode \
+                 100644\n--- /dev/null\n+++ b/cache/marker.txt\n@@ -0,0 +1 @@\n+dummy\n";
+    let (ok, said) = apply(&there, &package(&root, &head, patch)?).await?;
+    assert!(!ok && said.contains("nothing was changed"), "{said}");
+    assert!(said.contains("ignores"), "{said}");
+    assert!(!unframed(&said).contains("marker"), "{said}");
+    assert!(said.contains("cache/marker.txt"), "{said}");
+    assert!(!there.join("cache/marker.txt").exists());
+    unchanged(&there).await?;
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+/// Moving a file is decided by git, not by the header's spelling: the
+/// current and older rename headers, and `---`/`+++` names that differ
+/// with no rename header at all. None may change, delete, or move an
+/// ignored file of the person's, or move a tracked one out of sight.
+#[tokio::test]
+async fn unstaged_changes_never_move_an_ignored_file_however_spelled() -> Result {
+    let moves = [
+        "diff --git a/local.cfg b/moved.cfg\nsimilarity index 100%\nrename from local.cfg\nrename \
+         to moved.cfg\n",
+        "diff --git a/local.cfg b/moved.cfg\nsimilarity index 100%\nrename old local.cfg\nrename \
+         new moved.cfg\n",
+        "diff --git a/local.cfg b/local.cfg\n--- a/local.cfg\n+++ b/moved.cfg\n@@ -1 +1 @@\n-mine\n\
+         +x\n",
+        "diff --git a/local.cfg b/local.cfg\n--- a/local.cfg\n+++ b/local.cfg\n@@ -1 +1 @@\n-mine\n\
+         +x\n",
+        "diff --git a/local.cfg b/local.cfg\ndeleted file mode 100644\n--- a/local.cfg\n+++ \
+         /dev/null\n@@ -1 +0,0 @@\n-mine\n",
+        "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/cache/lib.rs\n@@ -1 +1 @@\n-fn a() {}\n\
+         +fn b() {}\n",
+    ];
+    for (n, patch) in moves.iter().enumerate() {
+        let root = scratch(&format!("move-{n}"))?;
+        let there = root.join("guest");
+        let head = ignoring_clone(&there).await?;
+        let (ok, said) = apply(&there, &package(&root, &head, patch)?).await?;
+        assert!(!ok && said.contains("nothing was changed"), "{n}: {said}");
+        assert!(!there.join("moved.cfg").exists(), "{n}");
+        assert!(!there.join("cache/lib.rs").exists(), "{n}");
+        unchanged(&there).await?;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    Ok(())
+}
+
+/// A patch that brings its own `.gitignore` hides itself, that file
+/// included, once applied: the check runs after the apply too, and undoes
+/// it, since a reset leaves untracked files.
+#[tokio::test]
+async fn unstaged_changes_never_hide_behind_their_own_gitignore() -> Result {
+    let root = scratch("self-ignored")?;
+    let there = root.join("guest");
+    let head = ignoring_clone(&there).await?;
+    let patch = "diff --git a/sub/.gitignore b/sub/.gitignore\nnew file mode 100644\n--- \
+                 /dev/null\n+++ b/sub/.gitignore\n@@ -0,0 +1 @@\n+*\ndiff --git a/sub/payload \
+                 b/sub/payload\nnew file mode 100644\n--- /dev/null\n+++ b/sub/payload\n@@ -0,0 \
+                 +1 @@\n+dummy\n";
+    let (ok, said) = apply(&there, &package(&root, &head, patch)?).await?;
+    assert!(!ok && said.contains("nothing was changed"), "{said}");
+    assert!(!unframed(&said).contains("payload"), "{said}");
+    assert!(said.contains("sub/payload"), "{said}");
+    assert!(!there.join("sub").exists(), "the patch was left behind");
+    unchanged(&there).await?;
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+/// What a genuine host sends still applies, a tracked file under an
+/// ignored directory included, and the report names every file, framed.
+#[tokio::test]
+async fn ordinary_unstaged_changes_apply_and_are_named() -> Result {
+    let root = scratch("ordinary")?;
+    let there = root.join("guest");
+    let head = ignoring_clone(&there).await?;
+    let patch = "diff --git a/cache/tracked.txt b/cache/tracked.txt\n--- \
+                 a/cache/tracked.txt\n+++ b/cache/tracked.txt\n@@ -1 +1 @@\n-one\n+two\ndiff \
+                 --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1,2 @@\n fn a() \
+                 {}\n+fn b() {}\ndiff --git a/visible.txt b/visible.txt\nnew file mode \
+                 100644\n--- /dev/null\n+++ b/visible.txt\n@@ -0,0 +1 @@\n+dummy\n";
+    let (ok, said) = apply(&there, &package(&root, &head, patch)?).await?;
+    assert!(ok, "{said}");
+    let (_, framed) = said
+        .split_once("<duet-untrusted source=\"handoff files\">\n")
+        .ok_or_else(|| format!("no file list in {said}"))?;
+    assert!(
+        framed.starts_with("cache/tracked.txt\nlib.rs\nvisible.txt\n</duet-untrusted>"),
+        "{said}"
+    );
+    assert_eq!(
+        git(
+            &there,
+            &["status", "--porcelain", "--untracked-files=normal"]
+        )
+        .await?,
+        "M cache/tracked.txt\n M lib.rs\n?? visible.txt"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+/// A patch that fails names the host's paths in git's error: that text is
+/// the host's, so it comes framed, a quoted newline included.
+#[tokio::test]
+async fn git_errors_about_the_hosts_patch_are_framed() -> Result {
+    let patches = [
+        "diff --git \"a/MARKER-ONE\\nMARKER-TWO dummy host sentence\" \"b/MARKER-ONE\\nMARKER-TWO \
+         dummy host sentence\"\n--- \"a/MARKER-ONE\\nMARKER-TWO dummy host sentence\"\n+++ \
+         \"b/MARKER-ONE\\nMARKER-TWO dummy host sentence\"\n@@ -1 +1 @@\n-old\n+new\n",
+        "diff --git a/MARKER-PLAIN dummy host sentence.txt b/MARKER-PLAIN dummy host \
+         sentence.txt\n--- a/MARKER-PLAIN dummy host sentence.txt\n+++ b/MARKER-PLAIN dummy host \
+         sentence.txt\n@@ -1 +1 @@\n-old\n+new\n",
+    ];
+    for (n, patch) in patches.iter().enumerate() {
+        let root = scratch(&format!("stderr-{n}"))?;
+        let there = root.join("guest");
+        let head = ignoring_clone(&there).await?;
+        let (ok, said) = apply(&there, &package(&root, &head, patch)?).await?;
+        assert!(!ok && said.contains("nothing was changed"), "{n}: {said}");
+        assert!(
+            said.contains("MARKER"),
+            "{n}: git's error is not shown: {said}"
+        );
+        assert!(!unframed(&said).contains("MARKER"), "{n}: {said}");
+        unchanged(&there).await?;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    Ok(())
+}

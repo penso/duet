@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     num::NonZeroU16,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -21,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     audit::Audit,
+    budget::Reservation,
     changes::{Change, Changes},
     code::Waiters,
     guest::Guests,
@@ -39,15 +41,20 @@ pub(crate) enum Applied {
     Continue,
     /// Send this answer back to the host.
     Reply(RelayMessage),
-    /// The host opened twice: end the session.
+    /// The host opened twice, or its screen broke the emulator: end the
+    /// session.
     End,
 }
 
-/// Lines of history kept per session for scrollback.
-const SCROLLBACK_LINES: usize = 1_000;
+/// Lines of history kept per session. None: no guest tool or page reads
+/// history (`read_scrollback` is not built), and every row kept is memory
+/// any host can make the relay hold. Count history in
+/// [`crate::budget::screen_bytes`] before keeping any.
+const SCROLLBACK_LINES: usize = 0;
 
-/// Largest screen the relay emulates. Hosts are untrusted, and vt100
-/// allocates every cell, scrollback included, up front.
+/// Largest screen the relay emulates. Hosts are untrusted, and vt100 keeps
+/// every cell of the screen, and of the alternate screen once used; the
+/// relay's screen budget ([`crate::budget`]) bounds them all together.
 const MAX_COLS: u16 = 400;
 const MAX_ROWS: u16 = 200;
 
@@ -69,6 +76,11 @@ pub(crate) struct Session {
     /// The host said it records the session; guests are told.
     pub(crate) recorded: bool,
     pub(crate) screen: vt100::Parser,
+    /// What the screen holds of the relay's screen budget.
+    pub(crate) screen_budget: Reservation,
+    /// Whether the host was told a resize did not fit: once is enough, a
+    /// dragged window resizes many times.
+    told_no_room: bool,
     /// The conversation text of a [`View::Conversation`] session.
     pub(crate) conversation: String,
     /// What guests wait on with `wait_for_change`.
@@ -89,6 +101,9 @@ pub(crate) struct Session {
     pub(crate) code: CodeAccess,
     pub(crate) code_waiters: Waiters,
     to_host: mpsc::Sender<RelayMessage>,
+    /// Places on `to_host` that guests' messages leave free, for the
+    /// host's own replies when they share the queue ([`crate::local`]).
+    keep_free: usize,
     pending: HashMap<u64, oneshot::Sender<HostAnswer>>,
     next_request: u64,
 }
@@ -105,6 +120,14 @@ pub(crate) struct HostAnswer {
 /// Too many requests are already waiting on the host, or it is gone.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Busy;
+
+/// The host's output made the terminal emulator fail; the screen started
+/// over, blank.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Broken;
+
+/// What a host hears when its screen would not fit the relay's budget.
+const NO_ROOM_TO_RESIZE: &str = "relay is full: guests keep seeing the screen at its old size";
 
 impl Session {
     pub(crate) fn new(
@@ -131,14 +154,17 @@ impl Session {
             room: Room::default(),
             screen: {
                 let (rows, cols) = dims(size);
-                vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
+                emulator(rows, cols)
             },
+            screen_budget: Reservation::default(),
+            told_no_room: false,
             audit: Audit::default(),
             desk: Desk::default(),
             last_active: Instant::now(),
             code: CodeAccess::Off,
             code_waiters: Waiters::default(),
             to_host,
+            keep_free: 0,
             pending: HashMap::new(),
             next_request: 0,
         }
@@ -159,7 +185,7 @@ impl Session {
         }
         self.next_request += 1;
         let id = self.next_request;
-        self.to_host.try_send(message(id)).map_err(|_| Busy)?;
+        self.notify(message(id))?;
         let (tx, rx) = oneshot::channel();
         self.pending.insert(id, tx);
         Ok(rx)
@@ -180,6 +206,23 @@ impl Session {
 
     /// Fire-and-forget message to the host.
     pub(crate) fn notify(&self, message: RelayMessage) -> Result<(), Busy> {
+        // Every send is made under the session's lock, so the room seen
+        // here is still there for `try_send`.
+        if self.to_host.capacity() <= self.keep_free {
+            return Err(Busy);
+        }
+        self.to_host.try_send(message).map_err(|_| Busy)
+    }
+
+    /// Leave the last `places` of the host's queue to [`Session::reply`].
+    pub(crate) fn keep_free_for_replies(&mut self, places: usize) {
+        self.keep_free = places;
+    }
+
+    /// The host's own answer, when the host reads it from the guests'
+    /// queue: after everything queued before it, in the places guests
+    /// leave free.
+    pub(crate) fn reply(&self, message: RelayMessage) -> Result<(), Busy> {
         self.to_host.try_send(message).map_err(|_| Busy)
     }
 
@@ -192,20 +235,51 @@ impl Session {
         self.conversation = text[start..].to_owned();
     }
 
-    /// Terminal output from the host.
-    pub(crate) fn output(&mut self, bytes: &[u8]) {
-        self.screen.process(bytes);
+    /// Terminal output from the host. Hosts are untrusted, and the
+    /// emulator panics on some output (vt100 0.18.1 on a character that
+    /// turns wide in a one-column screen): the panic stays here, and the
+    /// screen starts over blank rather than half-updated.
+    pub(crate) fn output(&mut self, bytes: &[u8]) -> Result<(), Broken> {
+        let screen = &mut self.screen;
+        let processed = catch_unwind(AssertUnwindSafe(|| screen.process(bytes)));
         self.changes.bump(Change::Screen);
+        if processed.is_err() {
+            let (rows, cols) = self.screen.screen().size();
+            self.screen = emulator(rows, cols);
+            return Err(Broken);
+        }
+        Ok(())
+    }
+
+    /// Resize the screen within the relay's budget. A resize that does not
+    /// fit keeps the old size; one that breaks the emulator ends the
+    /// session, as broken output does.
+    fn resize(&mut self, size: TermSize) -> Applied {
+        let (rows, cols) = dims(size);
+        if !self.screen_budget.grow_to(rows.get(), cols.get()) {
+            if std::mem::replace(&mut self.told_no_room, true) {
+                return Applied::Continue;
+            }
+            return Applied::Reply(RelayMessage::Error {
+                message: NO_ROOM_TO_RESIZE.into(),
+            });
+        }
+        let screen = &mut self.screen;
+        let resized = catch_unwind(AssertUnwindSafe(|| {
+            screen.screen_mut().set_size(rows, cols);
+        }));
+        self.changes.bump(Change::Size);
+        if resized.is_err() {
+            self.screen = emulator(rows, cols);
+            return Applied::End;
+        }
+        Applied::Continue
     }
 
     /// Apply a host's control message, waking guests waiting for a change.
     pub(crate) fn apply(&mut self, message: HostMessage) -> Applied {
         match message {
-            HostMessage::Resize { size } => {
-                let (rows, cols) = dims(size);
-                self.screen.screen_mut().set_size(rows, cols);
-                self.changes.bump(Change::Size);
-            },
+            HostMessage::Resize { size } => return self.resize(size),
             HostMessage::SetMode { mode } => {
                 self.mode = mode;
                 self.changes.bump(Change::Mode);
@@ -300,6 +374,11 @@ impl Session {
     }
 }
 
+/// A blank screen of `rows` x `cols`.
+fn emulator(rows: NonZeroU16, cols: NonZeroU16) -> vt100::Parser {
+    vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
+}
+
 /// A host-reported size as vt100 wants it, clamped to `1..=MAX`.
 pub(crate) fn dims(size: TermSize) -> (NonZeroU16, NonZeroU16) {
     let clamp = |n: u16, max: u16| NonZeroU16::new(n.min(max)).unwrap_or(NonZeroU16::MIN);
@@ -390,19 +469,70 @@ mod tests {
         assert_eq!((rows.get(), cols.get()), (1, 1));
     }
 
-    #[test]
-    fn the_host_says_when_a_turn_ends() {
+    fn session(size: TermSize) -> Session {
         let (to_host, _from_guests) = mpsc::channel(1);
-        let size = TermSize { cols: 20, rows: 4 };
-        let mut session = Session::new(
+        Session::new(
             "claude".into(),
             Mode::ReadOnly,
             Duration::from_secs(60),
             size,
-            View::Conversation,
+            View::Screen,
             TokenHash::of("t"),
             to_host,
-        );
+        )
+    }
+
+    #[test]
+    fn output_that_breaks_the_emulator_leaves_a_blank_screen() {
+        // vt100 0.18.1 panics when `#` turns wide (U+FE0F) in a one-column
+        // screen; any host can open one.
+        let mut session = session(TermSize { cols: 0, rows: 6 });
+        assert_eq!(session.output("#\u{fe0f}".as_bytes()), Err(Broken));
+        assert_eq!(session.screen.screen().size().1.get(), 1, "same size");
+        assert_eq!(session.output(b"x"), Ok(()), "and it still works");
+        assert!(session.screen.screen().contents().starts_with('x'));
+    }
+
+    #[test]
+    fn no_history_is_kept() {
+        let mut session = session(TermSize {
+            cols: u16::MAX,
+            rows: u16::MAX,
+        });
+        let line = format!("{}\r\n", "x".repeat(usize::from(MAX_COLS)));
+        for _ in 0..1_200 {
+            assert_eq!(session.output(line.as_bytes()), Ok(()));
+        }
+        assert_eq!(session.screen.screen().scrollback_len(), 0);
+        assert_eq!(session.screen.screen().scrollback_capacity(), 0);
+    }
+
+    #[test]
+    fn a_resize_past_the_relays_budget_keeps_the_size() {
+        let budget = crate::budget::ScreenBudget::new(crate::budget::screen_bytes(10, 20));
+        let mut session = session(TermSize { cols: 20, rows: 4 });
+        let Some(reservation) = budget.reserve(4, 20) else {
+            panic!("the budget has room for the screen");
+        };
+        session.screen_budget = reservation;
+        let grow = |rows| HostMessage::Resize {
+            size: TermSize { cols: 20, rows },
+        };
+        assert_eq!(session.apply(grow(10)), Applied::Continue);
+        assert_eq!(session.screen.screen().size().0.get(), 10);
+        let refused = session.apply(grow(11));
+        assert!(matches!(
+            refused,
+            Applied::Reply(RelayMessage::Error { .. })
+        ));
+        assert_eq!(session.screen.screen().size().0.get(), 10, "kept");
+        assert_eq!(session.apply(grow(12)), Applied::Continue, "told once");
+        assert_eq!(session.screen.screen().size().0.get(), 10, "kept");
+    }
+
+    #[test]
+    fn the_host_says_when_a_turn_ends() {
+        let mut session = session(TermSize { cols: 20, rows: 4 });
         session.apply(HostMessage::Conversation { text: "hi".into() });
         assert_eq!(session.changes.turns(), 0, "an update is no turn");
         session.apply(HostMessage::TurnEnded);

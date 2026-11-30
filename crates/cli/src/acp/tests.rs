@@ -20,6 +20,7 @@ use crate::{
     surface::{Asked, Request, Surface},
 };
 
+mod command_author;
 mod reviewers;
 mod rights;
 mod route;

@@ -1,12 +1,16 @@
 //! The host WebSocket: opens a session and feeds its screen.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{
         State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
+    http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
 };
 use duet_protocol::wire::{HostMessage, MAX_FRAME_BYTES, RelayMessage, host_path, join_path};
@@ -27,23 +31,68 @@ use crate::{
     guard,
     guest::Guests,
     limits::{Bucket, Slot},
-    session::{Applied, Session, TO_HOST_QUEUE, lock},
+    owner,
+    session::{Applied, Session, Sessions, SharedSession, TO_HOST_QUEUE, dims, lock},
     token::{TokenHash, random_hex},
     web::Desk,
 };
 
+/// What the host hears when the relay has no room for its session.
+const FULL: &str = "relay is full, try again later";
+
+/// What the host hears when its output broke the relay's terminal emulator.
+const BROKEN: &str = "the relay could not draw this terminal's output; the share ended";
+
+/// A session in the relay's list for as long as its host task runs. The
+/// task removes it however it ends, a panic included, so no session is
+/// left counted against `max_sessions` with nobody to close it.
+struct Listed {
+    sessions: Arc<Sessions>,
+    id: String,
+    session: SharedSession,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        self.sessions.remove(&self.id);
+        // Wake guests waiting on it: nothing will change again.
+        lock(&self.session).changes.bump(Change::Ended);
+    }
+}
+
 pub(crate) async fn upgrade(
     State(state): State<AppState>,
     client: Client,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // Hosts are programs, which send no `Origin`; browsers always do. A
+    // web page that can reach the relay (a loopback one included) gets no
+    // session, and takes none of its address's slots.
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            "hosts connect from duet, not from a web page",
+        )
+            .into_response();
+    }
     // Refuse before the upgrade, so the host sees a plain 429.
     let slot = match guard::open_session(&state, client) {
         Ok(slot) => slot,
         Err(refusal) => return refusal.into_response(),
     };
-    ws.max_message_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| run(state, socket, slot))
+    // A relay started on demand proves it is its user's own.
+    let proof = state.config.owner_key.as_ref().and_then(|key| {
+        let nonce = headers.get(owner::NONCE_HEADER)?.to_str().ok()?;
+        HeaderValue::from_str(&key.proof(nonce)?).ok()
+    });
+    let mut response = ws
+        .max_message_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| run(state, socket, slot));
+    if let Some(proof) = proof {
+        response.headers_mut().insert(owner::PROOF_HEADER, proof);
+    }
+    response
 }
 
 async fn send(socket: &mut WebSocket, message: &RelayMessage) -> bool {
@@ -121,6 +170,10 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
     let review_token = reviewers.then_some(review_token);
     let limits = state.config.limits.clone();
     let ttl = Duration::from_secs(ttl_secs);
+    let (rows, cols) = dims(size);
+    let Some(screen_budget) = state.screens.reserve(rows.get(), cols.get()) else {
+        return refuse(socket, FULL).await;
+    };
     let (to_host, mut from_guests) = mpsc::channel(TO_HOST_QUEUE);
     let (audit_tx, mut audit_rx) = mpsc::channel(AUDIT_QUEUE);
     let mut session = Session::new(
@@ -132,6 +185,7 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
         TokenHash::of(&guest_token),
         to_host,
     );
+    session.screen_budget = screen_budget;
     session.review_token = review_token.as_deref().map(TokenHash::of);
     session.audit = Audit::new(session_id.clone(), audit_tx);
     session.recorded = recorded;
@@ -145,7 +199,12 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
         .sessions
         .insert(session_id.clone(), session, limits.max_sessions)
     else {
-        return refuse(socket, "relay is full, try again later").await;
+        return refuse(socket, FULL).await;
+    };
+    let listed = Listed {
+        sessions: Arc::clone(&state.sessions),
+        id: session_id.clone(),
+        session: Arc::clone(&session),
     };
     state.metrics.session_opened();
     let opened = RelayMessage::Opened {
@@ -207,7 +266,14 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
                 lock(&session).touch();
             }
             match message {
-                Some(Ok(Message::Binary(bytes))) => lock(&session).output(&bytes),
+                Some(Ok(Message::Binary(bytes))) => {
+                    if lock(&session).output(&bytes).is_err() {
+                        debug!(%session_id, "host output broke the emulator");
+                        let message = BROKEN.to_owned();
+                        send(&mut socket, &RelayMessage::Error { message }).await;
+                        break;
+                    }
+                },
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(message) => {
                         // Messages queued before the reply (a guest's room
@@ -249,9 +315,47 @@ async fn run(state: AppState, mut socket: WebSocket, slot: Slot) {
             }
         }
     }
-    state.sessions.remove(&session_id);
-    // Wake guests waiting on it: nothing will change again.
-    lock(&session).changes.bump(Change::Ended);
+    drop(listed);
     drop(slot);
     debug!(%session_id, "session closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use duet_protocol::{
+        Mode,
+        wire::{TermSize, View},
+    };
+
+    use super::*;
+
+    #[test]
+    fn a_host_task_that_panics_still_unlists_its_session() {
+        let sessions = Arc::new(Sessions::default());
+        let (to_host, _from_guests) = mpsc::channel(1);
+        let session = Session::new(
+            "claude".into(),
+            Mode::ReadOnly,
+            Duration::from_secs(60),
+            TermSize { cols: 20, rows: 4 },
+            View::Screen,
+            TokenHash::of("t"),
+            to_host,
+        );
+        let Ok(session) = sessions.insert("s1".into(), session, 1) else {
+            panic!("an empty relay has room");
+        };
+        let listed = Listed {
+            sessions: Arc::clone(&sessions),
+            id: "s1".into(),
+            session: Arc::clone(&session),
+        };
+        let task = std::thread::spawn(move || {
+            let _listed = listed;
+            panic!("a host task dies");
+        });
+        assert!(task.join().is_err());
+        assert_eq!(sessions.len(), 0, "its place on the relay is free");
+        assert!(lock(&session).changes.ended(), "and its guests were woken");
+    }
 }

@@ -247,22 +247,8 @@ impl Repo {
         names.extend(["--", UNFILTERED]);
         let changed = self.git(&names).await?;
         let left_out = left_out(&changed.bytes)?;
-        let mut args: Vec<OsString> = [
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--ignore-submodules=dirty",
-            "--submodule=short",
-        ]
-        .iter()
-        .chain(&revs)
-        .chain(&["--", UNFILTERED])
-        .map(OsString::from)
-        .collect();
-        args.extend(left_out.iter().cloned());
-        let diff = self.git(&args).await?;
+        let (diff, dropped) = self.patch(&revs, &left_out).await?;
+        let hidden = left_out.len() + dropped;
         let mut text = String::from_utf8_lossy(&diff.bytes).into_owned();
         if diff.cut {
             text.push_str("\n[the diff goes on; the rest is too large to share]\n");
@@ -288,17 +274,52 @@ impl Repo {
             DiffScope::All => "this branch's commits and uncommitted changes",
         };
         let mut header = format!("{scope}, against {against}");
-        if !left_out.is_empty() {
-            let _ = write!(
-                header,
-                "; {} secret-looking file(s) left out",
-                left_out.len()
-            );
+        if hidden > 0 {
+            let _ = write!(header, "; {hidden} secret-looking file(s) left out");
         }
         if text.trim().is_empty() {
             return Ok(format!("{header}\n---\nNo changes."));
         }
         Ok(page(&header, &text, offset))
+    }
+
+    /// The patch for `revs` without what a guest may not see, and how many
+    /// of its files were dropped. `left_out` excludes what an earlier name
+    /// list found; the repository may have changed since, so the rule is
+    /// decided again on the patch itself.
+    async fn patch(
+        &self,
+        revs: &[&str],
+        left_out: &[OsString],
+    ) -> Result<(Output, usize), ReadError> {
+        let mut args: Vec<OsString> = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--submodule=short",
+            // Whatever `diff.noprefix` or `diff.mnemonicPrefix` say, so
+            // that `shown` can read every section's header.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]
+        .iter()
+        .chain(revs)
+        .chain(&["--", UNFILTERED])
+        .map(OsString::from)
+        .collect();
+        args.extend(left_out.iter().cloned());
+        let diff = self.git(&args).await?;
+        let (bytes, dropped) = shown(&diff.bytes);
+        Ok((
+            Output {
+                bytes,
+                cut: diff.cut,
+            },
+            dropped,
+        ))
     }
 
     /// Whether `path` has a `filter` attribute, set, unset, or valued.
@@ -379,6 +400,44 @@ fn left_out(names: &[u8]) -> Result<Vec<OsString>, ReadError> {
             raw_os_string(spec)
         })
         .collect()
+}
+
+/// A patch without the files a guest may not see, and how many were
+/// dropped. A section is kept only when its header reads
+/// `diff --git a/<path> b/<path>` with a UTF-8 path [`paths::shareable`]
+/// accepts: a quoted or unreadable name, or any other header shape, drops
+/// it too.
+fn shown(patch: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(patch.len());
+    let mut dropped = 0;
+    let mut keep = true;
+    for line in patch.split_inclusive(|byte| *byte == b'\n') {
+        // Patch lines start with a space, `+`, `-`, `@`, or `\`, and
+        // extended headers with a word other than `diff`: this is always
+        // a section's first line.
+        if line.starts_with(b"diff ") {
+            keep = line
+                .strip_prefix(b"diff --git ")
+                .map(|header| header.strip_suffix(b"\n").unwrap_or(header))
+                .and_then(header_path)
+                .and_then(|path| std::str::from_utf8(path).ok())
+                .is_some_and(paths::shareable);
+            dropped += usize::from(!keep);
+        }
+        if keep {
+            out.extend_from_slice(line);
+        }
+    }
+    (out, dropped)
+}
+
+/// The path in `a/<path> b/<path>`: with renames off, both sides name the
+/// same path, so a space in it cannot mislead.
+fn header_path(header: &[u8]) -> Option<&[u8]> {
+    let rest = header.strip_prefix(b"a/")?;
+    let half = rest.len().checked_sub(3)? / 2;
+    let (path, other) = rest.split_at_checked(half)?;
+    (other.strip_prefix(b" b/") == Some(path)).then_some(path)
 }
 
 #[cfg(unix)]
@@ -556,6 +615,85 @@ mod tests {
                 "raw bytes kept"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn patches_keep_only_sections_of_shareable_files() {
+        let section =
+            |header: &[u8]| [header, b"\n--- x\n+++ y\n@@ -1 +1 @@\n-old\n+new\n"].concat();
+        let patch = [
+            section(b"diff --git a/src/lib.rs b/src/lib.rs"),
+            section(b"diff --git a/config/app-secrets.yml b/config/app-secrets.yml"),
+            section(b"diff --git a/my file.rs b/my file.rs"),
+            section(b"diff --git \"a/we\\\"ird.rs\" \"b/we\\\"ird.rs\""),
+            section(b"diff --git a/bad\xffname.rs b/bad\xffname.rs"),
+            section(b"diff --git a/x.rs b/.env"),
+            section(b"diff --cc src/lib.rs"),
+            section(b"diff --git src/lib.rs src/lib.rs"),
+        ]
+        .concat();
+        let (kept, dropped) = shown(&patch);
+        let kept = String::from_utf8_lossy(&kept);
+        let headers: Vec<&str> = kept.lines().filter(|l| l.starts_with("diff ")).collect();
+        assert_eq!(
+            headers,
+            [
+                "diff --git a/src/lib.rs b/src/lib.rs",
+                "diff --git a/my file.rs b/my file.rs"
+            ]
+        );
+        assert_eq!(kept.matches("+new").count(), 2, "{kept}");
+        assert_eq!(dropped, 6);
+    }
+
+    /// The name list is taken before the patch: a secret-looking file that
+    /// changes in between is still kept out, decided on the patch itself,
+    /// whatever the host's prefix settings.
+    #[tokio::test]
+    async fn a_file_changed_after_the_name_list_is_still_left_out() -> Result<(), ReadError> {
+        let root =
+            std::env::temp_dir().join(format!("duet-code-patch-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .map_err(|error| other(error.to_string()))
+        };
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap_or(&root))
+                .and_then(|()| std::fs::write(path, text))
+                .map_err(|error| other(error.to_string()))
+        };
+        std::fs::create_dir_all(&root).map_err(|error| other(error.to_string()))?;
+        run(&["init", "-q", "-b", "main"])?;
+        write("src/lib.rs", "fn one() {}\n")?;
+        write("config/app-secrets.yml", "a: 1\n")?;
+        run(&["add", "-A"])?;
+        run(&["commit", "-qm", "base"])?;
+        run(&["config", "diff.noprefix", "true"])?;
+        run(&["config", "diff.mnemonicPrefix", "true"])?;
+        write("src/lib.rs", "fn one() {}\nfn two() {}\n")?;
+        let repo = Repo::find(&root).await.ok_or_else(|| other("no repo"))?;
+        // The name list saw only src/lib.rs; then the secret changes.
+        write("config/app-secrets.yml", "a: 1\nMARKER=changed\n")?;
+        let (patch, dropped) = repo.patch(&["HEAD"], &[]).await?;
+        let patch = String::from_utf8_lossy(&patch.bytes).into_owned();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !patch.contains("MARKER") && !patch.contains("secrets"),
+            "{patch}"
+        );
+        assert!(patch.contains("+fn two() {}"), "{patch}");
+        assert_eq!(dropped, 1);
         Ok(())
     }
 

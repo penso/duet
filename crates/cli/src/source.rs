@@ -6,7 +6,8 @@
 //!    handed back to it;
 //! 1. a Sheprd chat (`SHEPRD_CHAT_ENDPOINT`): its conversation, and guest
 //!    prompts delivered into it;
-//! 2. a tmux or Herdr pane: its screen, and guest input typed into it;
+//! 2. a tmux or Herdr pane whose foreground job is the agent: its screen,
+//!    and guest input typed into it;
 //! 3. the harness that started `duet mcp`, found from the process tree:
 //!    - Claude Code: its live JSONL transcript; prompts go through duet's
 //!      channel when the session loads it, else to the inbox;
@@ -141,14 +142,20 @@ impl Source {
             Found::Pane(found) => {
                 let size = found.pane.size().await?;
                 let measures = meter_pane_harness(harness::detect().as_ref(), meter);
+                let label = found.label.unwrap_or_else(|| "agent".into());
+                // Named, so the person can tell it is the pane they meant.
+                let place = match &found.pane {
+                    Pane::Tmux { id } => format!("tmux pane {id}"),
+                    Pane::Herdr { id } => format!("Herdr pane {id}"),
+                };
                 let source = Self {
                     kind: Kind::Pane,
-                    label: found.label.unwrap_or_else(|| "agent".into()),
+                    reading: format!("this terminal pane's screen ({place}, running `{label}`)"),
+                    label,
                     view: View::Screen,
                     size,
                     sink: Sink::Pane(found.pane.clone()),
                     takes_input: true,
-                    reading: "this terminal pane's screen".into(),
                     feed: Feed::Screen(found.pane),
                 };
                 (source, measures)
@@ -206,7 +213,8 @@ impl Source {
                 }
             },
             Harness::Codex => {
-                let following = transcript::follow(Codex::new(cwd)?, name, Meter::none())?;
+                let codex = Codex::new(Some(found.pid), cwd)?;
+                let following = transcript::follow(codex, name, Meter::none())?;
                 let sink = Sink::Inbox(Inbox::default());
                 Some((transcript(following, sink), Measures::NOTHING))
             },
@@ -289,7 +297,7 @@ fn meter_pane_harness(found: Option<&harness::Found>, meter: Meter) -> Measures 
             Some(format) => transcript::meter(format, meter, measures),
             None => return Measures::NOTHING,
         },
-        Harness::Codex => match Codex::new(cwd) {
+        Harness::Codex => match Codex::new(Some(found.pid), cwd) {
             Some(format) => transcript::meter(format, meter, measures),
             None => return Measures::NOTHING,
         },
@@ -324,12 +332,26 @@ pub(crate) async fn find() -> Found {
 }
 
 /// The terminal pane the person watches this agent in, if any: never the
-/// pane of a harness server, which serves other terminals.
+/// pane of a harness server, which serves other terminals, and only a pane
+/// that shows the harness (with none found, this process or the program
+/// that started it), not merely one whose variables it inherited.
 pub(crate) async fn person_pane(harness: Option<&harness::Found>) -> Option<pane::Found> {
     if harness.is_some_and(harness::Found::is_server) {
         return None;
     }
-    Pane::current().await.ok()
+    let found = Pane::current().await.ok()?;
+    let shown = match harness {
+        Some(harness) => found.pane.shows_agent(harness.pid).await,
+        None => {
+            found.pane.shows(std::process::id()).await
+                || found.pane.shows(std::os::unix::process::parent_id()).await
+        },
+    };
+    if !shown {
+        tracing::debug!("the pane this process's variables name does not show the agent");
+        return None;
+    }
+    Some(found)
 }
 
 /// What sharing the session of `found` would do, without looking for it.

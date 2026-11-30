@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use crate::{
     AppState,
     client::Client,
-    guest::{JoinError, authenticate, summary},
+    guest::{JoinError, Joined, authenticate, summary},
     metrics::Refusal,
-    session::{SharedSession, lock},
+    session::{Session, SharedSession, lock},
     tools,
 };
 
@@ -233,7 +233,39 @@ pub(crate) fn guest_with(session: &SharedSession, token: &str) -> Option<Guest> 
 
 /// A guest joined on `initialize`: the answer, the guest, and the token
 /// that names it from then on.
-type Joined = (Value, Guest, String);
+type Initialized = (Value, Guest, String);
+
+/// Let a guest connecting with MCP client `client` in as `role`, telling
+/// the host and the audit log. A guest dropped as idle to make room left:
+/// the host hears it before the newcomer, so it frees what it counted for
+/// it, as for any leave. Every way in (MCP, the web viewer) comes here.
+pub(crate) fn admit(
+    session: &mut Session,
+    client: &str,
+    role: Role,
+    from: Client,
+) -> Result<Joined, JoinError> {
+    let joined = session.guests.join(client, role);
+    match &joined {
+        Ok((guest, _, evicted)) => {
+            if let Some(evicted) = evicted {
+                session.room.forget(&evicted.id);
+                let _ = session.notify(RelayMessage::GuestChanged {
+                    guest: evicted.clone(),
+                    change: GuestChange::Left,
+                });
+            }
+            session.audit.joined(guest, from);
+            let _ = session.notify(RelayMessage::GuestChanged {
+                guest: guest.clone(),
+                change: GuestChange::Joined,
+            });
+        },
+        Err(JoinError::Locked | JoinError::Full) => session.audit.turned_away(from),
+        Err(JoinError::Token) => {},
+    }
+    joined
+}
 
 /// Admit a guest on `initialize` as `role`, recording it, or its refusal,
 /// in the audit log.
@@ -243,26 +275,11 @@ pub(crate) fn join_guest(
     role: Role,
     id: Value,
     params: &Value,
-) -> Result<Joined, (Value, JoinError)> {
+) -> Result<Initialized, (Value, JoinError)> {
     let client = params["clientInfo"]["name"].as_str().unwrap_or_default();
-    let joined = {
-        let mut guard = lock(session);
-        let joined = guard.guests.join(client, role);
-        match &joined {
-            Ok((guest, _)) => {
-                guard.audit.joined(guest, from);
-                let _ = guard.notify(RelayMessage::GuestChanged {
-                    guest: guest.clone(),
-                    change: GuestChange::Joined,
-                });
-            },
-            Err(JoinError::Locked | JoinError::Full) => guard.audit.turned_away(from),
-            Err(JoinError::Token) => {},
-        }
-        joined
-    };
+    let joined = admit(&mut lock(session), client, role, from);
     match joined {
-        Ok((guest, token)) => {
+        Ok((guest, token, _)) => {
             let body = reply_body(id, Ok(initialize(session, &guest, params)));
             Ok((body, guest, token))
         },

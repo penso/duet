@@ -9,7 +9,7 @@
 
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use duet_protocol::{
@@ -24,10 +24,21 @@ use crate::{
     audit::Audit,
     changes::Change,
     client::Client,
+    limits::{Bucket, GUEST_CALLS_PER_MINUTE},
     mcp,
     session::{Applied, Session, SharedSession, TO_HOST_QUEUE, lock},
     token::TokenHash,
 };
+
+/// The host reads guests' requests, audit entries and its own replies from
+/// one queue, in order. Its replies (a guest list, a room echo) may take
+/// these last places, which nothing a guest does can fill.
+const REPLY_PLACES: usize = 8;
+
+/// Audit entries take at most these first places; past them, entries are
+/// dropped (their sequence numbers show the gap), as a relay drops them
+/// past its own audit queue. Guests' requests keep `TO_HOST_QUEUE`.
+const AUDIT_PLACES: usize = 32;
 
 /// A session living in this process. Cheap to clone: every clone is the
 /// same session.
@@ -45,7 +56,7 @@ pub struct Opened {
 /// Open a session as [`HostMessage::Open`] would on a relay.
 #[must_use]
 pub fn open(mode: Mode, ttl: Duration, size: TermSize, label: &str, view: View) -> Opened {
-    let (to_host, from_guests) = mpsc::channel(TO_HOST_QUEUE);
+    let (to_host, from_guests) = mpsc::channel(AUDIT_PLACES + TO_HOST_QUEUE + REPLY_PLACES);
     // No link token here: the transport let the guest in. The hash is of
     // nothing anyone holds.
     let mut session = Session::new(
@@ -57,9 +68,11 @@ pub fn open(mode: Mode, ttl: Duration, size: TermSize, label: &str, view: View) 
         TokenHash::of(""),
         to_host.clone(),
     );
+    session.keep_free_for_replies(REPLY_PLACES);
     // The host keeps the audit log, as a relay would send it: who joined
     // and every tool call, never content.
-    session.audit = Audit::new("local".to_owned(), to_host);
+    session.audit =
+        Audit::new("local".to_owned(), to_host).keeping_free(TO_HOST_QUEUE + REPLY_PLACES);
     Opened {
         session: LocalSession {
             session: Arc::new(Mutex::new(session)),
@@ -75,9 +88,13 @@ impl LocalSession {
         lock(&self.session).guests.admit = Some(count);
     }
 
-    /// Terminal output from the host, as a binary frame carries it.
+    /// Terminal output from the host, as a binary frame carries it. Output
+    /// the emulator cannot take leaves a blank screen; this host's own
+    /// terminal produced it, so the share goes on.
     pub fn output(&self, bytes: &[u8]) {
-        lock(&self.session).output(bytes);
+        if lock(&self.session).output(bytes).is_err() {
+            tracing::debug!("terminal output broke the emulator; the screen starts over");
+        }
     }
 
     /// A host control message. Answers for the host (its guest list) come
@@ -88,7 +105,9 @@ impl LocalSession {
         match guard.apply(message) {
             Applied::Continue => true,
             Applied::Reply(reply) => {
-                let _ = guard.notify(reply);
+                if guard.reply(reply).is_err() {
+                    tracing::debug!("the host's queue is full; its reply is dropped");
+                }
                 true
             },
             Applied::End => false,
@@ -126,6 +145,7 @@ impl LocalSession {
             inner: Arc::new(Connection {
                 session: Arc::clone(&self.session),
                 joined: Mutex::new(None),
+                calls: Mutex::new(Bucket::full(CALLS_BURST, StdInstant::now())),
             }),
         }
     }
@@ -141,13 +161,29 @@ struct Connection {
     session: SharedSession,
     /// The guest and its token once it initialized.
     joined: Mutex<Option<(Guest, String)>>,
+    /// Its requests, limited as a relay limits an address's.
+    calls: Mutex<Bucket>,
 }
+
+/// A minute's worth of requests in a burst, then refilled evenly.
+const CALLS_BURST: f64 = GUEST_CALLS_PER_MINUTE as f64;
 
 impl Connection {
     fn joined(&self) -> std::sync::MutexGuard<'_, Option<(Guest, String)>> {
         self.joined
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// One more request, or how many seconds until one is allowed.
+    fn spend_call(&self) -> Result<(), u64> {
+        let mut calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        calls
+            .take(StdInstant::now(), CALLS_BURST / 60.0, CALLS_BURST)
+            .map_err(|wait| wait.as_secs_f64().ceil().max(1.0) as u64)
     }
 }
 
@@ -171,6 +207,13 @@ impl LocalGuest {
             Ok(request) => request,
             Err(error) => return Some(error.to_string()),
         };
+        if let Err(secs) = self.inner.spend_call() {
+            let message = format!("Too many requests; try again in {secs} s.");
+            return request
+                .into_parts()
+                .0
+                .map(|id| mcp::reply_body(id, Err((mcp::REFUSED, message))).to_string());
+        }
         let initialize = request.is_initialize();
         let (id, method, params) = request.into_parts();
         if initialize {
@@ -451,5 +494,96 @@ mod tests {
         let opened = opened(Mode::Auto, Duration::ZERO);
         let reply = opened.session.guest().mcp(INIT.as_bytes()).await;
         assert_eq!(reply, None);
+    }
+
+    /// What the host's queue holds: audit entries, guest notes, and the
+    /// host's guest lists.
+    fn queued(from_guests: &mut mpsc::Receiver<RelayMessage>) -> (usize, usize, usize) {
+        let (mut audits, mut notes, mut lists) = (0, 0, 0);
+        while let Ok(message) = from_guests.try_recv() {
+            match message {
+                RelayMessage::Audit { .. } => audits += 1,
+                RelayMessage::GuestNote { .. } => notes += 1,
+                RelayMessage::Guests { .. } => lists += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        (audits, notes, lists)
+    }
+
+    const READ: &str =
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_screen"}}"#;
+    const NOTE: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"hi"}}}"#;
+
+    #[tokio::test]
+    async fn audit_entries_never_crowd_out_guests_or_the_hosts_replies() {
+        let Opened {
+            session,
+            mut from_guests,
+        } = opened(Mode::Auto, Duration::from_secs(60));
+        let (reader, other) = (session.guest(), session.guest());
+        call(&reader, INIT).await;
+        call(&other, INIT).await;
+        while from_guests.try_recv().is_ok() {}
+        // Each read is audited, and the host reads nothing meanwhile.
+        for _ in 0..100 {
+            assert_eq!(call(&reader, READ).await["result"]["isError"], false);
+        }
+        let note = call(&other, NOTE).await;
+        assert_eq!(note["result"]["isError"], false, "{note}");
+        assert!(session.apply(HostMessage::ListGuests));
+        let (audits, notes, lists) = queued(&mut from_guests);
+        assert_eq!((audits, notes, lists), (AUDIT_PLACES, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn guests_never_take_the_places_kept_for_the_hosts_replies() {
+        let Opened {
+            session,
+            mut from_guests,
+        } = opened(Mode::Auto, Duration::from_secs(60));
+        let guest = session.guest();
+        call(&guest, INIT).await;
+        while from_guests.try_recv().is_ok() {}
+        let mut busy = false;
+        for _ in 0..100 {
+            if call(&guest, NOTE).await["result"]["isError"] == true {
+                busy = true;
+                break;
+            }
+        }
+        assert!(busy, "the queue fills up");
+        assert!(session.apply(HostMessage::ListGuests));
+        let (audits, notes, lists) = queued(&mut from_guests);
+        assert_eq!(audits + notes, AUDIT_PLACES + TO_HOST_QUEUE);
+        assert_eq!(lists, 1, "the host's own list still got through");
+    }
+
+    #[tokio::test]
+    async fn a_guest_calling_too_fast_is_refused() {
+        let Opened {
+            session,
+            from_guests: _from_guests,
+        } = opened(Mode::ReadOnly, Duration::from_secs(60));
+        let guest = session.guest();
+        let ping = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        call(&guest, INIT).await;
+        // A minute's worth in a burst; the allowance refills as this runs.
+        let mut answered = 1;
+        let refused = loop {
+            let reply = call(&guest, ping).await;
+            if reply.get("error").is_some() || answered > 2 * GUEST_CALLS_PER_MINUTE {
+                break reply;
+            }
+            answered += 1;
+        };
+        assert!(answered >= GUEST_CALLS_PER_MINUTE, "{answered} answered");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.starts_with("Too many requests"), "{refused}");
+        // A notification gets no answer, refused or not.
+        let none = guest
+            .mcp(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await;
+        assert_eq!(none, None);
     }
 }

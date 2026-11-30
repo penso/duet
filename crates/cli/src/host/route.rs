@@ -1,0 +1,289 @@
+//! A guest's input, handled in its own task: decided, shown or asked,
+//! and delivered (`Route::run`).
+
+use duet_protocol::{
+    Decision, Input,
+    guest::Guest,
+    visibility::{self, Gate},
+    wire::{Delivery, Outcome},
+};
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use tokio::sync::{mpsc, watch};
+
+use super::{Answer, Event, printable};
+use crate::{
+    guests::{self, Kicked},
+    sink::Sink,
+    surface::{Asked, Request, Supervisor},
+    usage::{self, Form, Ledger},
+};
+
+/// What a guest request handled in its own task needs from the link.
+#[derive(Clone)]
+pub(super) struct Route {
+    pub(super) sink: Sink,
+    pub(super) events: mpsc::Sender<Event>,
+    pub(super) supervisor: Supervisor,
+    pub(super) kicked: Kicked,
+    pub(super) ledger: Ledger,
+    pub(super) ended: Ended,
+}
+
+/// Whether the share is over, for the tasks it spawned: a request still
+/// waiting on the person is withdrawn when it ends (expired, stopped, or
+/// ended from a surface), and nothing is delivered after.
+#[derive(Clone)]
+pub(crate) struct Ended {
+    over: watch::Receiver<bool>,
+    /// Keeps a share that never ends open: forwards and tests outside a
+    /// link.
+    _open: Option<Arc<watch::Sender<bool>>>,
+}
+
+impl Default for Ended {
+    /// A share that never ends.
+    fn default() -> Self {
+        let (open, over) = watch::channel(false);
+        Self {
+            over,
+            _open: Some(Arc::new(open)),
+        }
+    }
+}
+
+impl Ended {
+    /// Over once `link` says so, or is gone.
+    pub(super) fn of(link: &watch::Sender<bool>) -> Self {
+        Self {
+            over: link.subscribe(),
+            _open: None,
+        }
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        *self.over.borrow() || self.over.has_changed().is_err()
+    }
+
+    /// Wait until the share is over.
+    pub(crate) async fn over(&self) {
+        let mut over = self.over.clone();
+        let _ = over.wait_for(|over| *over).await;
+    }
+
+    /// The person's answer, unless the share ends first: then `None`, and
+    /// dropping the question withdraws it from every surface.
+    pub(crate) async fn answer(&self, answer: BoxFuture<'static, Answer>) -> Option<Answer> {
+        tokio::select! {
+            biased;
+            () = self.over() => None,
+            answer = answer => Some(answer),
+        }
+    }
+}
+
+impl Route {
+    /// Handle a guest's input in its own task. The sink is bound to where
+    /// the input can go as it arrives (`Sink::for_request`), and the task
+    /// runs inside that binding's scope (`Sink::scoped`), so a surface
+    /// asked about it knows it too (`duet acp`'s client dialog).
+    pub(super) fn spawn(
+        self,
+        request_id: u64,
+        decision: Decision,
+        guest: Option<Guest>,
+        input: Input,
+    ) {
+        let sink = self.sink.for_request();
+        let route = Self {
+            sink: sink.clone(),
+            ..self
+        };
+        tokio::spawn(sink.scoped(route.run(request_id, decision, guest, input)));
+    }
+}
+
+/// A guest's input taken as the host takes it from the relay, through
+/// [`Route::spawn`]: what it reports comes on `events`.
+#[cfg(test)]
+pub(crate) fn take_input(
+    sink: Sink,
+    supervisor: Supervisor,
+    events: mpsc::Sender<Event>,
+    decision: Decision,
+    guest: Option<Guest>,
+    input: Input,
+) {
+    let route = Route {
+        sink,
+        events,
+        supervisor,
+        kicked: Kicked::default(),
+        ledger: Ledger::new(duet_protocol::usage::Cap::default()),
+        ended: Ended::default(),
+    };
+    route.spawn(1, decision, guest, input);
+}
+
+/// A yes to a guest kicked while the question waited becomes a no: the
+/// mode applies to every guest, so a kicked guest's request must not
+/// raise it.
+pub(super) fn unless_kicked(answer: Answer, kicked: &Kicked, guest: Option<&Guest>) -> Answer {
+    if answer == Answer::Once && kicked.contains(guest) {
+        Answer::Deny
+    } else {
+        answer
+    }
+}
+
+pub(super) async fn finish(request_id: u64, answer: Answer, events_tx: &mpsc::Sender<Event>) {
+    let outcome = match answer {
+        Answer::Unavailable => Outcome::NoSupervisor,
+        _ => Outcome::Denied,
+    };
+    let _ = events_tx
+        .send(Event::Done {
+            request_id,
+            outcome,
+            delivery: Delivery::Session,
+        })
+        .await;
+    if answer == Answer::Revoke {
+        let _ = events_tx.send(Event::Stop).await;
+    }
+}
+
+impl Route {
+    /// Decide where a guest's input goes, show it or wait for whoever
+    /// approves it, and deliver it. `decision` is the host's, already not
+    /// `Deny`.
+    pub(super) async fn run(
+        self,
+        request_id: u64,
+        decision: Decision,
+        guest: Option<Guest>,
+        input: Input,
+    ) {
+        // Past its cap, nobody is asked: the guest is refused.
+        if let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger) {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        }
+        // A Sheprd chat asks the person itself, on desktop and phone, for
+        // every guest prompt: its approval stands in for duet's supervisor.
+        // An older chat answers `unsupported`, and duet's own approval runs.
+        let asked = Asked {
+            who: guests::who(guest.as_ref()),
+            request: Request::Input(input.clone()),
+        };
+        if let (Sink::Sheprd(chat), Input::Prompt { text }) = (&self.sink, &input)
+            && chat.takes_guests()
+        {
+            // Sheprd asks and delivers itself, and its protocol has no way
+            // to withdraw a question: a share already over sends nothing.
+            if self.ended.is_over() {
+                return self.done(request_id, Outcome::Denied).await;
+            }
+            // Sheprd's dialog is its own, so a flagged prompt is marked in
+            // a note beside it.
+            if let Some(warning) = asked.warning() {
+                let who = &asked.who;
+                self.supervisor.note(format!(
+                    "WARNING {warning}: {who} sent Sheprd a prompt to approve"
+                ));
+            }
+            // Checked and recorded at once, as below; the chat names the
+            // guest on the turn, which counts it as seen.
+            if let Err((usage, note)) = self.ledger.admit(guest.as_ref(), &input, Form::Named, text)
+            {
+                return self.refuse_for_cap(request_id, guest, usage, note).await;
+            }
+            let outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await;
+            if outcome != Some(Outcome::Done) {
+                self.ledger.withdraw(guest.as_ref(), &input, text);
+            }
+            if let Some(outcome) = outcome {
+                return self.done(request_id, outcome).await;
+            }
+        }
+        // The person must see exactly what reaches the agent: never a
+        // shortened version, so input too long to show whole is refused.
+        let Some(delivering) = asked.delivering() else {
+            return self.done(request_id, Outcome::TooLong).await;
+        };
+        // Bound to where it can still go (an ACP session the person has
+        // since left cannot take it): never asked or shown about at all.
+        if !self.sink.current() {
+            return self.done(request_id, Outcome::Failed).await;
+        }
+        let mut ask = match visibility::gate(decision, self.supervisor.reach()) {
+            Gate::NotAllowed => return self.done(request_id, Outcome::NotAllowed).await,
+            Gate::NoSurface => return self.done(request_id, Outcome::NoSupervisor).await,
+            Gate::Ask => true,
+            Gate::Show => false,
+        };
+        if !ask {
+            if self.kicked.contains(guest.as_ref()) {
+                return self.done(request_id, Outcome::Denied).await;
+            }
+            // Shown right before delivery, and only a surface's own word
+            // that it showed it whole counts. Otherwise ask; with nothing
+            // to ask either, nobody saw it, so it is refused.
+            if !self.supervisor.show(&delivering).await {
+                if !self.supervisor.reach().asks {
+                    return self.done(request_id, Outcome::NoSupervisor).await;
+                }
+                ask = true;
+            }
+        }
+        if ask {
+            let Some(answer) = self.ended.answer(self.supervisor.ask(&asked)).await else {
+                return self.done(request_id, Outcome::Denied).await;
+            };
+            if answer != Answer::Once {
+                return finish(request_id, answer, &self.events).await;
+            }
+        }
+        // The share may have ended, or the guest been kicked, while the
+        // question waited: a yes then delivers nothing.
+        if self.ended.is_over() || self.kicked.contains(guest.as_ref()) {
+            return self.done(request_id, Outcome::Denied).await;
+        }
+        // Checked again now, the approval may have taken a while, and
+        // recorded in the same step, as the words the agent will read, so
+        // prompts sent at once cannot all pass the cap before one is
+        // counted.
+        let written = self.sink.written(&input, &asked.who);
+        if let Err((usage, note)) =
+            self.ledger
+                .admit(guest.as_ref(), &input, self.sink.form(), &written)
+        {
+            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        }
+        if let Err(error) = self.sink.deliver(&input, &asked.who).await {
+            self.ledger.withdraw(guest.as_ref(), &input, &written);
+            // Every surface's record says so, not just the guest's answer.
+            let why = printable(&format!("{error:#}"), 200);
+            self.supervisor
+                .note(format!("not delivered for {}: {why}", asked.who));
+            return self.done(request_id, Outcome::Failed).await;
+        }
+        self.answer(request_id, Outcome::Done, self.sink.delivery())
+            .await;
+    }
+
+    async fn done(&self, request_id: u64, outcome: Outcome) {
+        self.answer(request_id, outcome, Delivery::Session).await;
+    }
+
+    async fn answer(&self, request_id: u64, outcome: Outcome, delivery: Delivery) {
+        let _ = self
+            .events
+            .send(Event::Done {
+                request_id,
+                outcome,
+                delivery,
+            })
+            .await;
+    }
+}

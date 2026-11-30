@@ -55,11 +55,27 @@ pub(crate) struct RelayArgs {
     #[arg(long, env = "DUET_IDLE_TIMEOUT_MINUTES", default_value_t = defaults().idle_timeout.as_secs() / 60,
           value_parser = clap::value_parser!(u64).range(1..))]
     idle_timeout_minutes: u64,
+    /// Memory all sessions' screens may hold together, in MiB; a share
+    /// that does not fit is refused.
+    #[arg(long, env = "DUET_MAX_SCREEN_MIB", default_value_t = defaults().max_screen_mib)]
+    max_screen_mib: usize,
+    /// Set by `duet share` and `duet mcp` when they start this relay on
+    /// demand: the file with the user's owner key, so the relay can prove
+    /// to them that it is theirs (`duet_relay::owner`).
+    #[arg(long, hide = true)]
+    owner_key_file: Option<std::path::PathBuf>,
 }
 
 impl RelayArgs {
-    fn config(self) -> duet_relay::Config {
-        duet_relay::Config {
+    fn config(self) -> anyhow::Result<duet_relay::Config> {
+        let owner_key = match &self.owner_key_file {
+            Some(path) => Some(duet_relay::owner::OwnerKey::new(
+                std::fs::read(path)
+                    .with_context(|| format!("could not read the owner key {}", path.display()))?,
+            )),
+            None => None,
+        };
+        Ok(duet_relay::Config {
             public_url: self.public_url,
             client_ip_header: self.client_ip_header,
             limits: duet_relay::Limits {
@@ -71,8 +87,10 @@ impl RelayArgs {
                 max_body_bytes: self.max_body_bytes,
                 host_bytes_per_sec: self.host_bytes_per_sec,
                 idle_timeout: Duration::from_secs(self.idle_timeout_minutes.saturating_mul(60)),
+                max_screen_mib: self.max_screen_mib,
             },
-        }
+            owner_key,
+        })
     }
 }
 
@@ -98,7 +116,7 @@ pub(crate) async fn run(args: RelayArgs) -> anyhow::Result<()> {
         },
         None => None,
     };
-    Ok(duet_relay::serve_with_metrics(listener, metrics, args.config()).await?)
+    Ok(duet_relay::serve_with_metrics(listener, metrics, args.config()?).await?)
 }
 
 #[cfg(test)]
@@ -123,11 +141,14 @@ mod tests {
             "5",
             "--client-ip-header",
             "fly-client-ip",
+            "--max-screen-mib",
+            "64",
         ])?;
-        let config = cli.relay.config();
+        let config = cli.relay.config()?;
         assert_eq!(config.limits.max_guests, 2);
         assert_eq!(config.limits.idle_timeout, Duration::from_secs(300));
         assert_eq!(config.client_ip_header.as_deref(), Some("fly-client-ip"));
+        assert_eq!(config.limits.max_screen_mib, 64);
         assert_eq!(
             config.limits.max_sessions_per_ip,
             defaults().max_sessions_per_ip

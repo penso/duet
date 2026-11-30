@@ -125,6 +125,9 @@ impl Default for Guests {
     }
 }
 
+/// A guest let in: itself, its token, and the idle guest it replaced.
+pub(crate) type Joined = (Guest, String, Option<Guest>);
+
 /// Why a guest could not join.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum JoinError {
@@ -150,8 +153,10 @@ impl Guests {
     }
 
     /// Admit a new guest connecting with MCP client `client`, as `role`.
-    /// Returns the guest and the token it must send on every later request.
-    pub(crate) fn join(&mut self, client: &str, role: Role) -> Result<(Guest, String), JoinError> {
+    /// Returns the guest, the token it must send on every later request,
+    /// and the idle guest dropped to make room for it, if one was: it left,
+    /// and whoever admitted the newcomer must say so as for any leave.
+    pub(crate) fn join(&mut self, client: &str, role: Role) -> Result<Joined, JoinError> {
         if self.closed() {
             return Err(JoinError::Locked);
         }
@@ -159,13 +164,14 @@ impl Guests {
             Role::Guest => self.max,
             Role::Reviewer => MAX_REVIEWERS,
         };
-        if self.count(role) >= max {
-            self.evict_idle(role);
-        }
-        if self.count(role) >= max {
+        let full = self.count(role) >= max;
+        let idle = full.then(|| self.idle_index(role)).flatten();
+        if full && idle.is_none() {
             return Err(JoinError::Full);
         }
+        // Before anyone is dropped, so a failure here evicts nobody.
         let token = random_hex(16).map_err(|_| JoinError::Token)?;
+        let evicted = idle.map(|index| self.entries.remove(index).guest());
         if let Some(left) = &mut self.admit {
             *left -= 1;
         }
@@ -184,7 +190,7 @@ impl Guests {
         };
         let guest = entry.guest();
         self.entries.push(entry);
-        Ok((guest, token))
+        Ok((guest, token, evicted))
     }
 
     /// Connected with `role`.
@@ -195,20 +201,16 @@ impl Guests {
             .count()
     }
 
-    /// Drop the longest idle entry with `role`, if one is idle enough.
-    fn evict_idle(&mut self, role: Role) {
+    /// The longest idle entry with `role`, if one is idle enough to drop.
+    fn idle_index(&self, role: Role) -> Option<usize> {
         let now = Instant::now();
-        let oldest = self
-            .entries
+        self.entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.role == role)
             .filter(|(_, entry)| now.duration_since(entry.seen) >= EVICT_IDLE)
             .min_by_key(|(_, entry)| entry.seen)
-            .map(|(index, _)| index);
-        if let Some(index) = oldest {
-            self.entries.remove(index);
-        }
+            .map(|(index, _)| index)
     }
 
     /// The guest holding `token`, marked as seen now. Every entry is
@@ -305,8 +307,8 @@ mod tests {
     #[test]
     fn each_guest_has_its_own_token() -> Result<(), JoinError> {
         let mut guests = Guests::default();
-        let (alex, alex_token) = guests.join("claude-code", Role::Guest)?;
-        let (bo, bo_token) = guests.join("codex", Role::Reviewer)?;
+        let (alex, alex_token, _) = guests.join("claude-code", Role::Guest)?;
+        let (bo, bo_token, _) = guests.join("codex", Role::Reviewer)?;
         assert_eq!((alex.id.as_str(), bo.id.as_str()), ("g1", "g2"));
         assert_eq!((alex.role, bo.role), (Role::Guest, Role::Reviewer));
         assert_eq!(guests.list()[1].guest.role, Role::Reviewer);
@@ -409,6 +411,62 @@ mod tests {
             guests.join("x", Role::Guest).err(),
             Some(JoinError::Locked),
             "nor does unlocking"
+        );
+        Ok(())
+    }
+
+    /// The host frees what it counted for a guest when it hears the guest
+    /// left: one dropped as idle to make room left too.
+    #[test]
+    fn a_guest_dropped_as_idle_is_reported_as_left() -> Result<(), JoinError> {
+        use duet_protocol::wire::{GuestChange, RelayMessage, TermSize, View};
+
+        use crate::{client::Client, mcp::admit, session::Session};
+
+        let (to_host, mut from_relay) = tokio::sync::mpsc::channel(8);
+        let mut session = Session::new(
+            "claude".into(),
+            Mode::ReadOnly,
+            Duration::from_secs(60),
+            TermSize { cols: 20, rows: 4 },
+            View::Screen,
+            TokenHash::of("t"),
+            to_host,
+        );
+        session.guests = Guests::with_max(1);
+        let mut told = || {
+            let mut changes = Vec::new();
+            while let Ok(message) = from_relay.try_recv() {
+                if let RelayMessage::GuestChanged { guest, change } = message {
+                    changes.push((guest.id, change));
+                }
+            }
+            changes
+        };
+        admit(&mut session, "codex", Role::Guest, Client::TUNNEL)?;
+        assert_eq!(told(), [("g1".into(), GuestChange::Joined)]);
+        let busy = admit(&mut session, "codex", Role::Guest, Client::TUNNEL);
+        assert_eq!(busy.err(), Some(JoinError::Full), "g1 is not idle");
+        assert_eq!(told(), []);
+        let Some(entry) = session.guests.entries.first_mut() else {
+            panic!("g1 is in");
+        };
+        let Some(earlier) = entry.seen.checked_sub(EVICT_IDLE) else {
+            panic!("the clock started less than five minutes ago");
+        };
+        entry.seen = earlier;
+        let (g2, _, evicted) = admit(&mut session, "codex", Role::Guest, Client::TUNNEL)?;
+        assert_eq!(
+            (g2.id.as_str(), evicted.map(|g| g.id)),
+            ("g2", Some("g1".into()))
+        );
+        assert_eq!(
+            told(),
+            [
+                ("g1".into(), GuestChange::Left),
+                ("g2".into(), GuestChange::Joined)
+            ],
+            "the leave comes first"
         );
         Ok(())
     }
