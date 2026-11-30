@@ -160,11 +160,9 @@ impl Specialist {
 
 impl Entry {
     fn check(self) -> anyhow::Result<Specialist> {
+        // Not quoted back: a link put under `name` by mistake would be.
         if !valid_name(&self.name) {
-            bail!(
-                "specialist name `{}` must be 1 to {MAX_NAME} letters, digits, or -_.",
-                self.name.escape_default()
-            );
+            bail!("a specialist's name must be 1 to {MAX_NAME} letters, digits, or -_.");
         }
         let description = self.description.trim();
         if description.is_empty()
@@ -186,6 +184,15 @@ impl Entry {
             (None, false) => {
                 if self.command[0].trim().is_empty() {
                     bail!("specialist `{}` has an empty command", self.name);
+                }
+                // A link as the program would be shown by `place`; it
+                // belongs under `link`.
+                if self.command[0].contains("://") {
+                    bail!(
+                        "specialist `{}`'s command is a link, not a program: put a link under \
+                         `link`",
+                        self.name
+                    );
                 }
                 Reach::Command(self.command)
             },
@@ -271,10 +278,14 @@ impl Directory {
     }
 
     fn parse(text: &str) -> anyhow::Result<Self> {
-        let file: File = toml::from_str(text).map_err(|error| parse_error(text, &error))?;
+        let file: File = toml::from_str(text)
+            .map_err(|error| anyhow!("{}", crate::config::parse_error(text, &error)))?;
         let mut directory = Self::default();
-        for entry in file.specialists {
-            directory.add(entry.check()?)?;
+        for (number, entry) in file.specialists.into_iter().enumerate() {
+            let specialist = entry
+                .check()
+                .with_context(|| format!("specialist {} in the file", number + 1))?;
+            directory.add(specialist)?;
         }
         Ok(directory)
     }
@@ -288,24 +299,6 @@ impl Directory {
             toml::to_string(&file)?
         ))
     }
-}
-
-/// Where the file stops parsing, and nothing of its text: the parser shows
-/// the line it stopped on, which may hold a link, and its message can
-/// quote a value of the wrong type.
-fn parse_error(text: &str, error: &toml::de::Error) -> anyhow::Error {
-    let Some(before) = error.span().and_then(|span| text.get(..span.start)) else {
-        return anyhow!("not valid TOML (details withheld: the file holds links)");
-    };
-    let line = before.matches('\n').count() + 1;
-    let column = before
-        .rsplit('\n')
-        .next()
-        .map_or(0, |last| last.chars().count())
-        + 1;
-    anyhow!(
-        "not valid TOML at line {line}, column {column} (details withheld: the file holds links)"
-    )
 }
 
 /// `$XDG_CONFIG_HOME/duet/specialists.toml`, else
@@ -480,5 +473,28 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    /// A link that parses as TOML but sits under the wrong key: `name`
+    /// (quoted back by its check), or the command's program (whose last
+    /// segment `place` shows).
+    #[test]
+    fn a_link_under_the_wrong_key_is_never_shown() {
+        let link = "https://duet.example/j/session/sekrit-token";
+        let entry = |name: &str, reach: &str| {
+            format!("[[specialist]]\nname = \"{name}\"\ndescription = \"d\"\n{reach}\n")
+        };
+        let cases = [
+            entry(link, "command = [\"x\"]"),
+            entry(link, &format!("link = \"{link}\"")),
+            entry("r", &format!("command = [\"{link}\"]")),
+        ];
+        for text in cases {
+            let shown = match Directory::parse(&text) {
+                Ok(directory) => directory.describe(),
+                Err(error) => format!("{error:#} {error:?}"),
+            };
+            assert!(!shown.contains("sekrit"), "{shown}");
+        }
     }
 }

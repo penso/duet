@@ -98,3 +98,88 @@ async fn duet_guests_shows_each_guests_rights() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// `/duet mode` says what the link did, not "guests are now in mode X":
+/// a higher share mode leaves a guest's own mode alone, and a bypass ends
+/// by itself.
+#[tokio::test]
+async fn duet_mode_says_who_keeps_their_own() -> anyhow::Result<()> {
+    let mut rig = with_session().await?;
+    let (events, mut link) = mpsc::channel(4);
+    let rights = Rights::new(Mode::ReadOnly);
+    rights.grant("g1", Mode::Ask, None, Instant::now());
+    rig.proxy.set_share(Share::Open {
+        banner: "Join my live session".into(),
+        about: "Guests read this session.".into(),
+        host_link: None,
+        review_link: None,
+        rights: rights.clone(),
+        room: crate::room::Room::default(),
+        events,
+        ledger: crate::usage::Ledger::new(duet_protocol::usage::Cap::default()),
+    });
+    // The link, as the host runs it: modes set in order, then the list.
+    tokio::spawn(async move {
+        while let Some(event) = link.recv().await {
+            match event {
+                Event::SetMode(mode) => {
+                    rights.set_share_mode(mode, Instant::now());
+                },
+                Event::ListGuests(reply) => {
+                    let _ = reply.send(vec![GuestStatus {
+                        guest: Guest {
+                            id: "g1".into(),
+                            name: "Alex".into(),
+                            client: "codex".into(),
+                            role: Role::Guest,
+                        },
+                        joined_secs: 5,
+                        idle_secs: 1,
+                    }]);
+                },
+                _ => {},
+            }
+        }
+    });
+    let mut replies = Vec::new();
+    for (id, command) in [
+        (3, "/duet mode auto"),
+        (4, "/duet mode bypass"),
+        (5, "/duet mode read-only"),
+    ] {
+        rig.client.send(&prompt(id, command)).await?;
+        // The reply, then the end of the prompt's turn.
+        let mut text = String::new();
+        loop {
+            let said = rig.client.next().await?;
+            if said["id"] == id {
+                break;
+            }
+            text.push_str(
+                said["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .unwrap_or_default(),
+            );
+        }
+        replies.push(text);
+    }
+    // Higher than Alex's own: Alex keeps ask.
+    assert!(
+        replies[0].contains("now in mode auto, but 1 guest keeps a mode of its own"),
+        "{}",
+        replies[0]
+    );
+    // Bypass ends by itself, back to auto.
+    assert!(
+        replies[1].contains("mode bypass for 10 min, then auto"),
+        "{}",
+        replies[1]
+    );
+    // Lower: Alex's own mode is taken back.
+    assert!(
+        replies[2].contains("now in mode read-only, and so is every guest"),
+        "{}",
+        replies[2]
+    );
+    Ok(())
+}

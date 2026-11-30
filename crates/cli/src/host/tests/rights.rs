@@ -7,6 +7,7 @@ use super::*;
 
 mod lease;
 mod listed;
+mod slept;
 mod withheld;
 
 /// A link whose relay is this test: every message the link sends it
@@ -33,6 +34,7 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         conn: Conn::Relay(Box::new(socket)),
         join_link: String::new(),
         review_link: None,
+        screen: Default::default(),
         reviews: ReviewLog::default(),
         host_link: None,
         page: None,
@@ -50,7 +52,7 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         recording: None,
         made_room: Vec::new(),
         close_by: None,
-        expires_at: tokio::time::Instant::now() + Duration::from_secs(24 * 60 * 60),
+        expires_at: crate::clock::now() + Duration::from_secs(24 * 60 * 60),
         ended: watch::Sender::new(false),
         handoff: handoff::State::default(),
     };

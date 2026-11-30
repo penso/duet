@@ -5,8 +5,7 @@
 //! (and the MCP servers it starts) talk to. The service writes its URL and
 //! password to `<state>/opencode/service.json`; clients authenticate with
 //! HTTP basic auth as user `opencode`. The session is the one running now
-//! in this working directory, else the only one there; with several, none
-//! is guessed.
+//! in this working directory; with none or several, none is guessed.
 //!
 //! [`FormSurface`] asks the person in that session's own dialog.
 
@@ -175,12 +174,10 @@ impl Opencode {
 
     async fn find_session(&self, cwd: &str) -> anyhow::Result<String> {
         let sessions = self.get("/api/session", &[("directory", cwd)]).await?;
-        let active = self
-            .get("/api/session/active", &[])
-            .await
-            .unwrap_or_default();
+        // Without the running list no session can be told from another.
+        let active = self.get("/api/session/active", &[]).await?;
         pick_session(&sessions["data"], &active["data"], cwd)
-            .context("opencode has no one session in this directory to share")
+            .context("opencode has no one running session in this directory to share")
     }
 
     /// The session's last messages, newest first.
@@ -248,29 +245,21 @@ fn is_loopback(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// The one running root session in `cwd`; with none running, the only
-/// root session there. Several are never guessed between (the service
-/// does not say which one called): the share falls back to the inbox.
+/// The one running root session in `cwd`. The session that calls `share`
+/// is mid-turn, so running: one that is not is never the caller, even when
+/// it is the only one there. Several running are never guessed between
+/// (the service does not say which one called): the share falls back to
+/// the inbox.
 fn pick_session(sessions: &Value, active: &Value, cwd: &str) -> Option<String> {
-    let candidates: Vec<&Value> = sessions
+    let mut running = sessions
         .as_array()?
         .iter()
         .filter(|session| session["location"]["directory"] == cwd)
         .filter(|session| session["parentID"].is_null())
-        .collect();
-    let running: Vec<&Value> = candidates
-        .iter()
-        .copied()
-        .filter(|session| {
-            session["id"]
-                .as_str()
-                .is_some_and(|id| active.get(id).is_some())
-        })
-        .collect();
-    let (([one], _) | ([], [one])) = (running.as_slice(), candidates.as_slice()) else {
-        return None;
-    };
-    one["id"].as_str().map(str::to_owned)
+        .filter_map(|session| session["id"].as_str())
+        .filter(|id| active.get(id).is_some());
+    let one = running.next()?;
+    running.next().is_none().then(|| one.to_owned())
 }
 
 /// opencode messages, newest first, as conversation text.
@@ -487,13 +476,28 @@ mod tests {
             pick_session(&sessions, &active, "/repo").as_deref(),
             Some("ses_run")
         );
-        // None running: the directory has several, so none is guessed.
-        assert_eq!(pick_session(&sessions, &json!({}), "/repo"), None);
-        assert_eq!(
-            pick_session(&sessions, &json!({}), "/elsewhere").as_deref(),
-            Some("ses_far")
-        );
         assert_eq!(pick_session(&sessions, &json!({}), "/nowhere"), None);
+        Ok(())
+    }
+
+    /// A session that is not running did not call `share`, even when it is
+    /// the only one of the directory: the caller may be listed under
+    /// another directory string, or the running list be out of reach.
+    #[test]
+    fn a_session_not_running_is_never_taken() -> serde_json::Result<()> {
+        let sessions: Value = serde_json::from_str(
+            r#"[
+                {"id":"ses_idle","location":{"directory":"/repo"},"time":{"updated":9}},
+                {"id":"ses_far","location":{"directory":"/elsewhere"},"time":{"updated":5}}
+            ]"#,
+        )?;
+        for active in [
+            json!({}),
+            json!({"ses_far":{"type":"running"}}),
+            json!(null),
+        ] {
+            assert_eq!(pick_session(&sessions, &active, "/repo"), None, "{active}");
+        }
         Ok(())
     }
 

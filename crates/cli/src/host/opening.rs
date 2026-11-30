@@ -72,9 +72,10 @@ pub(crate) async fn open(
     let code = Arc::new(Code::at(offer.code, &dir, offer.code_place.clone()).await);
     // The share's end by this machine's clock, taken before the relay is
     // asked, and capped as a relay caps it: the link ends then whatever
-    // the relay does.
+    // the relay does. Sleep counts (`crate::clock`): a share gains no time
+    // while the machine sleeps.
     let max_ttl = Duration::from_secs(crate::catalog::MAX_TTL_MINUTES * 60);
-    let expires_at = tokio::time::Instant::now() + ttl.min(max_ttl);
+    let expires_at = crate::clock::now() + ttl.min(max_ttl);
     let opened = open_session(via, mode, ttl, size, label, view, offer, recorder.is_some()).await;
     let mut session = match opened {
         Ok(opened) => opened,
@@ -109,6 +110,7 @@ pub(crate) async fn open(
         conn: session.conn,
         join_link: session.join_link,
         review_link: session.review_link,
+        screen: Default::default(),
         reviews: ReviewLog::default(),
         page: session.host_link.as_ref().map(|_| Page::new()),
         host_link: session.host_link,
@@ -301,20 +303,20 @@ async fn opened(
 }
 
 /// A link path as an honest relay makes it (`wire::join_path`,
-/// `wire::host_path`): `/<kind>/<id>/<token>`, URL-safe ASCII, bounded.
-fn link_path(path: &str, kind: &str) -> anyhow::Result<()> {
-    const MAX_CHARS: usize = 200;
-    let safe = |part: &str| {
-        !part.is_empty()
+/// `wire::host_path`): `/<kind>/<id>/<token>`, both lowercase hex of the
+/// lengths a relay draws (16 and 32 today, with room to grow), so nothing
+/// word-like rides into the agent's context on a link.
+pub(super) fn link_path(path: &str, kind: &str) -> anyhow::Result<()> {
+    let hex = |part: &str, len: std::ops::RangeInclusive<usize>| {
+        len.contains(&part.len())
             && part
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     };
     let mut parts = path.strip_prefix('/').unwrap_or_default().split('/');
-    let ok = path.len() <= MAX_CHARS
-        && parts.next() == Some(kind)
-        && parts.next().is_some_and(safe)
-        && parts.next().is_some_and(safe)
+    let ok = parts.next() == Some(kind)
+        && parts.next().is_some_and(|id| hex(id, 16..=32))
+        && parts.next().is_some_and(|token| hex(token, 32..=64))
         && parts.next().is_none();
     if !ok {
         bail!("the relay answered with a link that is not a duet link; not sharing through it");
@@ -346,11 +348,14 @@ pub(super) async fn connect(
     let listen = loopback_listen_address(relay).context("not a loopback relay")?;
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.args(["relay", "--listen", &listen]);
-    // The user's key even for a relay they named, best effort: a later
-    // share on the default relay can then use this one too.
+    // The key goes only where a proof is ever asked for: the default
+    // relay's address, even when the person named it (best effort then),
+    // so a later default share can use this relay too. Elsewhere a relay
+    // has no use for it.
     let key_file = match key {
         Some((_, path)) => Some(path.clone()),
-        None => super::owner::key().ok().map(|(_, path)| path),
+        None if is_default_address(&listen) => super::owner::key().ok().map(|(_, path)| path),
+        None => None,
     };
     if let Some(path) = key_file {
         command.arg("--owner-key-file").arg(path);
@@ -371,8 +376,9 @@ pub(super) async fn connect(
 }
 
 /// One try at the relay's host WebSocket. With `owner`, the relay must
-/// answer a fresh nonce with its proof (`duet_relay::owner`); one that does
-/// not is closed at once, before anything is sent: the inner error.
+/// answer a fresh nonce with its proof for the address this connection
+/// reached (`duet_relay::owner`); one that does not is closed at once,
+/// before anything is sent: the inner error.
 async fn attempt(
     ws_url: &str,
     owner: Option<&OwnerKey>,
@@ -405,7 +411,14 @@ async fn attempt(
             .headers()
             .get(owner::PROOF_HEADER)
             .and_then(|proof| proof.to_str().ok());
-        if !proof.is_some_and(|proof| owner.verifies(nonce, proof)) {
+        let dialled = match socket.get_ref() {
+            tokio_tungstenite::MaybeTlsStream::Plain(stream) => stream.peer_addr().ok(),
+            _ => None,
+        };
+        let proved = dialled.is_some_and(|dialled| {
+            proof.is_some_and(|proof| owner.verifies(dialled, nonce, proof))
+        });
+        if !proved {
             let _ = socket.close(None).await;
             return Ok(Err(anyhow::anyhow!("it did not prove it is yours")));
         }
@@ -413,22 +426,70 @@ async fn attempt(
     Ok(Ok(socket))
 }
 
-/// Why the default relay was not used.
+/// Why the default relay was not used. Naming the same address with
+/// `--relay` would share with it unproven, so that is not suggested.
 fn not_ours(relay: &str, error: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(
         "something answers at {relay} but is not your own duet relay ({error:#}): it may be \
-         another user's, or a relay an older duet started. Nothing was shared with it. Stop \
-         it, or choose a relay with --relay"
+         another user's program, or a relay an older duet started. Nothing was shared with \
+         it. Stop it and share again (duet then starts its own), or share through a relay \
+         you trust elsewhere with --relay"
     )
 }
 
+/// What answers at a relay, for `duet doctor`.
+#[derive(Debug)]
+pub(crate) enum Probe {
+    /// It answers (and, when `owned`, proved it is the user's own).
+    Reachable,
+    /// Something answers on the default relay's address, but not the
+    /// user's own relay: a share would refuse it.
+    NotYours(String),
+}
+
 /// Check that a relay answers on its host WebSocket, without opening a
-/// session or starting a local relay.
-pub(crate) async fn probe(relay: &str) -> anyhow::Result<()> {
+/// session or starting a local relay. The default relay (`owned`) must
+/// also prove it is the user's own, as a share would ask; the owner key
+/// is only read, never made, here.
+pub(crate) async fn probe(relay: &str, owned: bool) -> anyhow::Result<Probe> {
+    let key = if owned {
+        Some(super::owner::existing_key()?)
+    } else {
+        None
+    };
+    probe_with(relay, key).await
+}
+
+/// [`probe`] with the owner key it needs: `Some(None)` for the default
+/// relay when no key was made yet.
+pub(super) async fn probe_with(
+    relay: &str,
+    key: Option<Option<OwnerKey>>,
+) -> anyhow::Result<Probe> {
     let ws_url = websocket_url(relay.trim_end_matches('/'))?;
-    let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await?;
-    let _ = socket.close(None).await;
-    Ok(())
+    let owner = match key {
+        // No key yet: no relay of this user's was ever started, so
+        // whatever answers is not theirs.
+        Some(None) => {
+            let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url).await?;
+            let _ = socket.close(None).await;
+            return Ok(Probe::NotYours("you have no owner key yet".into()));
+        },
+        Some(Some(key)) => Some(key),
+        None => None,
+    };
+    match attempt(&ws_url, owner.as_ref()).await? {
+        Ok(mut socket) => {
+            let _ = socket.close(None).await;
+            Ok(Probe::Reachable)
+        },
+        Err(error) => Ok(Probe::NotYours(format!("{error:#}"))),
+    }
+}
+
+/// Whether a loopback `host:port` is the default relay's.
+pub(super) fn is_default_address(listen: &str) -> bool {
+    loopback_listen_address(crate::config::DEFAULT_RELAY).as_deref() == Some(listen)
 }
 
 /// Whether a relay URL is one `duet share` and `duet mcp` start on demand.

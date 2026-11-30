@@ -45,8 +45,9 @@ mod owner;
 mod record;
 mod route;
 mod text;
+mod withhold;
 
-pub(crate) use opening::{Offer, open, probe, starts_on_demand};
+pub(crate) use opening::{Offer, Probe, open, probe, starts_on_demand};
 pub(crate) use record::Closer;
 pub(crate) use route::Ended;
 #[cfg(test)]
@@ -211,6 +212,9 @@ pub(crate) struct Link {
     /// The reviewer link, when asked for: reviewers read and post reviews,
     /// never type.
     pub(crate) review_link: Option<String>,
+    /// The screen's output with the guests' link withheld, on a share
+    /// with reviewers.
+    screen: withhold::Screen,
     /// What reviewers said.
     pub(crate) reviews: ReviewLog,
     /// The private host page's link, from relays that serve one. A secret
@@ -239,9 +243,10 @@ pub(crate) struct Link {
     /// When the link must stop sending and finish, once its share ends:
     /// see [`Link::closer`].
     close_by: Option<oneshot::Receiver<Instant>>,
-    /// When the share's TTL runs out by this machine's clock: the link
-    /// ends then, whatever the relay does.
-    expires_at: Instant,
+    /// When the share's TTL runs out by this machine's clock, sleep
+    /// counted (`crate::clock`): the link ends then, whatever the relay
+    /// does.
+    expires_at: std::time::Instant,
     /// Set once the share is over, for the tasks it spawned ([`Ended`]).
     ended: watch::Sender<bool>,
     /// Whether the agent was done with its turn, as its source last said.
@@ -302,7 +307,7 @@ impl Link {
         let served = tokio::select! {
             biased;
             () = record::deadline(close_by) => None,
-            () = tokio::time::sleep_until(expires_at) => {
+            () = crate::clock::sleep_until(expires_at) => {
                 expired = true;
                 Some(Ok(()))
             },
@@ -331,8 +336,7 @@ impl Link {
     ) -> anyhow::Result<()> {
         // A share that starts in bypass ends it like any other.
         if let Some((lease, until)) = self.rights.share_lease() {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            arm_lease(lease, left, events_tx);
+            arm_lease(lease, until, events_tx);
         }
         let mut usage = ledger.subscribe();
         // What changed before this link subscribed is told now, not at the
@@ -377,7 +381,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
-        let change = self.rights.set_share_mode(mode, std::time::Instant::now());
+        let change = self.rights.set_share_mode(mode, crate::clock::now());
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         for guest in change.taken_back {
             self.conn
@@ -385,10 +389,10 @@ impl Link {
                 .await?;
         }
         let mut note = format!("guests are now in mode {mode}");
-        if let Some((lease, restore)) = change.lease {
+        if let Some((lease, restore, until)) = change.lease {
             let minutes = BYPASS_LEASE.as_secs().div_ceil(60);
             note.push_str(&format!(" for {minutes} min, then {restore}"));
-            arm_lease(lease, BYPASS_LEASE, events_tx);
+            arm_lease(lease, until, events_tx);
         }
         if change.others_keep_theirs {
             note.push_str(", but for guests with a mode of their own");
@@ -406,7 +410,12 @@ impl Link {
         supervisor: &Supervisor,
     ) -> anyhow::Result<bool> {
         match event {
-            Event::Output(bytes) => {
+            Event::Output(mut bytes) => {
+                // Reviewers read the screen: the guests' link there (the
+                // person showing it, say) would let them join as guests.
+                if self.review_link.is_some() {
+                    self.screen.withhold(&self.join_link, &mut bytes);
+                }
                 self.record(Entry::Output(&bytes), supervisor).await;
                 self.conn.output(bytes).await?;
             },
@@ -414,7 +423,7 @@ impl Link {
                 // Reviewers read the conversation too: the guests' link
                 // there would let them join as guests.
                 let text = match self.review_link {
-                    Some(_) => withhold_link(text, &self.join_link),
+                    Some(_) => withhold::conversation(text, &self.join_link),
                     None => text,
                 };
                 self.handoff.conversation.clone_from(&text);
@@ -454,11 +463,7 @@ impl Link {
                 self.set_mode(next, events_tx, supervisor).await?;
             },
             Event::SetMode(mode) => self.set_mode(mode, events_tx, supervisor).await?,
-            Event::LeaseEnd { lease } => {
-                if let Some(restore) = self.rights.lease_end(lease) {
-                    self.set_mode(restore, events_tx, supervisor).await?;
-                }
-            },
+            Event::LeaseEnd { lease } => self.lease_end(lease, supervisor).await?,
             Event::GuestMode {
                 guest,
                 who,
@@ -569,7 +574,7 @@ impl Link {
                         .done(request_id, Outcome::Unsupported, supervisor)
                         .await;
                 }
-                let now = std::time::Instant::now();
+                let now = crate::clock::now();
                 if let Err(over) = self.rights.request(guest.as_ref(), now) {
                     return self
                         .over_rate(request_id, guest.as_ref(), over, supervisor)
@@ -612,7 +617,7 @@ impl Link {
                     guests::who(guest.as_ref())
                 );
                 self.record(Entry::Event(&asks), supervisor).await;
-                let now = std::time::Instant::now();
+                let now = crate::clock::now();
                 if let Err(over) = self.rights.request(guest.as_ref(), now) {
                     return self
                         .over_rate(request_id, guest.as_ref(), over, supervisor)
@@ -677,10 +682,7 @@ impl Link {
                 // Only a share that asked for reviewers takes their notes.
                 if self.review_link.is_none() {
                     tracing::debug!("review note on a share without reviewers, dropped");
-                } else if let Err(over) = self
-                    .rights
-                    .request(guest.as_ref(), std::time::Instant::now())
-                {
+                } else if let Err(over) = self.rights.request(guest.as_ref(), crate::clock::now()) {
                     // A reviewer's notes count against its requests a
                     // minute, so it cannot flood the person with them.
                     self.review_over_rate(guest.as_ref(), &over, supervisor)
@@ -747,7 +749,7 @@ impl Link {
             } => {
                 // A read can ask the person, and runs git: it counts
                 // against the guest's requests a minute like input does.
-                if let Err(over) = self.rights.request(Some(&guest), std::time::Instant::now()) {
+                if let Err(over) = self.rights.request(Some(&guest), crate::clock::now()) {
                     return self
                         .code_over_rate(request_id, &guest, over, supervisor)
                         .await;
@@ -871,36 +873,13 @@ pub(crate) const EXPIRED: &str = "the share expired; guests can no longer join";
 /// How long closing the connection may take once the share ended.
 const CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
-/// End the share's bypass `lease` after `left`.
-fn arm_lease(lease: u64, left: Duration, events_tx: &mpsc::Sender<Event>) {
+/// End the share's bypass `lease` at `until`, sleep counted.
+fn arm_lease(lease: u64, until: std::time::Instant, events_tx: &mpsc::Sender<Event>) {
     let events_tx = events_tx.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(left).await;
+        crate::clock::sleep_until(until).await;
         let _ = events_tx.send(Event::LeaseEnd { lease }).await;
     });
-}
-
-/// What stands in for the guests' join link in a conversation reviewers
-/// read.
-const WITHHELD: &str = "[guest link withheld]";
-
-/// `text` without `join_link`, or its token wherever it shows alone
-/// (wrapped, or quoted apart from the rest of the link).
-fn withhold_link(text: String, join_link: &str) -> String {
-    let mut text = text;
-    if !join_link.is_empty() && text.contains(join_link) {
-        text = text.replace(join_link, WITHHELD);
-    }
-    let token = join_link
-        .rsplit('/')
-        .next()
-        .filter(|token| token.len() >= 16);
-    if let Some(token) = token
-        && text.contains(token)
-    {
-        text = text.replace(token, WITHHELD);
-    }
-    text
 }
 
 /// What a guest joined as; a relay that predates roles has only guests.

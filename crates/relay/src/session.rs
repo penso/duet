@@ -54,7 +54,7 @@ const SCROLLBACK_LINES: usize = 0;
 
 /// Largest screen the relay emulates. Hosts are untrusted, and vt100 keeps
 /// every cell of the screen, and of the alternate screen once used; the
-/// relay's screen budget ([`crate::budget`]) bounds them all together.
+/// relay's memory budget ([`crate::budget`]) bounds them all together.
 const MAX_COLS: u16 = 400;
 const MAX_ROWS: u16 = 200;
 
@@ -76,8 +76,9 @@ pub(crate) struct Session {
     /// The host said it records the session; guests are told.
     pub(crate) recorded: bool,
     pub(crate) screen: vt100::Parser,
-    /// What the screen holds of the relay's screen budget.
-    pub(crate) screen_budget: Reservation,
+    /// What the session holds of the relay's memory budget: its fixed part,
+    /// its screen, and its handoff offer.
+    pub(crate) memory: Reservation,
     /// Whether the host was told a resize did not fit: once is enough, a
     /// dragged window resizes many times.
     told_no_room: bool,
@@ -156,7 +157,7 @@ impl Session {
                 let (rows, cols) = dims(size);
                 emulator(rows, cols)
             },
-            screen_budget: Reservation::default(),
+            memory: Reservation::default(),
             told_no_room: false,
             audit: Audit::default(),
             desk: Desk::default(),
@@ -256,7 +257,7 @@ impl Session {
     /// session, as broken output does.
     fn resize(&mut self, size: TermSize) -> Applied {
         let (rows, cols) = dims(size);
-        if !self.screen_budget.grow_to(rows.get(), cols.get()) {
+        if self.memory.grow_to(rows.get(), cols.get()).is_err() {
             if std::mem::replace(&mut self.told_no_room, true) {
                 return Applied::Continue;
             }
@@ -339,7 +340,14 @@ impl Session {
             HostMessage::Handoff { guest, package } => {
                 let bytes = package.size();
                 self.audit.handoff_offered(guest.as_deref(), bytes);
-                self.handoff = Offer::new(guest, *package);
+                // The earlier offer goes either way; the new one stays
+                // only within its limits and the relay's memory budget.
+                self.handoff = None;
+                let offer = Offer::new(guest, *package);
+                let held = self
+                    .memory
+                    .hold_handoff(offer.as_ref().map_or(0, |_| bytes));
+                self.handoff = offer.filter(|_| held);
                 let kept = self.handoff.is_some();
                 if kept {
                     self.changes.bump(Change::Handoff);
@@ -456,6 +464,10 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        budget::{MemoryBudget, PER_ADDRESS_SHARE, screen_bytes},
+        limits::IpKey,
+    };
 
     #[test]
     fn sizes_are_clamped() {
@@ -507,14 +519,50 @@ mod tests {
         assert_eq!(session.screen.screen().scrollback_capacity(), 0);
     }
 
+    /// A 20x4 session from one address, which may hold `share` bytes of
+    /// the relay's budget.
+    fn budget_session(share: usize) -> (Arc<MemoryBudget>, Session) {
+        let budget = MemoryBudget::new(share * PER_ADDRESS_SHARE);
+        let mut session = session(TermSize { cols: 20, rows: 4 });
+        let address = IpKey::of(std::net::Ipv4Addr::LOCALHOST.into());
+        let Ok(mut reservation) = budget.reserve(address, 0) else {
+            panic!("an empty reservation fits");
+        };
+        assert!(
+            reservation.grow_to(4, 20).is_ok(),
+            "the budget has room for the screen"
+        );
+        session.memory = reservation;
+        (budget, session)
+    }
+
+    /// A handoff is memory the host makes the relay keep: an offer past
+    /// what the budget has left is not kept, and the host is told.
+    #[test]
+    fn a_handoff_past_the_relays_budget_is_not_kept() {
+        let offer = |note: &str| HostMessage::Handoff {
+            guest: None,
+            package: Box::new(duet_protocol::handoff::Package {
+                from: "claude".into(),
+                conversation: note.repeat(2_000),
+                ..Default::default()
+            }),
+        };
+        let (_budget, mut session) = budget_session(screen_bytes(4, 20) + 8_000);
+        let kept = |applied| matches!(applied, Applied::Reply(RelayMessage::HandoffOffered { kept }) if kept);
+        assert!(kept(session.apply(offer("ab"))), "4 KB fits");
+        assert!(kept(session.apply(offer("abc"))), "6 KB fits in its place");
+        assert!(!kept(session.apply(offer("abcde"))), "10 KB does not");
+        assert!(session.handoff.is_none(), "and the earlier offer is gone");
+        assert!(
+            kept(session.apply(offer("ab"))),
+            "what it held is free again"
+        );
+    }
+
     #[test]
     fn a_resize_past_the_relays_budget_keeps_the_size() {
-        let budget = crate::budget::ScreenBudget::new(crate::budget::screen_bytes(10, 20));
-        let mut session = session(TermSize { cols: 20, rows: 4 });
-        let Some(reservation) = budget.reserve(4, 20) else {
-            panic!("the budget has room for the screen");
-        };
-        session.screen_budget = reservation;
+        let (_budget, mut session) = budget_session(screen_bytes(10, 20));
         let grow = |rows| HostMessage::Resize {
             size: TermSize { cols: 20, rows },
         };

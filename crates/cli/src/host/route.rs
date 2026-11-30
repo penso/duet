@@ -179,8 +179,9 @@ impl Route {
         if let (Sink::Sheprd(chat), Input::Prompt { text }) = (&self.sink, &input)
             && chat.takes_guests()
         {
-            // Sheprd asks and delivers itself, and its protocol has no way
-            // to withdraw a question: a share already over sends nothing.
+            // Sheprd asks and delivers itself, and its protocol (revision
+            // 6) has no way to withdraw a guest prompt: a share already
+            // over sends nothing.
             if self.ended.is_over() {
                 return self.done(request_id, Outcome::Denied).await;
             }
@@ -198,7 +199,22 @@ impl Route {
             {
                 return self.refuse_for_cap(request_id, guest, usage, note).await;
             }
-            let outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked).await;
+            // The share may end while the person decides. Sheprd keeps
+            // the prompt in its dialog, and a yes there still sends it to
+            // the agent: duet stops waiting, counts and tells the guest
+            // nothing more, and tells the person to deny it there.
+            let outcome = tokio::select! {
+                biased;
+                () = self.ended.over() => {
+                    self.supervisor.note(format!(
+                        "the share ended; {}'s prompt still waits in Sheprd: deny it there, \
+                         as allowing it still sends it to the agent",
+                        asked.who
+                    ));
+                    Some(Outcome::Denied)
+                },
+                outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked) => outcome,
+            };
             if outcome != Some(Outcome::Done) {
                 self.ledger.withdraw(guest.as_ref(), &input, text);
             }

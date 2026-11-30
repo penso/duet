@@ -53,7 +53,7 @@ async fn a_recorded_share_opens_only_where_guests_are_told() -> anyhow::Result<(
     };
 
     // A relay that predates recording leaves `recorded` out.
-    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#).await?;
     let refused = open_at(old, store())
         .await
         .err()
@@ -64,11 +64,11 @@ async fn a_recorded_share_opens_only_where_guests_are_told() -> anyhow::Result<(
         "no recording is left behind"
     );
     // Not recording, the same relay is fine.
-    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#).await?;
     assert!(open_at(old, None).await?.recording.is_none());
 
     let current =
-        relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t","recorded":true}"#)
+        relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","recorded":true}"#)
             .await?;
     let link = open_at(current, store()).await?;
     assert!(link.recording.as_ref().is_some_and(|path| path.exists()));
@@ -106,7 +106,7 @@ async fn only_a_share_that_opens_removes_old_recordings() -> anyhow::Result<()> 
             .await
         }
     };
-    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t"}"#).await?;
+    let old = relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#).await?;
     assert!(open_at(old).await.is_err());
     assert_eq!(
         Store::at(dir.clone()).list()?.len(),
@@ -115,7 +115,7 @@ async fn only_a_share_that_opens_removes_old_recordings() -> anyhow::Result<()> 
     );
 
     let current =
-        relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/s/t","recorded":true}"#)
+        relay_opening(r#"{"type":"opened","session_id":"s","join_path":"/j/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","recorded":true}"#)
             .await?;
     let link = open_at(current).await?;
     assert_eq!(link.made_room, ["2000-01-01_00-00-00_x.cast"]);
@@ -194,6 +194,7 @@ async fn recording_link(conn: Conn, name: &str) -> anyhow::Result<(Link, PathBuf
         conn,
         join_link: String::new(),
         review_link: None,
+        screen: Default::default(),
         reviews: ReviewLog::default(),
         idle: None,
         room: Room::default(),
@@ -211,7 +212,7 @@ async fn recording_link(conn: Conn, name: &str) -> anyhow::Result<(Link, PathBuf
         recording: Some(path.clone()),
         made_room: Vec::new(),
         close_by: None,
-        expires_at: Instant::now() + Duration::from_secs(24 * 60 * 60),
+        expires_at: crate::clock::now() + Duration::from_secs(24 * 60 * 60),
         ended: watch::Sender::new(false),
         handoff: handoff::State::default(),
     };

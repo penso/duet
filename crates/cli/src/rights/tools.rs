@@ -7,7 +7,7 @@
 //! or rule) is asked of the person first, on the share's surfaces; with
 //! nobody to ask, it is refused. Taking rights away never asks.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use duet_protocol::{
     Mode,
@@ -75,34 +75,42 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
         ));
     }
     let lasting = lasting(mode, args.minutes)?;
-    let now = Instant::now();
-    let current = share.rights.mode_of(Some(&guest), now);
+    let now = crate::clock::now();
     let share_mode = share.rights.share_mode();
+    let keeps = share.rights.lasting_share_mode();
     let who = guests::who(Some(&guest));
-    // A mode above the share's is asked even when the guest has it now:
-    // renewing it is giving it again. A time-boxed mode ends on the
-    // share's, so that end counts too: a short read-only lease on a guest
-    // held below the share would otherwise lift its restriction unasked.
-    let after = if lasting.is_some() {
-        share_mode
+    // Judged twice: against what the guest and the share have now, and
+    // against what they keep once a running share bypass ends, which
+    // takes no guest's own mode back (`Rights::lease_end`). So a grant
+    // made during a bypass is asked as it would be without it, and one
+    // whose time box ends inside the bypass counts that bypass.
+    let (more_now, bypass_now) = gives(
+        mode,
+        lasting,
+        share_mode,
+        share.rights.mode_of(Some(&guest), now),
+    );
+    let (more_later, bypass_later) = gives(
+        mode,
+        lasting,
+        keeps,
+        share.rights.lasting_mode_of(Some(&guest), now),
+    );
+    let then = if keeps == share_mode {
+        format!("the share's mode, {share_mode}")
     } else {
-        mode.unwrap_or(share_mode)
+        format!("the share's mode, {share_mode} until its bypass ends, then {keeps}")
     };
-    let gives_more = mode.unwrap_or(share_mode) > current
-        || after > current
-        || mode.is_some_and(|m| m > share_mode);
-    if gives_more {
+    if more_now || more_later {
         let change = match (mode, lasting) {
             (Some(mode), Some(lasting)) => format!(
-                "give {who} mode {mode} for {} min, then the share's mode, {share_mode}",
+                "give {who} mode {mode} for {} min, then {then}",
                 lasting.as_secs().div_ceil(60)
             ),
             (Some(mode), None) => format!("give {who} mode {mode}"),
-            (None, _) => format!("put {who} back on the share's mode, {share_mode}"),
+            (None, _) => format!("put {who} back on {then}"),
         };
-        // Bypass now, or on a bypass share when the time box ends.
-        let bypass = mode.unwrap_or(share_mode) == Mode::Bypass || after == Mode::Bypass;
-        confirm(share, change, bypass).await?;
+        confirm(share, change, bypass_now || bypass_later).await?;
     }
     send(
         share,
@@ -116,7 +124,7 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
     .await?;
     Ok(match (mode, lasting) {
         (Some(mode), Some(lasting)) => format!(
-            "{} ({}) now has mode {mode} for {} min, then goes back to the share's mode.",
+            "{} ({}) now has mode {mode} for {} min, then goes back to {then}.",
             guest.name,
             guest.id,
             lasting.as_secs().div_ceil(60)
@@ -127,6 +135,25 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
             guest.name, guest.id
         ),
     })
+}
+
+/// Whether giving a guest `mode` (`None`: the share's) for `lasting`
+/// gives it more than `current`, on a share in `share_mode`, and whether
+/// what it gives is bypass. A mode above the share's is more even when
+/// the guest has it now: renewing it is giving it again. A time-boxed
+/// mode ends on the share's, so that end counts too: a short read-only
+/// lease on a guest held below the share would otherwise lift its
+/// restriction unasked.
+fn gives(
+    mode: Option<Mode>,
+    lasting: Option<Duration>,
+    share_mode: Mode,
+    current: Mode,
+) -> (bool, bool) {
+    let now = mode.unwrap_or(share_mode);
+    let after = if lasting.is_some() { share_mode } else { now };
+    let more = now > current || after > current || mode.is_some_and(|m| m > share_mode);
+    (more, more && (now == Mode::Bypass || after == Mode::Bypass))
 }
 
 /// How long a guest keeps its own mode: as asked, and bypass never for
@@ -231,7 +258,7 @@ pub(crate) fn describe_list(
             rights.describe_share()
         );
     }
-    let now = Instant::now();
+    let now = crate::clock::now();
     let rows: Vec<String> = guests
         .iter()
         .map(|status| {
@@ -334,6 +361,8 @@ async fn send(share: &Share<'_>, event: Event) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use duet_protocol::guest::Guest;
 
     use super::*;
@@ -427,6 +456,38 @@ mod tests {
         ));
     }
 
+    /// A guest's own mode given during a share bypass outlasts it, so it
+    /// is asked against what the guest keeps after it, not against the
+    /// bypass; a lowering still is not. The reply says where it goes back.
+    #[tokio::test]
+    async fn a_guest_mode_given_during_bypass_is_asked_against_the_lasting_one() {
+        let supervisor = Supervisor::default();
+        let rights = Rights::new(Mode::ReadOnly);
+        rights.set_share_mode(Mode::Bypass, crate::clock::now());
+        let (events, mut seen) = fake_share(vec![alex()]);
+        let share = Share {
+            events: &events,
+            rights: &rights,
+            supervisor: &supervisor,
+        };
+        for (raise, minutes) in [("auto", None), ("bypass", Some(60)), ("ask", Some(5))] {
+            let refused = guest_mode(&share, args(Some("g1"), raise, minutes)).await;
+            assert!(
+                refused.is_err_and(|e| e.contains("needs the user's yes")),
+                "{raise} for g1 during a bypass was not asked"
+            );
+        }
+        assert!(seen.try_recv().is_err(), "nothing changed");
+        let lowered = guest_mode(&share, args(Some("g1"), "read-only", Some(5))).await;
+        assert_eq!(
+            lowered.as_deref(),
+            Ok(
+                "Alex (g1) now has mode read-only for 5 min, then goes back to the share's mode, \
+                 bypass until its bypass ends, then read-only."
+            )
+        );
+    }
+
     #[tokio::test]
     async fn more_rights_need_the_persons_yes() -> anyhow::Result<()> {
         let (surface, mut asked, _notes, _live) = live_channel();
@@ -451,7 +512,9 @@ mod tests {
         let granted = guest_mode(&share, args(Some("g1"), "auto", Some(5))).await;
         assert_eq!(
             granted.as_deref(),
-            Ok("Alex (g1) now has mode auto for 5 min, then goes back to the share's mode.")
+            Ok(
+                "Alex (g1) now has mode auto for 5 min, then goes back to the share's mode, read-only."
+            )
         );
         assert_eq!(
             answering.await?.as_deref(),

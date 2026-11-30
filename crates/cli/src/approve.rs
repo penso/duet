@@ -263,9 +263,12 @@ pub(crate) async fn client(socket: &Path) -> anyhow::Result<()> {
         &mut out,
         "duet approvals. m cycle guest mode · q quit (guests then cannot type)",
     )?;
-    let mut pane = Pane::new(ARM_AFTER, Instant::now());
+    let mut pane = Pane::new(ARM_AFTER, Instant::now(), pane_size());
+    let mut resized =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     loop {
         let printed = tokio::select! {
+            Some(()) = resized.recv() => pane.resize(pane_size(), Instant::now()),
             line = lines.next_line() => {
                 let Some(line) = line? else {
                     say(&mut out, "the share ended")?;
@@ -317,6 +320,15 @@ async fn reply(write: &mut OwnedWriteHalf, message: &FromApprover) -> anyhow::Re
     line.push('\n');
     write.write_all(line.as_bytes()).await?;
     Ok(())
+}
+
+/// The pane's columns and rows, when it prints to a terminal; with none,
+/// no key answers, as nothing tells what the person sees.
+fn pane_size() -> Option<(u16, u16)> {
+    std::io::stdout()
+        .is_terminal()
+        .then(crossterm::terminal::size)
+        .and_then(Result::ok)
 }
 
 fn say(out: &mut impl Write, text: &str) -> std::io::Result<()> {

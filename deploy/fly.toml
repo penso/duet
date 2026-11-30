@@ -43,6 +43,9 @@ primary_region = "cdg"
   port = 9091
   path = "/metrics"
 
+# Sessions hold at most DUET_MAX_SESSION_MIB (256 MiB by default) of this,
+# and the relay's other buffers fit in the rest (docs/deploy.md, Limits):
+# raise both together.
 [[vm]]
   size = "shared-cpu-1x"
   memory = "512mb"

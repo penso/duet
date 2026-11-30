@@ -46,9 +46,21 @@ pub(crate) struct Following {
 }
 
 /// Follow the transcript `format` finds, or `None` when there is none.
-/// What the agent spends is charged through `meter`.
-pub(crate) fn follow(mut format: impl Format, agent: &str, meter: Meter) -> Option<Following> {
-    let path = format.locate()?;
+/// What the agent spends is charged through `meter`. Finding it can mean
+/// listing another process's open files, so it runs off the async
+/// threads.
+pub(crate) async fn follow(
+    mut format: impl Format,
+    agent: &str,
+    meter: Meter,
+) -> Option<Following> {
+    let (format, path) = tokio::task::spawn_blocking(move || {
+        let path = format.locate();
+        (format, path)
+    })
+    .await
+    .ok()?;
+    let path = path?;
     let (updates, conversation) = watch::channel(Rendered::default());
     let agent = agent.to_owned();
     let first = path.clone();
@@ -234,5 +246,31 @@ mod tests {
         assert_eq!(content_text(&content), "one\ntwo");
         assert_eq!(content_text(&json!("plain")), "plain");
         assert_eq!(content_text(&json!(3)), "");
+    }
+
+    /// A format whose search blocks, as listing a process's open files can.
+    struct Slow;
+
+    impl Format for Slow {
+        fn locate(&mut self) -> Option<PathBuf> {
+            std::thread::sleep(Duration::from_millis(400));
+            None
+        }
+
+        fn apply(&mut self, _record: &Value, _conversation: &mut Conversation) {}
+    }
+
+    /// Finding the transcript never stalls the share's async runtime (on
+    /// one thread here, as `#[tokio::test]` runs): other tasks go on.
+    #[tokio::test]
+    async fn finding_a_transcript_does_not_block_the_runtime() {
+        let start = std::time::Instant::now();
+        let other = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            start.elapsed()
+        });
+        assert!(follow(Slow, "agent", Meter::none()).await.is_none());
+        let ran_after = other.await.unwrap_or(Duration::MAX);
+        assert!(ran_after < Duration::from_millis(300), "{ran_after:?}");
     }
 }

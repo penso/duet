@@ -68,3 +68,30 @@ async fn the_persons_duet_still_runs_after_a_client_note() -> anyhow::Result<()>
     assert!(matches!(event, Some(Event::SetMode(Mode::ReadOnly))));
     Ok(())
 }
+
+/// A note naming a guest however its tag is written: single quotes, a
+/// line break, spaces round `=`, another case, `author="guest"`, a `>`
+/// inside a quoted value before the mark. None runs as a command.
+#[tokio::test]
+async fn a_guest_mark_written_any_way_is_not_a_command() -> anyhow::Result<()> {
+    let body = "\nBob wrote it: a guest.\n</sheprd>";
+    for tag in [
+        "<sheprd guest='Bob (g2)' tool='duet'>",
+        "<sheprd\nguest=\"Bob (g2)\"\ntool=\"duet\">",
+        "<sheprd guest = \"Bob (g2)\">",
+        "<sheprd\tGUEST=Bob>",
+        "<sheprd author=\"guest\" name=\"Bob (g2)\">",
+        "<sheprd author='Guest'>",
+        "<sheprd tool=\"a>b\" guest=\"Bob (g2)\">",
+    ] {
+        let mut rig = with_session().await?;
+        let mut events = open_share(&rig, Mode::Ask);
+        rig.client
+            .send(&noted(7, &format!("{tag}{body}"), "/duet stop"))
+            .await?;
+        let sent = rig.agent.next().await?;
+        assert_eq!(sent["params"]["prompt"][1]["text"], "/duet stop", "{tag}");
+        assert!(events.try_recv().is_err(), "ran for {tag:?}");
+    }
+    Ok(())
+}

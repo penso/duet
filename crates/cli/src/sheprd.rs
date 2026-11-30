@@ -178,19 +178,26 @@ impl SheprdChat {
         command: Command,
         timeout: Duration,
     ) -> anyhow::Result<Option<Rejection>> {
+        /// Forgets the command's waiter however the wait ends, a caller
+        /// that stops waiting (the share ended) included.
+        struct Forget<'a>(&'a Waiting, CommandId);
+        impl Drop for Forget<'_> {
+            fn drop(&mut self) {
+                lock(self.0).remove(&self.1);
+            }
+        }
         let id = CommandId::random();
         let (tx, rx) = oneshot::channel();
         lock(&self.waiting).insert(id, tx);
+        let _forget = Forget(&self.waiting, id);
         let message = ClientMessage::Command { command, id };
         let writer = Arc::clone(&self.writer);
         let written =
             tokio::task::spawn_blocking(move || write_frame(&mut *lock(&writer), &message)).await;
         if !matches!(written, Ok(Ok(()))) {
-            lock(&self.waiting).remove(&id);
             bail!("could not write to the chat");
         }
         let answer = tokio::time::timeout(timeout, rx).await;
-        lock(&self.waiting).remove(&id);
         match answer {
             Ok(Ok(rejection)) => Ok(rejection),
             Ok(Err(_)) => bail!("the chat closed"),
@@ -204,6 +211,16 @@ impl SheprdChat {
 #[cfg(test)]
 pub(crate) fn fake_chat(
     answer: Option<Rejection>,
+) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
+    fake_chat_after(answer, Duration::ZERO)
+}
+
+/// [`fake_chat`], answering each command only `after` it came: the person
+/// taking that long to decide in Sheprd's dialog.
+#[cfg(test)]
+pub(crate) fn fake_chat_after(
+    answer: Option<Rejection>,
+    after: Duration,
 ) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
     let (ours, mut theirs) = UnixStream::pair()?;
     let (seen, commands) = std::sync::mpsc::channel();
@@ -219,6 +236,7 @@ pub(crate) fn fake_chat(
                 continue;
             };
             let _ = seen.send(command);
+            std::thread::sleep(after);
             let ack = ServerMessage::Ack {
                 id,
                 rejected: answer,

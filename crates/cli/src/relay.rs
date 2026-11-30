@@ -55,10 +55,15 @@ pub(crate) struct RelayArgs {
     #[arg(long, env = "DUET_IDLE_TIMEOUT_MINUTES", default_value_t = defaults().idle_timeout.as_secs() / 60,
           value_parser = clap::value_parser!(u64).range(1..))]
     idle_timeout_minutes: u64,
-    /// Memory all sessions' screens may hold together, in MiB; a share
-    /// that does not fit is refused.
-    #[arg(long, env = "DUET_MAX_SCREEN_MIB", default_value_t = defaults().max_screen_mib)]
-    max_screen_mib: usize,
+    /// Memory all sessions may hold together, in MiB (screens, handoffs,
+    /// queues, the frame being read); a share that does not fit is refused.
+    /// Default: 256.
+    #[arg(long, env = "DUET_MAX_SESSION_MIB")]
+    max_session_mib: Option<usize>,
+    /// The name `--max-session-mib` had when it counted screens only;
+    /// still read, so an older deployment keeps its setting.
+    #[arg(long, env = "DUET_MAX_SCREEN_MIB", hide = true)]
+    max_screen_mib: Option<usize>,
     /// Set by `duet share` and `duet mcp` when they start this relay on
     /// demand: the file with the user's owner key, so the relay can prove
     /// to them that it is theirs (`duet_relay::owner`).
@@ -87,7 +92,10 @@ impl RelayArgs {
                 max_body_bytes: self.max_body_bytes,
                 host_bytes_per_sec: self.host_bytes_per_sec,
                 idle_timeout: Duration::from_secs(self.idle_timeout_minutes.saturating_mul(60)),
-                max_screen_mib: self.max_screen_mib,
+                max_session_mib: self
+                    .max_session_mib
+                    .or(self.max_screen_mib)
+                    .unwrap_or(defaults().max_session_mib),
             },
             owner_key,
         })
@@ -148,12 +156,18 @@ mod tests {
         assert_eq!(config.limits.max_guests, 2);
         assert_eq!(config.limits.idle_timeout, Duration::from_secs(300));
         assert_eq!(config.client_ip_header.as_deref(), Some("fly-client-ip"));
-        assert_eq!(config.limits.max_screen_mib, 64);
+        assert_eq!(
+            config.limits.max_session_mib, 64,
+            "the old name still works"
+        );
         assert_eq!(
             config.limits.max_sessions_per_ip,
             defaults().max_sessions_per_ip
         );
         assert!(Cli::try_parse_from(["duet", "--sessions-per-minute", "0"]).is_err());
+        let both =
+            Cli::try_parse_from(["duet", "--max-screen-mib", "64", "--max-session-mib", "300"])?;
+        assert_eq!(both.relay.config()?.limits.max_session_mib, 300);
         Ok(())
     }
 }

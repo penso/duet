@@ -466,7 +466,7 @@ async fn fake_relay(answer: Option<bool>) -> Result<String> {
                         Some("open") => json!({
                             "type": "opened",
                             "session_id": "s1",
-                            "join_path": "/j/s1/token",
+                            "join_path": "/j/0123456789abcdef/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                         }),
                         Some("list_guests") => json!({ "type": "guests", "guests": [{
                             "id": "r1", "name": "Rev", "client": "codex", "role": "reviewer",

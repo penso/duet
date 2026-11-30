@@ -90,9 +90,14 @@ Hosts choose a relay with, from first to last:
    starts when nothing answers there. duet shares there only once that
    relay proves it holds the user's owner key
    (`~/.local/state/duet/owner/relay.key`),
-   so another account's process on the port gets nothing. A relay started
-   there by hand, or by an older duet, cannot prove it: stop it, or name it
-   with `--relay http://127.0.0.1:7878` to use it as chosen.
+   so another account's process on the port gets nothing. The proof
+   covers the relay's address, so a relay of yours on another port cannot
+   vouch for whatever holds 7878. A relay started there by hand, or by an
+   older duet (before the proof named the address), cannot prove it: stop
+   it, and the next share starts one that can. Naming that address with
+   `--relay` would share with whatever listens there unchecked, so do it
+   only for a relay you started yourself. `duet doctor` says whether the
+   relay on 7878 is your own.
 
 `duet install --relay https://duet.example.com` also stores it as `DUET_RELAY`
 in each harness's `duet mcp` registration. Guests need nothing: their join
@@ -115,7 +120,7 @@ new guest's `initialize` with a JSON-RPC error instead.
 | `--max-body-bytes` | `DUET_MAX_BODY_BYTES` | 65536 | size of a guest request (`413` beyond) |
 | `--host-bytes-per-sec` | `DUET_HOST_BYTES_PER_SEC` | 262144 | host output per session, 4 s of burst |
 | `--idle-timeout-minutes` | `DUET_IDLE_TIMEOUT_MINUTES` | 30 | quiet time before a session ends |
-| `--max-screen-mib` | `DUET_MAX_SCREEN_MIB` | 256 | memory all sessions' screens hold together |
+| `--max-session-mib` | `DUET_MAX_SESSION_MIB` | 256 | memory all sessions hold together (`--max-screen-mib`, `DUET_MAX_SCREEN_MIB` are still read) |
 
 Notes:
 
@@ -130,12 +135,35 @@ Notes:
   reads it more slowly, and TCP slows the host down.
 - Idle means no host output and no guest call. The host is told why the
   session ended.
-- A session's screen takes about 5 MiB at the largest size (400x200,
-  counting the alternate screen), 0.3 MiB at 120x40; the relay keeps no
-  scrollback. A share whose screen would go past `--max-screen-mib` is
-  refused like a full relay, and a resize past it keeps the old size. The
-  default leaves half of the fly.io template's 512 MB for the rest; lower
-  it, or `--max-sessions`, on a smaller machine.
+- Every session reserves from `--max-session-mib` all the memory its
+  state may hold, whatever its host sends:
+  - 2.09 MiB (2,194,400 bytes) when its host connects: the frame being
+    read (1 MiB), the conversation (64 KiB), the host page's questions
+    and notes (212 KiB), the room (52 KiB), 32 guest messages waiting for
+    the host (640 KiB), 64 audit entries (64 KiB), 20 guests (22.5 KiB)
+    and 64 KiB for the rest. More guests per session (`--max-guests`)
+    add 1.1 KiB each.
+  - its screen: 0.29 MiB at 120x40, 4.88 MiB at the largest (400x200),
+    counting the alternate screen; the relay keeps no scrollback. A
+    resize never gives memory back.
+  - its handoff offer while one is kept: up to 0.98 MiB.
+
+  So a session takes 2.39 MiB at 120x40 and at most 7.96 MiB, and the
+  default 256 MiB holds about 107 sessions at 120x40, or 32 at the
+  largest: at the defaults, the budget fills before `--max-sessions`.
+  One address holds at most a sixteenth of the budget (16 MiB: six
+  sessions at 120x40, two at the largest), so filling the relay takes at
+  least 16 addresses. A share that does not fit is refused like a full
+  relay, a resize that does not fit keeps the old size, and a handoff
+  that does not fit is not kept (the host is told).
+- What the budget leaves of the fly.io template's 512 MB (488 MiB):
+  232 MiB for the rest, which is guest requests being read (fly's
+  `hard_limit` of 1,000 connections at 64 KiB each is 62.5 MiB), the
+  per-address tables (at most 100,000 addresses each, under 20 MiB), and
+  the runtime. Raise `--max-session-mib` and the machine's memory
+  together; lower it on a smaller machine. The systemd unit's
+  `MemoryMax=1G` leaves more room, but has no connection cap of its own:
+  keep the proxy's.
 - Unchanged hard limits: links live at most 24 hours, screens are at most
   400x200, frames at most 1 MiB, and eight guest requests per session wait
   on the host at once.

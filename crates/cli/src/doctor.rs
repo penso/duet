@@ -9,15 +9,18 @@ use anyhow::Context;
 use serde_json::Value;
 
 use crate::{
-    VERSION, host,
+    VERSION,
+    host::{self, Probe},
     install::{self, Harness},
     pane::Pane,
     source::{self, Found},
 };
 
-pub(crate) async fn run(relay: &str) -> anyhow::Result<()> {
+/// `owned`: `relay` is the default one, which a share uses only once it
+/// proves it is the user's own.
+pub(crate) async fn run(relay: &str, owned: bool) -> anyhow::Result<()> {
     println!("duet {VERSION}\n");
-    println!("relay  {relay}: {}", relay_status(relay).await);
+    println!("relay  {relay}: {}", relay_status(relay, owned).await);
     println!("\nharnesses (`duet install` registers duet in them)");
     for harness in install::ALL {
         println!("  {:<9} {}", harness.program(), harness_status(harness));
@@ -27,9 +30,14 @@ pub(crate) async fn run(relay: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn relay_status(relay: &str) -> String {
-    match host::probe(relay).await {
-        Ok(()) => "reachable".into(),
+async fn relay_status(relay: &str, owned: bool) -> String {
+    match host::probe(relay, owned).await {
+        Ok(Probe::Reachable) if owned => "your own relay, reachable".into(),
+        Ok(Probe::Reachable) => "reachable".into(),
+        Ok(Probe::NotYours(why)) => format!(
+            "something answers there but it is NOT your own duet relay ({why}); `duet share` \
+             and `duet mcp` will refuse it: stop it, and they start their own"
+        ),
         Err(_) if host::starts_on_demand(relay) => {
             "not running; `duet share` and `duet mcp` start one here when needed".into()
         },

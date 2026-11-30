@@ -80,6 +80,8 @@ impl Default for Desk {
     }
 }
 
+/// `text` cut to [`MAX_TEXT`], holding no more memory than it keeps: the
+/// host's frame it came from may be far longer.
 fn clip(mut text: String) -> String {
     if text.len() > MAX_TEXT {
         let end = (0..=MAX_TEXT)
@@ -88,10 +90,16 @@ fn clip(mut text: String) -> String {
             .unwrap_or(0);
         text.truncate(end);
     }
+    text.shrink_to_fit();
     text
 }
 
 impl Desk {
+    /// The most a desk holds: its questions (asker and text) and notes,
+    /// with room for each one's other fields.
+    pub(crate) const MAX_BYTES: usize =
+        MAX_QUESTIONS * (2 * MAX_TEXT + 128) + MAX_NOTES * (MAX_TEXT + 128);
+
     pub(crate) fn with_token(token: TokenHash) -> Self {
         Self {
             token: Some(token),
@@ -223,6 +231,15 @@ mod tests {
         assert!(!desk.seen(8));
         desk.revoke();
         assert!(!desk.admits("host"), "a revoked link opens nothing");
+    }
+
+    /// A long text cut to the limit lets go of the rest: a host could
+    /// otherwise make every question hold a whole frame.
+    #[test]
+    fn clipped_text_holds_only_what_it_keeps() {
+        let clipped = clip("x".repeat(1 << 20));
+        assert_eq!(clipped.len(), MAX_TEXT);
+        assert!(clipped.capacity() <= 2 * MAX_TEXT, "{}", clipped.capacity());
     }
 
     #[test]
