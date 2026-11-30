@@ -101,7 +101,13 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     let join_link = link.join_link.clone();
     eprint!(
         "{}",
-        invite::banner(&label, args.mode, args.ttl, &join_link)
+        invite::banner(
+            &label,
+            args.mode,
+            args.ttl,
+            &join_link,
+            crate::person::name().await.as_deref(),
+        )
     );
     if let Some(review_link) = &link.review_link {
         eprint!("{}", invite::reviewer_banner(&label, review_link));

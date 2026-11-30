@@ -202,7 +202,8 @@ async fn serve(
     .await?;
     let _ = closer.send(link.closer());
     let join_link = link.join_link.clone();
-    let banner = invite::banner(label, args.mode, args.ttl, &join_link);
+    let host_name = crate::person::name().await;
+    let banner = invite::banner(label, args.mode, args.ttl, &join_link, host_name.as_deref());
     // The agent's stderr is the client's log: no link there, neither the
     // join link nor the host page's (#17), both secrets.
     eprintln!(

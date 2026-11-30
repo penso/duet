@@ -2066,6 +2066,22 @@ sequenceDiagram
   (`tools/list_changed`, `progress`, `message`, `cancelled`): never a
   request, `notifications/claude/channel`, or a capability a session does
   not have. Both also take plain `http(s)` join links.
+- **Joining from a running agent**: `duet mcp` (from `duet install`) has
+  a `join` tool, so a guest pastes the invite into the agent they already
+  run, with no MCP server to add and no restart. `join` takes the link, or
+  the invite holding it, and opens the same guest channel the specialist
+  asks use (`join::channel`). It names the guest (its `name` argument,
+  else the person's git `user.name`) and lists the share's guest tools.
+  They come from this build's definitions (`duet_relay::guest_tools`),
+  kept to the names the host offers, never the host's own descriptions.
+  Then it sends `notifications/tools/list_changed`, and the
+  initialize answer declares `tools.listChanged`. Calls to those tools go
+  to the share; answers pass as text only (no images, resources,
+  structured content, or `_meta`). A share that stops answering is left,
+  and its tools withdrawn; `leave` does the same on request. One share is
+  joined at a time, and a long guest call (`send_prompt` waiting on the
+  host's supervisor) holds `duet mcp`'s other calls until it returns.
+  Invites name the host by their git `user.name` ("my" without one).
 
 ## Components
 

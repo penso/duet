@@ -55,6 +55,7 @@ fn guest_block(share: &Active) -> String {
             share.rights.share_mode(),
             share.ttl,
             &share.link,
+            share.host_name.as_deref(),
         ),
     }
 }
